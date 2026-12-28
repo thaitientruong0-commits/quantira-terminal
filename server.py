@@ -1,0 +1,11114 @@
+#!/usr/bin/env python3
+"""GEX Terminal — Real-time Continuous Flow Pure Gamma Exposure Server.
+
+Supports sanctioned live tick feeds (zero API key required out of the box):
+  - USTEC / NQ / NAS100 : CME NQ=F Live Futures Tick + QQQ Options Chain
+  - US500 / ES          : CME ES=F Live Futures Tick + SPY Options Chain
+  - XAUUSD / XAU        : Swissquote Interbank XAU/USD BBO (OANDA-grade) + GLD Options Chain
+  - GOLD / GC           : CME COMEX GC=F Live Futures Tick + GLD Options Chain
+  - SPX / SPXW          : CBOE ^SPX (CME ES=F implied live outside RTH) + ^SPX Options Chain
+  - BTC / ETH           : Binance 24/7 Live bookTicker + Deribit 24/7 Options Chain
+  - US Stocks / ETFs    : Yahoo Live/Extended Quote + Parallel Options Chain
+
+Optional broker upgrade hooks (via env vars or feeds_config.json):
+  - OANDA v20 (`OANDA_API_KEY`, `OANDA_ACCOUNT_ID`, `OANDA_ENV`)
+  - Tradier OPRA/CBOE (`TRADIER_API_KEY`)
+
+Run:  python server.py   ->  http://localhost:8765
+"""
+from __future__ import annotations
+
+import base64
+import collections
+import datetime as dt
+import gzip
+import hashlib
+import hmac
+import http.client
+import http.cookiejar
+import json
+import math
+import os
+import re
+import secrets
+import select
+import socket
+import ssl
+import struct
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from http import cookies
+from zoneinfo import ZoneInfo
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+ENGINE_DIR = ROOT.parent / "gex-charting-indie"
+AUTH_PATH = ROOT / "auth_config.json"
+FEEDS_PATH = ROOT / "feeds_config.json"
+if (ROOT / "real_gex_engine.py").exists():
+    sys.path.insert(0, str(ROOT))
+elif ENGINE_DIR.exists():
+    sys.path.insert(0, str(ENGINE_DIR))
+import real_gex_engine as eng  # noqa: E402
+
+PORT = int(os.environ.get("PORT", "8765"))
+OLLAMA = "http://127.0.0.1:11434"
+CACHE: dict[str, tuple[float, dict]] = {}
+CACHE_TTL = 25.0
+CHAIN_CACHE: dict[str, dict] = {}
+CHAIN_TTL = 180.0
+CHAIN_MAX_STALE = 900.0
+CHAIN_REFRESHING: set[str] = set()
+RV_CACHE: dict[str, tuple[float, float]] = {}
+RV_CACHE_TTL = 3600.0
+YAHOO_SESS: dict[str, object] = {"ts": 0.0, "cookie": "", "crumb": ""}
+YAHOO_SESS_TTL = 900.0
+YAHOO_SENTINEL_IVS = (
+    0.0078125, 0.015625, 0.0234375, 0.03125, 0.046875, 0.0625, 0.09375, 0.125
+)
+LOCK = threading.Lock()
+_DISK_LOCK = threading.Lock()
+_SYM_RE = re.compile(r"^[A-Z0-9^][A-Z0-9._^=-]{0,11}$")
+
+
+def _clean_symbol(raw: str) -> str | None:
+    r = str(raw or "").upper().strip()
+    if not r or ".." in r or "\\" in r or r.count("/") > 1:
+        return None
+    s = r.replace("/", "")
+    if not s or not _SYM_RE.fullmatch(s):
+        return None
+    return s
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    with _DISK_LOCK:
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        try:
+            tmp.write_text(text, encoding="utf-8")
+            tmp.replace(path)
+        finally:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except Exception:
+                    pass
+COOKIE_NAME = "gex_sess"
+STREAM_INTERVAL_SEC = 0.15
+DESK_INTERVAL_SEC = 0.15
+RADAR_SYMS = ("XAUUSD", "USTEC", "US500", "SPX", "BTC", "NVDA")
+RADAR_CACHE: dict[str, dict] = {}
+RADAR_STARTED = False
+WS_HUB_STARTED = False
+WS_STATUS: dict[str, object] = {"binance": False, "tradfi": False, "biquote": False, "deribit": False, "hyperliquid": False, "ctrader": False, "binance_last": 0.0, "tradfi_last": 0.0, "biquote_last": 0.0, "deribit_last": 0.0, "hyperliquid_last": 0.0, "ctrader_last": 0.0, "spot_feeder_last": 0.0}
+HL_L2_MAP: dict[str, str] = {
+    "BTC": "BTC", "ETH": "ETH",
+    "XAUUSD": "xyz:GOLD", "XAU": "xyz:GOLD", "GOLD": "xyz:GOLD", "GC": "xyz:GOLD",
+    "XAGUSD": "xyz:SILVER", "XAG": "xyz:SILVER",
+    "USTEC": "xyz:XYZ100", "NAS100": "xyz:XYZ100", "NQ": "xyz:XYZ100", "NDX": "xyz:XYZ100", "QQQ": "xyz:XYZ100",
+    "US500": "xyz:SP500", "ES": "xyz:SP500", "SPX": "xyz:SP500", "SPXW": "xyz:SP500", "SPY": "xyz:SP500",
+    "NVDA": "xyz:NVDA", "AAPL": "xyz:AAPL", "TSLA": "xyz:TSLA",
+    "EURUSD": "xyz:EUR", "CL": "xyz:CL",
+}
+HL_L2_BOOK: dict[str, dict] = {}
+CTRADER_DEPTH_BOOK: dict[str, dict] = {}
+CTRADER_META: dict[str, object] = {"symbols": [], "accounts": 0, "error": ""}
+CTRADER_SYM_ALIASES: dict[str, tuple[str, ...]] = {
+    "XAUUSD": ("XAUUSD", "XAU/USD", "XAUUSD.A", "XAUUSD.R", "GOLD", "GOLD.SPOT"),
+    "XAU": ("XAUUSD", "XAU/USD", "GOLD"),
+    "GOLD": ("XAUUSD", "XAU/USD", "GOLD"),
+    "GC": ("XAUUSD", "XAU/USD", "GOLD"),
+    "XAGUSD": ("XAGUSD", "XAG/USD", "SILVER"),
+    "XAG": ("XAGUSD", "XAG/USD", "SILVER"),
+    "USTEC": ("USTEC", "USTEC100", "NAS100", "US100", "US100.CASH", "NDX100", "NASDAQ", "NQ"),
+    "NAS100": ("NAS100", "USTEC", "USTEC100", "US100", "US100.CASH", "NDX100"),
+    "NQ": ("USTEC", "NAS100", "US100", "US100.CASH", "NQ"),
+    "NDX": ("USTEC", "NAS100", "US100", "NDX100"),
+    "US500": ("US500", "US500.CASH", "SPX500", "SP500", "ES"),
+    "ES": ("US500", "US500.CASH", "SPX500", "SP500", "ES"),
+    "SPX": ("US500", "US500.CASH", "SPX500", "SP500"),
+    "SPXW": ("US500", "US500.CASH", "SPX500", "SP500"),
+    "QQQ": ("QQQ", "QQQ.US", "QQQ.NAS"),
+    "SPY": ("SPY", "SPY.US", "SPY.NYSE"),
+    "NVDA": ("NVDA", "NVDA.US", "NVDA.NAS"),
+    "AAPL": ("AAPL", "AAPL.US", "AAPL.NAS"),
+    "MSFT": ("MSFT", "MSFT.US", "MSFT.NAS"),
+    "TSLA": ("TSLA", "TSLA.US", "TSLA.NAS"),
+    "AMD": ("AMD", "AMD.US", "AMD.NAS"),
+    "AMZN": ("AMZN", "AMZN.US", "AMZN.NAS"),
+    "GOOGL": ("GOOGL", "GOOGL.US", "GOOG", "GOOGL.NAS"),
+    "META": ("META", "META.US", "META.NAS"),
+    "AVGO": ("AVGO", "AVGO.US", "AVGO.NAS"),
+}
+# sym_u -> (tv_symbol, extended_session, source_label, unit_label)
+TRADFI_TV_SPEC: dict[str, tuple[str, bool, str, str]] = {
+    "XAUUSD": ("OANDA:XAUUSD", False, "OANDA + Dukascopy ECN XAU/USD", "ticks"),
+    "XAU":    ("OANDA:XAUUSD", False, "OANDA + Dukascopy ECN XAU/USD", "ticks"),
+    "GOLD":   ("OANDA:XAUUSD", False, "COMEX GC=F + Dukascopy XAU", "contracts"),
+    "GC":     ("OANDA:XAUUSD", False, "COMEX GC=F + Dukascopy XAU", "contracts"),
+    "XAGUSD": ("OANDA:XAGUSD", False, "OANDA + Dukascopy ECN XAG/USD", "ticks"),
+    "XAG":    ("OANDA:XAGUSD", False, "OANDA + Dukascopy ECN XAG/USD", "ticks"),
+    "USTEC":  ("OANDA:NAS100USD", False, "CME NQ=F + Dukascopy USATECH", "contracts"),
+    "NAS100": ("OANDA:NAS100USD", False, "CME NQ=F + Dukascopy USATECH", "contracts"),
+    "NQ":     ("OANDA:NAS100USD", False, "CME Globex NQ=F + Dukascopy ECN", "contracts"),
+    "US500":  ("OANDA:SPX500USD", False, "CME ES=F + Dukascopy USA500", "contracts"),
+    "ES":     ("OANDA:SPX500USD", False, "CME Globex ES=F + Dukascopy ECN", "contracts"),
+    "SPX":    ("CBOE:SPX", False, "CBOE SPX Live + Dukascopy USA500", "shares"),
+    "SPXW":   ("CBOE:SPX", False, "CBOE SPX Live + Dukascopy USA500", "shares"),
+    "NDX":    ("TVC:NDX", False, "NASDAQ 100 Live + Dukascopy USATECH", "shares"),
+    "QQQ":    ("NASDAQ:QQQ", True, "NASDAQ QQQ (Cboe L2 + Dukascopy ECN)", "shares"),
+    "SPY":    ("AMEX:SPY", True, "NYSE Arca SPY (Cboe L2 + Dukascopy ECN)", "shares"),
+    "GLD":    ("AMEX:GLD", True, "NYSE Arca GLD (Cboe L2)", "shares"),
+    "IWM":    ("AMEX:IWM", True, "NYSE Arca IWM (Cboe L2)", "shares"),
+    "NVDA":   ("NASDAQ:NVDA", True, "NASDAQ NVDA (Cboe L2 + Dukascopy ECN)", "shares"),
+    "AAPL":   ("NASDAQ:AAPL", True, "NASDAQ AAPL (Cboe L2 + Dukascopy ECN)", "shares"),
+    "MSFT":   ("NASDAQ:MSFT", True, "NASDAQ MSFT (Cboe L2 + Dukascopy ECN)", "shares"),
+    "GOOGL":  ("NASDAQ:GOOGL", True, "NASDAQ GOOGL (Cboe L2 + Dukascopy ECN)", "shares"),
+    "AMZN":   ("NASDAQ:AMZN", True, "NASDAQ AMZN (Cboe L2 + Dukascopy ECN)", "shares"),
+    "META":   ("NASDAQ:META", True, "NASDAQ META (Cboe L2)", "shares"),
+    "AVGO":   ("NASDAQ:AVGO", True, "NASDAQ AVGO (Cboe L2 + Dukascopy ECN)", "shares"),
+    "TSLA":   ("NASDAQ:TSLA", True, "NASDAQ TSLA (Cboe L2 + Dukascopy ECN)", "shares"),
+    "AMD":    ("NASDAQ:AMD", True, "NASDAQ AMD (Cboe L2 + Dukascopy ECN)", "shares"),
+    "JPM":    ("NYSE:JPM", True, "NYSE JPM (Cboe L2)", "shares"),
+    "WMT":    ("NYSE:WMT", True, "NYSE WMT (Cboe L2)", "shares"),
+    "V":      ("NYSE:V", True, "NYSE V (Cboe L2)", "shares"),
+    "XOM":    ("NYSE:XOM", True, "NYSE XOM (Cboe L2)", "shares"),
+}
+TV_LIVE_STREAMS = (
+    "OANDA:XAUUSD", "VANTAGE:XAUUSD", "ICMARKETS:XAUUSD", "OANDA:XAGUSD",
+    "OANDA:NAS100USD", "PEPPERSTONE:NAS100", "OANDA:SPX500USD", "PEPPERSTONE:US500",
+    "CBOE:SPX", "TVC:NDX",
+    "NASDAQ:QQQ", "AMEX:SPY", "NASDAQ:NVDA", "NASDAQ:AAPL", "NASDAQ:TSLA", "NASDAQ:MSFT",
+)
+# Verified Dukascopy Jetta ECN millisecond Bid/Ask tick feeds (HTTP 200, real bidVolumes/askVolumes, zero crypto!)
+DUKA_JETTA_MAP: dict[str, str] = {
+    "XAUUSD": "XAU-USD",
+    "XAU":    "XAU-USD",
+    "GOLD":   "XAU-USD",
+    "GC":     "XAU-USD",
+    "XAGUSD": "XAG-USD",
+    "XAG":    "XAG-USD",
+    "USTEC":  "USATECH.IDX-USD",
+    "NAS100": "USATECH.IDX-USD",
+    "NQ":     "USATECH.IDX-USD",
+    "NDX":    "USATECH.IDX-USD",
+    "US500":  "USA500.IDX-USD",
+    "ES":     "USA500.IDX-USD",
+    "SPX":    "USA500.IDX-USD",
+    "SPXW":   "USA500.IDX-USD",
+    "QQQ":    "QQQ.US-USD",
+    "SPY":    "SPY.US-USD",
+    "NVDA":   "NVDA.US-USD",
+    "AAPL":   "AAPL.US-USD",
+    "MSFT":   "MSFT.US-USD",
+    "TSLA":   "TSLA.US-USD",
+    "AMD":    "AMD.US-USD",
+    "AMZN":   "AMZN.US-USD",
+    "GOOGL":  "GOOGL.US-USD",
+    "AVGO":   "AVGO.US-USD",
+}
+CBOE_BOOK_SYMS = {
+    "QQQ", "SPY", "NVDA", "AAPL", "MSFT", "TSLA", "AMZN", "GOOGL", "META", "AVGO", "AMD",
+    "IWM", "GLD", "JPM", "WMT", "V", "XOM",
+}
+SINA_FUT_MAP: dict[str, tuple[str, str]] = {
+    "USTEC": ("hf_NQ", "CME NQ"),
+    "NAS100": ("hf_NQ", "CME NQ"),
+    "NQ": ("hf_NQ", "CME NQ"),
+    "US500": ("hf_ES", "CME ES"),
+    "ES": ("hf_ES", "CME ES"),
+    "GOLD": ("hf_GC", "COMEX GC"),
+    "GC": ("hf_GC", "COMEX GC"),
+    "XAUUSD": ("hf_XAU", "London XAU"),
+    "XAU": ("hf_XAU", "London XAU"),
+}
+DUKA_HOUR_CACHE: dict[tuple[str, str], tuple[float, list[tuple[int, float, float, float, float]]]] = {}
+DUKA_LAST_ACTIVE_H: dict[str, int] = {}
+CBOE_BOOK_CACHE: dict[str, tuple[float, dict]] = {}
+SINA_BBO_CACHE: dict[str, tuple[float, dict]] = {}
+EM_GC_TAPE_CACHE: dict[str, tuple[float, list[dict]]] = {}
+TF_TO_TV_IV: dict[str, str] = {
+    "m1": "1", "m3": "3", "m5": "5", "m15": "15", "m30": "30", "h1": "60", "h4": "240", "d1": "1D",
+}
+WS_TRADES: dict[str, collections.deque] = {"BTC": collections.deque(maxlen=400), "ETH": collections.deque(maxlen=400)}
+WS_DEPTH_RAW: dict[str, dict] = {}
+TRADFI_QUOTES: dict[str, dict] = {}
+TRADFI_TAPE: dict[str, collections.deque] = collections.defaultdict(lambda: collections.deque(maxlen=300))
+TRADFI_TAPE_SEQ: dict[str, int] = collections.defaultdict(int)
+TRADFI_DEPTH_SEQ: dict[str, int] = collections.defaultdict(int)
+TRADFI_NEXT_TID = 1
+TV_BARS_CACHE: dict[tuple[str, str, bool], tuple[float, list[tuple[int, float, float, float, float, float]]]] = {}
+SWISSQUOTE_BOOK_CACHE: dict[str, tuple[float, dict]] = {}
+WS_OPT_TRADES: dict[str, collections.deque] = {"BTC": collections.deque(maxlen=60), "ETH": collections.deque(maxlen=60)}
+WS_OPT_IDS: dict[str, set[str]] = {"BTC": set(), "ETH": set()}
+WS_TAPE_SEQ: dict[str, int] = {"BTC": 0, "ETH": 0}
+WS_DEPTH_SEQ: dict[str, int] = {"BTC": 0, "ETH": 0}
+WS_OPT_SEQ: dict[str, int] = {"BTC": 0, "ETH": 0}
+WS_WL_SEQ = 0
+WS_OPT_CHAIN_SEQ: dict[str, int] = {}
+WS_DERIBIT_CHAIN: dict[str, tuple[float, float, list[dict]]] = {}  # sym -> (ts, index_spot, contracts)
+LAST_VALID_SCALE: dict[str, float] = {}
+LIVE_TICK_SPEC: dict[str, dict] = {}
+_LAST_WL_BUMP = 0.0
+RADAR_FUT_BASIS: dict[str, tuple[float, float]] = {}  # sym -> (fut_px, cash_spot_at_sync)
+IV_LIVE_SNAPSHOTS: dict[str, dict[int, dict[float, tuple[float, float]]]] = {}
+LIVE_TICK_CACHE: dict[str, dict] = {}
+LIVE_TICK_LAST_SEEN: dict[str, float] = {}
+LIVE_TICK_POLLERS: set[str] = set()
+LIVE_FRAME_CACHE: dict[str, dict] = {}
+LIVE_FRAME_LAST_SEEN: dict[str, float] = {}
+LIVE_FRAME_BUILDERS: set[str] = set()
+CANDLE_CACHE: dict[str, tuple[float, dict]] = {}
+CVD_CACHE: dict[tuple[str, str], tuple[float, dict]] = {}
+CVD_TICK_EX: dict[tuple[str, int, int], list[float]] = {}
+CVD_FP_TICK: dict[tuple[str, int, int], dict] = {}
+CVD_1S_HIST: dict[tuple[str, int, int], list[float]] = {}
+CVD_1S_MIN: dict[tuple[str, int], list[float]] = {}
+CVD_1S_BACKFILLING: set[str] = set()
+CVD_1S_CACHE_PATH = ROOT / "cvd_1s_cache.json"
+CVD_SUB_CACHE: dict[tuple[str, str], tuple[float, object]] = {}
+
+
+def _load_1s_cache() -> None:
+    if not CVD_1S_CACHE_PATH.exists():
+        return
+    try:
+        raw = json.loads(CVD_1S_CACHE_PATH.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return
+        cutoff = int(time.time()) - 28 * 3600
+        with LOCK:
+            for k, v in raw.items():
+                if not isinstance(v, list) or len(v) != 3 or ":" not in k:
+                    continue
+                s, ts_s = k.split(":", 1)
+                ts_i = int(ts_s)
+                if ts_i >= cutoff:
+                    CVD_1S_MIN[(s, ts_i)] = [float(v[0]), float(v[1]), float(v[2])]
+    except Exception:
+        pass
+
+
+def _save_1s_cache() -> None:
+    try:
+        cutoff = int(time.time()) - 28 * 3600
+        with LOCK:
+            dump = {
+                f"{s}:{ts_i}": [round(v[0], 4), round(v[1], 4), round(v[2], 4)]
+                for (s, ts_i), v in CVD_1S_MIN.items()
+                if ts_i >= cutoff
+            }
+        _atomic_write_text(CVD_1S_CACHE_PATH, json.dumps(dump))
+    except Exception:
+        pass
+
+
+def _record_1s_minutes(sym_u: str, rows_1s: list) -> int:
+    """Reduce complete 60-second real Binance 1s klines into exact per-minute [hi, lo, d]."""
+    by_min: dict[int, dict[int, float]] = {}
+    for r in rows_1s:
+        try:
+            t_sec = int(int(r[0]) // 1000)
+            m_ts = (t_sec // 60) * 60
+            v = float(r[5] or 0.0)
+            tbv = float(r[9] or 0.0) if len(r) > 9 else 0.0
+            by_min.setdefault(m_ts, {})[t_sec] = 2.0 * tbv - v
+        except Exception:
+            continue
+    added = 0
+    now_min = (int(time.time()) // 60) * 60
+    with LOCK:
+        cutoff = now_min - 28 * 3600
+        for sk in [k for k in CVD_1S_MIN if k[0] == sym_u and k[1] < cutoff]:
+            CVD_1S_MIN.pop(sk, None)
+        for m_ts, secs in by_min.items():
+            # Only persist CLOSED complete 60-second minutes so excursions start cleanly at sec=0
+            if m_ts >= now_min or len(secs) < 60:
+                continue
+            if (sym_u, m_ts) in CVD_1S_MIN:
+                continue
+            run = 0.0
+            hi = 0.0
+            lo = 0.0
+            for t_s in sorted(secs):
+                run += secs[t_s]
+                if run > hi:
+                    hi = run
+                if run < lo:
+                    lo = run
+            CVD_1S_MIN[(sym_u, m_ts)] = [round(hi, 4), round(lo, 4), round(run, 4)]
+            added += 1
+    return added
+
+
+def _count_1s_cov(sym_u: str, mins: int = 1000) -> int:
+    now_min = (int(time.time()) // 60) * 60
+    start_min = now_min - mins * 60
+    with LOCK:
+        return sum(1 for (s, ts_i) in CVD_1S_MIN if s == sym_u and start_min <= ts_i < now_min)
+
+
+def _maybe_start_1s_backfill(sym_u: str) -> None:
+    if sym_u not in ("BTC", "ETH"):
+        return
+    if _count_1s_cov(sym_u, 1000) >= 950:
+        return
+    with LOCK:
+        if sym_u in CVD_1S_BACKFILLING:
+            return
+        CVD_1S_BACKFILLING.add(sym_u)
+
+    def _worker() -> None:
+        try:
+            now_min = (int(time.time()) // 60) * 60
+            # Build list of missing 1000s (~16.6m) chunks going back 1000 minutes (900s stride -> zero skipped mins!)
+            end_ms_list: list[int] = []
+            for p in range(68):
+                end_s = now_min - p * 900
+                start_s = end_s - 900
+                # Check if all closed minutes in this chunk are already cached
+                all_have = True
+                with LOCK:
+                    for m in range((start_s // 60) * 60, (end_s // 60) * 60, 60):
+                        if m < now_min and (sym_u, m) not in CVD_1S_MIN:
+                            all_have = False
+                            break
+                if not all_have:
+                    end_ms_list.append(end_s * 1000)
+            def _fetch_1s(ems: int):
+                return eng.fetch_json(
+                    f"https://data-api.binance.vision/api/v3/klines?symbol={sym_u}USDT&interval=1s&limit=1000&endTime={ems}",
+                    timeout=9,
+                )
+
+            total_added = 0
+            for idx in range(0, len(end_ms_list), 4):
+                batch = end_ms_list[idx:idx + 4]
+                batch_added = 0
+                with ThreadPoolExecutor(max_workers=4) as ex:
+                    futs = [ex.submit(_fetch_1s, ems) for ems in batch]
+                    for f in futs:
+                        try:
+                            rs = f.result() or []
+                            batch_added += _record_1s_minutes(sym_u, rs)
+                        except Exception:
+                            pass
+                total_added += batch_added
+                if batch_added > 0:
+                    _save_1s_cache()
+                    with LOCK:
+                        for tfc in ("m1", "m3", "m5"):
+                            CVD_CACHE.pop((sym_u, tfc), None)
+                time.sleep(0.15)
+        finally:
+            with LOCK:
+                CVD_1S_BACKFILLING.discard(sym_u)
+
+    threading.Thread(target=_worker, daemon=True, name=f"cvd-1s-{sym_u}").start()
+
+
+_load_1s_cache()
+CORR_CACHE: dict[str, object] = {"ts": 0.0, "data": None}
+SKEW_CACHE: dict[str, tuple[float, dict]] = {}
+NEWS_CACHE: dict[str, object] = {
+    "ts": 0.0, "last_attempt": 0.0, "data": None,
+    "ff_ts": 0.0, "ff_last_attempt": 0.0, "ff_rows": None, "ff_urls": None,
+    "ff_etag": "", "ff_last_mod": "",
+    "ff_nw_last_attempt": 0.0, "ff_nw_rows": None, "ff_nw_urls": None,
+    "ff_version": "", "ff_changed_at": "", "ff_new_count": 0, "ff_keys": None,
+    "tv_ts": 0.0, "tv_events": None,
+    "hl_ts": 0.0, "headlines": None,
+}
+NEWS_CACHE_TTL = 180.0
+FF_CACHE_TTL = 300.0
+FF_NEXTWEEK_TTL = 1800.0
+TV_HL_CACHE_TTL = 180.0
+NEWS_DISK_CACHE = ROOT / "ff_news_cache.json"
+HIST_CACHE: dict[str, tuple[float, list[dict], str]] = {}
+HIST_CACHE_TTL = 1800.0
+LIVE_OHLC_TAPE: dict[str, list[dict]] = {}
+LIVE_RT_RATIO: dict[str, tuple[float, float]] = {}
+SWISSQUOTE_FAIL_UNTIL = 0.0
+DERIBIT_FAIL_UNTIL = 0.0
+CRYPTO_OPRA_PROXY = {"BTC": "IBIT", "ETH": "ETHA"}
+GOLD_API_CACHE: dict[str, object] = {"ts": 0.0, "val": None}
+
+
+def _yahoo_eff_quote(q: dict | None) -> tuple[float, float, str]:
+    """Return (price, ts, state) honoring PRE / POST extended-hours live quotes."""
+    if not q:
+        return 0.0, 0.0, ""
+    st = str(q.get("marketState") or "")
+    if st == "PRE" and float(q.get("preMarketPrice") or 0) > 0:
+        return float(q["preMarketPrice"]), float(q.get("preMarketTime") or 0), "PRE"
+    if st in ("POST", "POSTPOST", "PREPRE") and float(q.get("postMarketPrice") or 0) > 0:
+        return float(q["postMarketPrice"]), float(q.get("postMarketTime") or 0), st
+    return float(q.get("regularMarketPrice") or 0), float(q.get("regularMarketTime") or 0), st
+
+
+def _record_live_tape(sym: str, price: float, ts_sec: float) -> None:
+    if not (price > 0):
+        return
+    if not _is_market_open_now(sym, ts_sec)[0]:
+        return
+    min_ts = float(int(ts_sec // 60) * 60)
+    with LOCK:
+        tape = LIVE_OHLC_TAPE.setdefault(sym, [])
+        if tape and tape[-1]["ts"] == min_ts:
+            b = tape[-1]
+            if price > b["h"]:
+                b["h"] = price
+            if price < b["l"]:
+                b["l"] = price
+            b["c"] = price
+        else:
+            # Never fabricate traded volume from HTTP poll counts (keep v=0.0, flag is_tape=True)
+            tape.append({"ts": min_ts, "o": price, "h": price, "l": price, "c": price, "v": 0.0, "is_tape": True})
+            if len(tape) > 240:
+                del tape[:-240]
+
+TF_SPEC: dict[str, tuple[int, str, str, str, float]] = {
+    "m1": (60, "1m", "1m", "5d", 6.0),
+    "m3": (180, "3m", "1m", "5d", 6.0),
+    "m5": (300, "5m", "5m", "1mo", 8.0),
+    "m15": (900, "15m", "15m", "1mo", 15.0),
+    "m30": (1800, "30m", "30m", "1mo", 15.0),
+    "h1": (3600, "1h", "60m", "3mo", 30.0),
+    "h4": (14400, "4h", "60m", "6mo", 30.0),
+    "d1": (86400, "1d", "1d", "2y", 60.0),
+}
+
+
+def _load_auth() -> dict:
+    # Public access mode: no password gate or auth_config.json required.
+    return {"access_key": "", "session_secret": "", "session_ttl_sec": 0}
+
+
+def _load_feeds() -> dict:
+    cfg = {
+        "oanda_api_key": "",
+        "oanda_account_id": "",
+        "oanda_env": "practice",
+        "tradier_api_key": "",
+        "tradier_env": "live",
+        "ctrader_client_id": "",
+        "ctrader_client_secret": "",
+        "ctrader_access_token": "",
+        "ctrader_account_id": "",
+        "ctrader_env": "demo",
+    }
+    if FEEDS_PATH.exists():
+        try:
+            disk = json.loads(FEEDS_PATH.read_text(encoding="utf-8"))
+            if isinstance(disk, dict):
+                for k in cfg:
+                    if disk.get(k):
+                        cfg[k] = str(disk[k]).strip()
+        except Exception:
+            pass
+    env_map = {
+        "oanda_api_key": "OANDA_API_KEY",
+        "oanda_account_id": "OANDA_ACCOUNT_ID",
+        "oanda_env": "OANDA_ENV",
+        "tradier_api_key": "TRADIER_API_KEY",
+        "tradier_env": "TRADIER_ENV",
+        "ctrader_client_id": "CTRADER_CLIENT_ID",
+        "ctrader_client_secret": "CTRADER_CLIENT_SECRET",
+        "ctrader_access_token": "CTRADER_ACCESS_TOKEN",
+        "ctrader_account_id": "CTRADER_ACCOUNT_ID",
+        "ctrader_env": "CTRADER_ENV",
+    }
+    for k, env_name in env_map.items():
+        if os.environ.get(env_name):
+            cfg[k] = os.environ[env_name].strip()
+    if cfg["oanda_env"] not in ("practice", "live"):
+        cfg["oanda_env"] = "practice"
+    if cfg["tradier_env"] not in ("live", "sandbox"):
+        cfg["tradier_env"] = "live"
+    if cfg["ctrader_env"] not in ("demo", "live"):
+        cfg["ctrader_env"] = "demo"
+    return cfg
+
+
+def _feeds_public_status() -> dict:
+    acc = FEEDS.get("oanda_account_id") or ""
+    acc_mask = (f"***{acc[-4:]}" if len(acc) > 4 else ("***" if acc else ""))
+    ct_acc = FEEDS.get("ctrader_account_id") or ""
+    ct_ok = bool(FEEDS.get("ctrader_client_id") and FEEDS.get("ctrader_client_secret") and FEEDS.get("ctrader_access_token"))
+    return {
+        "oanda_configured": bool(FEEDS.get("oanda_api_key") and acc),
+        "oanda_env": FEEDS.get("oanda_env") or "practice",
+        "oanda_account_masked": acc_mask,
+        "oanda_env_override": bool(os.environ.get("OANDA_API_KEY") or os.environ.get("OANDA_ACCOUNT_ID")),
+        "tradier_configured": bool(FEEDS.get("tradier_api_key")),
+        "tradier_env": FEEDS.get("tradier_env") or "live",
+        "tradier_env_override": bool(os.environ.get("TRADIER_API_KEY")),
+        "ctrader_app_ready": bool(FEEDS.get("ctrader_client_id") and FEEDS.get("ctrader_client_secret")),
+        "ctrader_configured": ct_ok,
+        "ctrader_account_id": ct_acc,
+        "ctrader_env": FEEDS.get("ctrader_env") or "demo",
+        "ctrader_live": bool(WS_STATUS.get("ctrader")),
+        "ctrader_symbols": list(CTRADER_META.get("symbols") or []),
+        "ctrader_error": str(CTRADER_META.get("error") or ""),
+        "hyperliquid_live": bool(WS_STATUS.get("hyperliquid")),
+    }
+
+
+def _test_feeds_live() -> dict:
+    out: dict = {}
+    ok_oa = bool(FEEDS.get("oanda_api_key") and FEEDS.get("oanda_account_id"))
+    if ok_oa:
+        try:
+            host = "https://api-fxtrade.oanda.com" if FEEDS.get("oanda_env") == "live" else "https://api-fxpractice.oanda.com"
+            url = f"{host}/v3/accounts/{urllib.parse.quote(FEEDS['oanda_account_id'])}/pricing?instruments=XAU_USD"
+            req = urllib.request.Request(url, headers={"Authorization": f"Bearer {FEEDS['oanda_api_key']}", "Accept": "application/json"})
+            with urllib.request.urlopen(req, timeout=6) as r:
+                d = json.loads(r.read().decode("utf-8"))
+            pr = (d.get("prices") or [{}])[0]
+            b0 = (pr.get("bids") or [{}])[0].get("price")
+            a0 = (pr.get("asks") or [{}])[0].get("price")
+            out["oanda"] = {"ok": bool(b0 and a0), "http": r.status, "sample": f"XAU_USD {b0}/{a0}" if (b0 and a0) else "no quotes"}
+        except urllib.error.HTTPError as e:
+            out["oanda"] = {"ok": False, "http": e.code, "error": f"HTTP {e.code}"}
+        except Exception as e:
+            out["oanda"] = {"ok": False, "error": str(e)}
+    if FEEDS.get("tradier_api_key"):
+        try:
+            host = "https://sandbox.tradier.com" if FEEDS.get("tradier_env") == "sandbox" else "https://api.tradier.com"
+            req = urllib.request.Request(
+                f"{host}/v1/markets/quotes?symbols=SPY",
+                headers={"Authorization": f"Bearer {FEEDS['tradier_api_key']}", "Accept": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=6) as r:
+                d = json.loads(r.read().decode("utf-8"))
+            q0 = (d.get("quotes") or {}).get("quote") or {}
+            if isinstance(q0, list):
+                q0 = q0[0] if q0 else {}
+            px = q0.get("last") or q0.get("close")
+            out["tradier"] = {"ok": bool(px), "http": r.status, "sample": f"SPY {px}" if px else "no quote"}
+        except urllib.error.HTTPError as e:
+            out["tradier"] = {"ok": False, "http": e.code, "error": f"HTTP {e.code}"}
+        except Exception as e:
+            out["tradier"] = {"ok": False, "error": str(e)}
+    return out
+
+
+AUTH = _load_auth()
+FEEDS = _load_feeds()
+
+
+def make_session_token() -> str:
+    exp = int(time.time()) + int(AUTH.get("session_ttl_sec", 315360000))
+    payload = base64.urlsafe_b64encode(f"owner:{exp}".encode()).decode().rstrip("=")
+    sig = hmac.new(AUTH["session_secret"].encode(), payload.encode(), hashlib.sha256).hexdigest()
+    return f"{payload}.{sig}"
+
+
+def verify_session_token(token: str) -> bool:
+    if not token or "." not in token:
+        return False
+    payload, sig = token.rsplit(".", 1)
+    expected = hmac.new(AUTH["session_secret"].encode(), payload.encode(), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(sig, expected):
+        return False
+    try:
+        padded = payload + "=" * (-len(payload) % 4)
+        _, exp_s = base64.urlsafe_b64decode(padded).decode().split(":", 1)
+        return int(exp_s) > int(time.time())
+    except Exception:
+        return False
+
+
+def verify_access_key(candidate: str) -> bool:
+    return hmac.compare_digest((candidate or "").strip().upper(), AUTH["access_key"].upper())
+
+
+LOGIN_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<meta name="robots" content="noindex, nofollow, noarchive, nosnippet" />
+<meta name="referrer" content="no-referrer" />
+<title>Quantira Terminal — Private Access</title>
+<link rel="icon" type="image/svg+xml" href="/logo.svg" />
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600;700&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap" rel="stylesheet" />
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    min-height: 100vh; display: grid; place-items: center; padding: 20px;
+    background: radial-gradient(circle at 50% 15%, rgba(37,99,235,0.08), transparent 48%), #f6f7f9;
+    color: #0f172a; font-family: 'Inter', -apple-system, sans-serif;
+  }
+  .card {
+    width: 100%; max-width: 410px; background: #ffffff;
+    border: 1px solid rgba(15,23,42,0.09); border-radius: 16px; padding: 30px 26px;
+    box-shadow: 0 20px 50px rgba(15,23,42,0.08), 0 1px 3px rgba(15,23,42,0.04);
+  }
+  .mark {
+    width: 52px; height: 52px; border-radius: 14px; overflow: hidden;
+    box-shadow: 0 6px 18px rgba(15,23,42,0.10); margin-bottom: 16px;
+  }
+  .mark img { width: 100%; height: 100%; display: block; }
+  h1 { font-family: 'Plus Jakarta Sans', sans-serif; font-size: 26px; font-weight: 800; letter-spacing: -0.02em; line-height: 1.1; color: #0f172a; }
+  h1 span { color: #2563eb; font-weight: 600; }
+  p { margin-top: 8px; font-size: 12.5px; color: #475569; line-height: 1.55; }
+  input {
+    width: 100%; margin-top: 20px; padding: 12px 14px; border-radius: 10px;
+    background: #f8fafc; border: 1px solid #cbd5e1; color: #0f172a;
+    font-family: 'JetBrains Mono', monospace; font-size: 14px; letter-spacing: 0.08em;
+    text-transform: uppercase; outline: none; transition: border-color .18s ease, box-shadow .18s ease;
+  }
+  input:focus { border-color: #2563eb; background: #ffffff; box-shadow: 0 0 0 4px rgba(37,99,235,0.10); }
+  button {
+    width: 100%; margin-top: 12px; padding: 12px; border: 0; border-radius: 10px;
+    background: linear-gradient(135deg, #0f172a 0%, #2563eb 100%); color: #ffffff;
+    font-family: 'Plus Jakarta Sans', sans-serif; font-weight: 700;
+    font-size: 14px; letter-spacing: 0.04em; cursor: pointer;
+    box-shadow: 0 8px 20px rgba(37,99,235,0.22);
+  }
+  button:hover { filter: brightness(1.06); }
+  .err { margin-top: 12px; font-size: 11.5px; color: #e11d48; min-height: 16px; }
+  .foot { margin-top: 16px; font-size: 10.5px; color: #64748b; text-align: center; }
+</style>
+</head>
+<body>
+  <form class="card" id="f">
+    <div class="mark"><img src="/logo.svg" alt="Quantira Terminal" /></div>
+    <h1>Quantira <span>Terminal</span></h1>
+    <p>Private access gate · Enter your personal Access Key to unlock real-time Orderflow, Level 2 DOM &amp; Gamma Exposure.</p>
+    <input id="k" type="password" placeholder="GEX-XXXX-XXXX" autocomplete="off" autofocus required />
+    <button type="submit" id="b">UNLOCK TERMINAL</button>
+    <div class="err" id="e"></div>
+    <div class="foot">Session protected with HMAC-SHA256 HttpOnly cookie</div>
+  </form>
+  <script>
+    document.getElementById('f').addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const btn = document.getElementById('b'), err = document.getElementById('e');
+      btn.disabled = true; err.textContent = '';
+      try {
+        const res = await fetch('/api/login', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ key: document.getElementById('k').value })
+        });
+        const j = await res.json();
+        if (!res.ok || !j.ok) throw new Error(j.error || 'Invalid access key');
+        location.replace('/');
+      } catch (e) {
+        err.textContent = e.message;
+        btn.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>"""
+
+# Alias -> (options underlying, live spot reference)
+ALIASES = {
+    "SPX": ("^SPX", None),
+    "SPXW": ("^SPX", None),
+    "NDX": ("^NDX", None),
+    "USTEC": ("QQQ", "NQ=F"),
+    "NAS100": ("QQQ", "NQ=F"),
+    "NQ": ("QQQ", "NQ=F"),
+    "US500": ("SPY", "ES=F"),
+    "ES": ("SPY", "ES=F"),
+    "XAUUSD": ("GLD", "XAUUSD_BBO"),
+    "XAU": ("GLD", "XAUUSD_BBO"),
+    "GOLD": ("GLD", "GC=F"),
+    "GC": ("GLD", "GC=F"),
+}
+OANDA_MAP = {
+    "XAUUSD": "XAU_USD",
+    "XAU": "XAU_USD",
+    "USTEC": "NAS100_USD",
+    "NAS100": "NAS100_USD",
+    "NQ": "NAS100_USD",
+    "US500": "SPX500_USD",
+    "ES": "SPX500_USD",
+}
+DTE_DAYS = {"0dte": 0.0, "2d": 2.0, "3d": 3.0, "1w": 7.0, "1m": 31.0}
+
+
+def gamma(s: float, k: float, t: float, iv: float) -> float:
+    t = max(t, 1.0 / (365.0 * 24.0))
+    iv = max(iv, 0.02)
+    srt = iv * math.sqrt(t)
+    d1 = (math.log(s / k) + 0.5 * iv * iv * t) / srt
+    return math.exp(-0.5 * d1 * d1) / math.sqrt(2 * math.pi) / (s * srt)
+
+
+def bs_greeks_ext(s: float, k: float, t: float, iv: float) -> tuple[float, float, float, float, float]:
+    """Exact Black-Scholes (r=0) returning (gamma, vanna_per_1pct_iv, charm_per_day, speed_per_1pct_s, zomma_per_1pct_iv)."""
+    t = max(t, 1.0 / (365.0 * 24.0))
+    iv = max(iv, 0.02)
+    srt = iv * math.sqrt(t)
+    d1 = (math.log(s / k) + 0.5 * iv * iv * t) / srt
+    d2 = d1 - srt
+    pdf = math.exp(-0.5 * d1 * d1) / math.sqrt(2.0 * math.pi)
+    g = pdf / (s * srt)
+    # Vanna = dDelta/dVol = -pdf * d2 / iv; per 1% IV move (*0.01)
+    vanna = (-pdf * d2 / iv) * 0.01
+    # Charm (r=0) = dDelta/dt (annualized) = pdf * d2 / (2*t); per calendar day (/365)
+    charm = (pdf * d2 / (2.0 * t)) / 365.0
+    # Speed = dGamma/dS = -(g/S) * (d1/srt + 1); scaled per 1% spot move (* 0.01 * S)
+    speed = -g * (d1 / srt + 1.0) * 0.01
+    # Zomma = dGamma/dVol = g * (d1*d2 - 1) / iv; per 1% IV move (*0.01)
+    zomma = g * (d1 * d2 - 1.0) / iv * 0.01
+    return g, vanna, charm, speed, zomma
+
+
+def calc_max_pain(contracts: list[dict], scale: float = 1.0) -> float | None:
+    """Exact O(N log N) intrinsic payout minimizer across ALL unique real strikes weighted by OI."""
+    if not contracts:
+        return None
+    by_k: dict[float, list[float]] = {}
+    for c in contracts:
+        oi_v = float(c.get("oi") or 0.0)
+        if oi_v <= 0.0:
+            continue
+        k_c = float(c["strike"])
+        slot = by_k.setdefault(k_c, [0.0, 0.0])
+        if c["side"] == "C":
+            slot[0] += oi_v
+        else:
+            slot[1] += oi_v
+    if not by_k:
+        return None
+    ks = sorted(by_k)
+    rem_p = sum(by_k[k][1] for k in ks)
+    rem_pk = sum(k * by_k[k][1] for k in ks)
+    cum_c = 0.0
+    cum_ck = 0.0
+    best_k = ks[0]
+    best_val = float("inf")
+    for p_test in ks:
+        c_oi, p_oi = by_k[p_test]
+        rem_p -= p_oi
+        rem_pk -= p_test * p_oi
+        tot = (p_test * cum_c - cum_ck) + (rem_pk - p_test * rem_p)
+        if tot < best_val:
+            best_val = tot
+            best_k = p_test
+        cum_c += c_oi
+        cum_ck += p_test * c_oi
+    return round(best_k * scale, 2)
+
+
+DEPTH_CACHE: dict[str, tuple[float, dict]] = {}
+FUTURES_CACHE: dict[str, tuple[float, dict]] = {}
+EM_STATS_CACHE: dict[str, tuple[float, dict]] = {}
+GEX_SNAP_PATH = ROOT / "gex_snapshots.json"
+GEX_SNAPS: dict[str, list[dict]] = {}
+GEX_SNAP_LAST_TS: dict[str, float] = {}
+
+
+def _load_gex_snaps() -> None:
+    if not GEX_SNAP_PATH.exists():
+        return
+    try:
+        d = json.loads(GEX_SNAP_PATH.read_text(encoding="utf-8"))
+        if isinstance(d, dict):
+            with LOCK:
+                for k, arr in d.items():
+                    if isinstance(arr, list):
+                        GEX_SNAPS[k] = arr[-96:]
+                        if arr:
+                            GEX_SNAP_LAST_TS[k] = float(arr[-1].get("ts") or 0.0)
+    except Exception:
+        pass
+
+
+def _save_gex_snaps() -> None:
+    try:
+        with LOCK:
+            dump = {k: v[-96:] for k, v in GEX_SNAPS.items()}
+        _atomic_write_text(GEX_SNAP_PATH, json.dumps(dump))
+    except Exception:
+        pass
+
+
+def record_gex_snapshot(frame: dict, force: bool = False) -> dict | None:
+    sym = str(frame.get("symbol") or "").upper()
+    if not sym:
+        return None
+    now_t = time.time()
+    with LOCK:
+        last_t = float(GEX_SNAP_LAST_TS.get(sym) or 0.0)
+        if not force and (now_t - last_t) < 900.0:
+            return None
+        gx = frame.get("greeks_ext") or {}
+        snap = {
+            "ts": round(now_t, 1),
+            "utc": dt.datetime.now(dt.timezone.utc).strftime("%H:%M UTC"),
+            "spot": frame.get("spot"),
+            "call_wall": frame.get("call_wall"),
+            "put_wall": frame.get("put_wall"),
+            "flip": frame.get("flip"),
+            "net_gex": round(float(frame.get("net_gex") or 0.0), 0),
+            "iv": frame.get("iv"),
+            "net_charm": round(float(gx.get("net_charm") or 0.0), 0),
+            "net_vanna": round(float(gx.get("net_vanna") or 0.0), 0),
+            "max_pain": gx.get("max_pain"),
+        }
+        arr = GEX_SNAPS.setdefault(sym, [])
+        arr.append(snap)
+        if len(arr) > 96:
+            del arr[:-96]
+        GEX_SNAP_LAST_TS[sym] = now_t
+    _save_gex_snaps()
+    return snap
+
+
+def get_gex_snapshots(sym: str) -> dict:
+    sym_u = sym.upper().replace("/", "").strip()
+    with LOCK:
+        arr = list(GEX_SNAPS.get(sym_u) or [])
+    deltas = None
+    if len(arr) >= 2:
+        cur = arr[-1]
+        first = arr[0]
+        prev = arr[-2]
+        def _df(a, b, key):
+            try:
+                return round(float(a.get(key) or 0.0) - float(b.get(key) or 0.0), 2)
+            except Exception:
+                return 0.0
+        deltas = {
+            "vs_prev": {k: _df(cur, prev, k) for k in ("spot", "call_wall", "put_wall", "flip", "net_gex", "max_pain", "iv")},
+            "vs_first": {k: _df(cur, first, k) for k in ("spot", "call_wall", "put_wall", "flip", "net_gex", "max_pain", "iv")},
+            "first_utc": first.get("utc"),
+            "prev_utc": prev.get("utc"),
+        }
+    return {"symbol": sym_u, "count": len(arr), "snapshots": arr[-32:], "deltas": deltas}
+
+
+def _ohlc_tick_path_buy_frac(o: float, h: float, l: float, c: float, prev_c: float = 0.0) -> float:
+    """Institutional OHLC tick-path buy-volume fraction (no synthetic randomness)."""
+    rng = h - l
+    if rng > 1e-9:
+        if c >= o:
+            up = rng
+            dn = (o - l) + (h - c)
+        else:
+            dn = rng
+            up = (h - o) + (c - l)
+        return max(0.04, min(0.96, up / max(up + dn, 1e-9)))
+    if prev_c > 0 and c != prev_c:
+        return 0.72 if c > prev_c else 0.28
+    return 0.50
+
+
+def _tv_ws_connect(timeout: float = 5.0) -> tuple[ssl.SSLSocket, bytes]:
+    host = "data.tradingview.com"
+    path = "/socket.io/websocket?from=chart%2F"
+    raw_sock = socket.create_connection((host, 443), timeout=timeout)
+    try:
+        ctx = ssl.create_default_context()
+        ssock = ctx.wrap_socket(raw_sock, server_hostname=host)
+    except Exception:
+        try:
+            raw_sock.close()
+        except Exception:
+            pass
+        raise
+    ssock.settimeout(timeout)
+    key = base64.b64encode(os.urandom(16)).decode("ascii")
+    req = (
+        f"GET {path} HTTP/1.1\r\n"
+        f"Host: {host}\r\n"
+        "Origin: https://www.tradingview.com\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        f"Sec-WebSocket-Key: {key}\r\n"
+        "Sec-WebSocket-Version: 13\r\n"
+        "User-Agent: Mozilla/5.0\r\n\r\n"
+    ).encode("ascii")
+    ssock.sendall(req)
+    buf = b""
+    while b"\r\n\r\n" not in buf:
+        chunk = ssock.recv(4096)
+        if not chunk:
+            ssock.close()
+            raise RuntimeError("TradingView WS handshake closed")
+        buf += chunk
+        if len(buf) > 16384:
+            ssock.close()
+            raise RuntimeError("TradingView WS header overflow")
+    hdr_end = buf.index(b"\r\n\r\n") + 4
+    status_line = buf[:buf.index(b"\r\n")]
+    if b" 101 " not in status_line and not status_line.endswith(b" 101"):
+        ssock.close()
+        raise RuntimeError(f"TradingView WS rejected: {status_line!r}")
+    return ssock, buf[hdr_end:]
+
+
+def _tv_pack_msg(obj_or_str: object) -> bytes:
+    s = obj_or_str if isinstance(obj_or_str, str) else json.dumps(obj_or_str, separators=(",", ":"))
+    return f"~m~{len(s)}~m~{s}".encode("utf-8")
+
+
+def _tv_iter_packets(txt: str):
+    pos = 0
+    n = len(txt)
+    while pos < n and txt.startswith("~m~", pos):
+        end_len = txt.find("~m~", pos + 3)
+        if end_len < 0:
+            break
+        try:
+            ln = int(txt[pos + 3:end_len])
+        except ValueError:
+            break
+        body_start = end_len + 3
+        body_end = body_start + ln
+        if body_end > n:
+            break
+        yield txt[body_start:body_end]
+        pos = body_end
+
+
+def _fetch_tv_bars_batch(
+    req_list: list[tuple[str, str, int, bool, float]],
+    timeout_s: float = 5.5,
+) -> dict[tuple[str, str, bool], list[tuple[int, float, float, float, float, float]]]:
+    """Fetch multiple real TradFi OHLCV series over a single TradingView WS with caching."""
+    now_t = time.time()
+    out: dict[tuple[str, str, bool], list[tuple[int, float, float, float, float, float]]] = {}
+    need: list[tuple[str, str, int, bool]] = []
+    seen_need: set[tuple[str, str, bool]] = set()
+    for tv_sym, tv_iv, n_bars, ext, ttl_s in req_list:
+        ck = (tv_sym, tv_iv, bool(ext))
+        with LOCK:
+            hit = TV_BARS_CACHE.get(ck)
+        if hit and (now_t - hit[0]) < ttl_s and len(hit[1]) >= min(20, n_bars):
+            out[ck] = hit[1]
+        elif ck not in seen_need:
+            seen_need.add(ck)
+            need.append((tv_sym, tv_iv, n_bars, bool(ext)))
+    if not need:
+        return out
+    sock = None
+    res_map: dict[str, list[tuple[int, float, float, float, float, float]]] = {}
+    key_map: dict[str, tuple[str, str, bool]] = {}
+    try:
+        sock, leftover = _tv_ws_connect(timeout=min(4.5, timeout_s))
+        sock.settimeout(timeout_s)
+        buf = bytearray(leftover)
+        # Read initial welcome frame
+        _ws_recv_frame(sock, buf)
+        _ws_send_frame(sock, 1, _tv_pack_msg({"m": "set_auth_token", "p": ["unauthorized_user_token"]}))
+        for idx, (tv_sym, tv_iv, n_bars, ext) in enumerate(need):
+            cs = f"cs_{idx}"
+            ck = (tv_sym, tv_iv, ext)
+            key_map[cs] = ck
+            res_map[cs] = []
+            _ws_send_frame(sock, 1, _tv_pack_msg({"m": "chart_create_session", "p": [cs, ""]}))
+            spec: dict[str, object] = {"symbol": tv_sym, "adjustment": "splits"}
+            if ext:
+                spec["session"] = "extended"
+            _ws_send_frame(sock, 1, _tv_pack_msg({"m": "resolve_symbol", "p": [cs, "sym_1", "=" + json.dumps(spec, separators=(",", ":"))]}))
+            _ws_send_frame(sock, 1, _tv_pack_msg({"m": "create_series", "p": [cs, "sds_1", "s1", "sym_1", tv_iv, int(n_bars), ""]}))
+        done: set[str] = set()
+        frag_parts: list[bytes] = []
+        deadline = time.time() + timeout_s
+        while len(done) < len(need) and time.time() < deadline:
+            fin, op, pl = _ws_recv_frame(sock, buf)
+            if op == 9:
+                _ws_send_frame(sock, 10, pl)
+                continue
+            if op == 8:
+                break
+            if op == 10:
+                continue
+            if op in (1, 0):
+                frag_parts.append(pl)
+                if not fin:
+                    continue
+                txt = b"".join(frag_parts).decode("utf-8", "ignore")
+                frag_parts.clear()
+            else:
+                continue
+            for body in _tv_iter_packets(txt):
+                if body.startswith("~h~"):
+                    _ws_send_frame(sock, 1, _tv_pack_msg(body))
+                    continue
+                if not body.startswith("{"):
+                    continue
+                try:
+                    o = json.loads(body)
+                except Exception:
+                    continue
+                m = o.get("m")
+                p = o.get("p") or []
+                if m == "timescale_update" and len(p) >= 2 and p[0] in res_map:
+                    s_arr = (((p[1].get("sds_1")) or {}).get("s")) or []
+                    dst = res_map[p[0]]
+                    for r in s_arr:
+                        v = r.get("v") or []
+                        if len(v) >= 6:
+                            try:
+                                dst.append((int(float(v[0])), float(v[1]), float(v[2]), float(v[3]), float(v[4]), max(0.0, float(v[5] or 0.0))))
+                            except Exception:
+                                pass
+                elif m in ("series_completed", "series_error", "symbol_error") and p and p[0] in res_map:
+                    done.add(p[0])
+    except Exception:
+        pass
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:
+                pass
+    save_t = time.time()
+    for cs, ck in key_map.items():
+        rows = res_map.get(cs) or []
+        if rows:
+            dedup = {r[0]: r for r in rows}
+            sorted_rows = [dedup[k] for k in sorted(dedup)]
+            with LOCK:
+                TV_BARS_CACHE[ck] = (save_t, sorted_rows)
+                if len(TV_BARS_CACHE) > 96:
+                    for ok_k in sorted(TV_BARS_CACHE, key=lambda k: TV_BARS_CACHE[k][0])[:-96]:
+                        TV_BARS_CACHE.pop(ok_k, None)
+            out[ck] = sorted_rows
+        else:
+            with LOCK:
+                prev = TV_BARS_CACHE.get(ck)
+            if prev and prev[1]:
+                out[ck] = prev[1]
+    return out
+
+
+def _fetch_swissquote_interbank_book(pair: str = "XAU/USD") -> dict | None:
+    """Real multi-venue Interbank XAU/USD or XAG/USD orderbook tiers from Swissquote Bank SA."""
+    now_t = time.time()
+    with LOCK:
+        hit = SWISSQUOTE_BOOK_CACHE.get(pair)
+    if hit and (now_t - hit[0]) < 0.8:
+        return hit[1]
+    try:
+        req = urllib.request.Request(
+            f"https://forex-data-feed.swissquote.com/public-quotes/bboquotes/instrument/{pair}",
+            headers={"User-Agent": eng.UA, "Accept": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=3.0) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        if not isinstance(data, list) or not data:
+            return hit[1] if hit else None
+        bids: list[dict] = []
+        asks: list[dict] = []
+        for venue in data:
+            topo = venue.get("topo") or {}
+            v_name = str(topo.get("platform") or topo.get("server") or "Interbank")
+            if "CapitalMarkets" in v_name:
+                v_short = "SQ-CM"
+            elif "SwissquoteLtd" in v_name:
+                v_short = "SQ-Ltd"
+            else:
+                v_short = v_name[:8]
+            for prof in (venue.get("spreadProfilePrices") or []):
+                p_name = str(prof.get("spreadProfile") or "std").upper()
+                b_px = float(prof.get("bid") or 0.0)
+                a_px = float(prof.get("ask") or 0.0)
+                b_sp = float(prof.get("bidSpread") or 0.0)
+                a_sp = float(prof.get("askSpread") or 0.0)
+                if b_px > 0:
+                    bids.append({"price": b_px, "venue": v_short, "tier": p_name, "spread": b_sp})
+                if a_px > 0:
+                    asks.append({"price": a_px, "venue": v_short, "tier": p_name, "spread": a_sp})
+        if not bids or not asks:
+            return hit[1] if hit else None
+        out = {"pair": pair, "bids": bids, "asks": asks, "ts": now_t}
+        with LOCK:
+            SWISSQUOTE_BOOK_CACHE[pair] = (now_t, out)
+        return out
+    except Exception:
+        return hit[1] if hit else None
+
+
+def _fetch_duka_jetta_hour(duka_sym: str, hour_ts: int) -> list[tuple[int, float, float, float, float]]:
+    """Fetch & decode real millisecond Swiss ECN Bid/Ask ticks from jetta.dukascopy.com (zero WAF, zero crypto!)."""
+    dt_h = dt.datetime.fromtimestamp((hour_ts // 3600) * 3600, dt.timezone.utc)
+    h_key = dt_h.strftime("%Y/%m/%d/%H")
+    ck = (duka_sym, h_key)
+    now_t = time.time()
+    cur_hour_start = int(now_t // 3600) * 3600
+    is_cur_hour = ((hour_ts // 3600) * 3600) >= cur_hour_start
+    with LOCK:
+        hit = DUKA_HOUR_CACHE.get(ck)
+    if hit:
+        ttl = 4.0 if is_cur_hour else (3600.0 if hit[1] else 300.0)
+        if (now_t - hit[0]) < ttl:
+            return hit[1]
+    url = f"https://jetta.dukascopy.com/v1/ticks/{duka_sym}/{h_key}"
+    try:
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": eng.UA, "Referer": "https://www.dukascopy.com/", "Accept": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=4.5) as resp:
+            if resp.status != 200:
+                return hit[1] if hit else []
+            raw = resp.read()
+        j = json.loads(raw.decode("utf-8"))
+        times = j.get("times") or []
+        bids = j.get("bids") or []
+        asks = j.get("asks") or []
+        bvs = j.get("bidVolumes") or []
+        avs = j.get("askVolumes") or []
+        n = min(len(times), len(bids), len(asks), len(bvs), len(avs))
+        if n <= 0 or j.get("bid") is None or j.get("ask") is None:
+            with LOCK:
+                DUKA_HOUR_CACHE[ck] = (now_t, [])
+            return []
+        t_cur = int(j["timestamp"])
+        mult = float(j.get("multiplier") or 0.001)
+        b_cur = float(j["bid"])
+        a_cur = float(j["ask"])
+        out: list[tuple[int, float, float, float, float]] = []
+        for idx in range(n):
+            t_cur += int(times[idx])
+            b_cur += float(bids[idx]) * mult
+            a_cur += float(asks[idx]) * mult
+            bv = max(0.0, float(bvs[idx] or 0.0))
+            av = max(0.0, float(avs[idx] or 0.0))
+            if b_cur > 0 and a_cur >= b_cur:
+                out.append((t_cur, b_cur, a_cur, bv, av))
+        with LOCK:
+            DUKA_HOUR_CACHE[ck] = (now_t, out)
+            if len(DUKA_HOUR_CACHE) > 96:
+                for ok_k in sorted(DUKA_HOUR_CACHE, key=lambda k: DUKA_HOUR_CACHE[k][0])[:-96]:
+                    DUKA_HOUR_CACHE.pop(ok_k, None)
+        return out
+    except Exception:
+        return hit[1] if hit else []
+
+
+def _fetch_duka_jetta_recent_ticks(
+    sym_u: str,
+    ref_end_ts: int | None = None,
+    n_hours: int = 4,
+    max_probe_back: int = 8,
+) -> tuple[str, list[tuple[int, float, float, float, float]]]:
+    """Fetch the most recent active UTC hours of real Dukascopy ECN ticks in parallel."""
+    duka_sym = DUKA_JETTA_MAP.get(sym_u)
+    if not duka_sym:
+        return "", []
+    with LOCK:
+        known_h = DUKA_LAST_ACTIVE_H.get(duka_sym, 0)
+    if ref_end_ts and ref_end_ts > 0:
+        anchor_h = (int(ref_end_ts) // 3600) * 3600
+    elif known_h > 0:
+        anchor_h = known_h
+    else:
+        anchor_h = (int(time.time()) // 3600) * 3600
+    # Step back at most max_probe_back hours to find the latest active market hour (handles weekend/holiday close)
+    cand_hours = [anchor_h - i * 3600 for i in range(max(1, n_hours))]
+    fetched: dict[int, list[tuple[int, float, float, float, float]]] = {}
+    with ThreadPoolExecutor(max_workers=min(8, len(cand_hours))) as ex:
+        futs = {h: ex.submit(_fetch_duka_jetta_hour, duka_sym, h) for h in cand_hours}
+        for h, fu in futs.items():
+            try:
+                fetched[h] = fu.result() or []
+            except Exception:
+                fetched[h] = []
+    if not any(fetched.values()) and max_probe_back > n_hours:
+        extra_h = [anchor_h - i * 3600 for i in range(n_hours, max_probe_back)]
+        with ThreadPoolExecutor(max_workers=min(8, len(extra_h))) as ex:
+            futs = {h: ex.submit(_fetch_duka_jetta_hour, duka_sym, h) for h in extra_h}
+            for h, fu in futs.items():
+                try:
+                    fetched[h] = fu.result() or []
+                except Exception:
+                    fetched[h] = []
+    # Also fetch earlier hours before the first active hour if we only grabbed the close edge
+    active_h = sorted(h for h, r in fetched.items() if r)
+    if not active_h:
+        return duka_sym, []
+    with LOCK:
+        if active_h[-1] > DUKA_LAST_ACTIVE_H.get(duka_sym, 0):
+            DUKA_LAST_ACTIVE_H[duka_sym] = active_h[-1]
+    if len(active_h) < n_hours:
+        min_a = active_h[0]
+        fill_h = [min_a - i * 3600 for i in range(1, n_hours - len(active_h) + 1)]
+        with ThreadPoolExecutor(max_workers=min(4, len(fill_h))) as ex:
+            futs = {h: ex.submit(_fetch_duka_jetta_hour, duka_sym, h) for h in fill_h}
+            for h, fu in futs.items():
+                try:
+                    rows = fu.result() or []
+                    if rows:
+                        fetched[h] = rows
+                except Exception:
+                    pass
+    all_ticks: list[tuple[int, float, float, float, float]] = []
+    for h in sorted(fetched):
+        if fetched[h]:
+            all_ticks.extend(fetched[h])
+    return duka_sym, all_ticks
+
+
+def _aggregate_duka_ticks(
+    ticks: list[tuple[int, float, float, float, float]],
+    b_sec: int,
+) -> tuple[dict[int, dict], dict[int, list]]:
+    """Aggregate real millisecond Bid/Ask ticks into exact Lee-Ready/quote-rule delta, CVD wicks & VWAP/Abs peak."""
+    if not ticks:
+        return {}, {}
+    aggs: dict[int, dict] = {}
+    bins_by_bk: dict[int, dict[float, list[float]]] = {}
+    prev_mid = 0.0
+    prev_bv = 0.0
+    prev_av = 0.0
+    last_sign = 1.0
+    for ts_ms, bid, ask, bv, av in ticks:
+        mid = (bid + ask) * 0.5
+        if prev_mid > 0.0:
+            d_mid = mid - prev_mid
+            if d_mid > 1e-9:
+                last_sign = 1.0
+            elif d_mid < -1e-9:
+                last_sign = -1.0
+            else:
+                imb_d = (bv - prev_bv) - (av - prev_av)
+                if imb_d > 1e-6:
+                    last_sign = 1.0
+                elif imb_d < -1e-6:
+                    last_sign = -1.0
+        prev_mid = mid
+        prev_bv = bv
+        prev_av = av
+        is_buy = last_sign > 0.0
+        # Quote-liquidity tick volume (av consumed on lift, bv hit on sell, min 1.0 floor)
+        q_raw = max(av if is_buy else bv, 0.0)
+        q = q_raw if q_raw > 0 else max((bv + av) * 0.5, 1.0)
+        signed_q = q if is_buy else -q
+        bk = ((ts_ms // 1000) // b_sec) * b_sec
+        sl = aggs.get(bk)
+        if sl is None:
+            sl = {
+                "tot": q, "buy": q if is_buy else 0.0, "sell": 0.0 if is_buy else q,
+                "pv": mid * q, "lo": mid, "hi": mid,
+                "d_run": signed_q, "d_hi": max(0.0, signed_q), "d_lo": min(0.0, signed_q),
+                "ticks": 1,
+            }
+            aggs[bk] = sl
+        else:
+            sl["tot"] += q
+            if is_buy:
+                sl["buy"] += q
+            else:
+                sl["sell"] += q
+            sl["pv"] += mid * q
+            if mid < sl["lo"]:
+                sl["lo"] = mid
+            if mid > sl["hi"]:
+                sl["hi"] = mid
+            run = sl["d_run"] + signed_q
+            sl["d_run"] = run
+            if run > sl["d_hi"]:
+                sl["d_hi"] = run
+            if run < sl["d_lo"]:
+                sl["d_lo"] = run
+            sl["ticks"] += 1
+        # Bin mid price into ~20 slices per candle range (round dynamically by instrument scale)
+        p_step = 0.01 if mid < 500 else (0.1 if mid < 5000 else 0.5)
+        pk = round(round(mid / p_step) * p_step, 3)
+        bm = bins_by_bk.setdefault(bk, {})
+        bsl = bm.get(pk)
+        if bsl is None:
+            bm[pk] = [q if is_buy else 0.0, 0.0 if is_buy else q]
+        elif is_buy:
+            bsl[0] += q
+        else:
+            bsl[1] += q
+
+    fp_out: dict[int, list] = {}
+    for bk, sl in aggs.items():
+        lo_p = sl["lo"]
+        hi_p = sl["hi"]
+        span = max(hi_p - lo_p, 1e-9)
+        bm = bins_by_bk.get(bk) or {}
+        abs_px = sl["pv"] / max(sl["tot"], 1e-9)
+        abs_max = -1.0
+        vol_px = abs_px
+        vol_max = -1.0
+        for pk, (bp, sp) in bm.items():
+            ab = 2.0 * min(bp, sp)
+            vt = bp + sp
+            if ab > abs_max:
+                abs_max = ab
+                abs_px = pk
+            if vt > vol_max:
+                vol_max = vt
+                vol_px = pk
+        f_abs = max(0.0, min(1.0, (abs_px - lo_p) / span)) if (hi_p - lo_p) > 1e-9 else 0.5
+        f_vol = max(0.0, min(1.0, (vol_px - lo_p) / span)) if (hi_p - lo_p) > 1e-9 else 0.5
+        # mode=6: Dukascopy Jetta real millisecond ECN Bid/Ask tick microstructure!
+        fp_out[bk] = [round(f_abs, 4), round(max(abs_max, 0.0), 2), round(f_vol, 4), round(max(vol_max, 0.0), 2), round(sl["buy"], 2), round(sl["sell"], 2), 6]
+    return aggs, fp_out
+
+
+def _fetch_cboe_multi_book(sym_u: str) -> dict | None:
+    """Real multi-venue Cboe U.S. Equities order book + last 40 prints (EDGX + BZX + BYX + EDGA, HTTP 200 keyless!)."""
+    if sym_u not in CBOE_BOOK_SYMS:
+        return None
+    now_t = time.time()
+    with LOCK:
+        hit = CBOE_BOOK_CACHE.get(sym_u)
+    if hit and (now_t - hit[0]) < 1.2:
+        return hit[1]
+    exchs = ("edgx", "bzx", "byx", "edga")
+
+    def _get_one(ex: str) -> tuple[str, dict | None]:
+        try:
+            req = urllib.request.Request(
+                f"https://www.cboe.com/json/{ex}/book/{sym_u}",
+                headers={"User-Agent": eng.UA, "Referer": f"https://www.cboe.com/us/equities/market_statistics/book/{sym_u}/", "Accept": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=3.5) as r:
+                if r.status != 200:
+                    return ex.upper(), None
+                j = json.loads(r.read().decode("utf-8"))
+                return ex.upper(), (j.get("data") if j.get("success") else None)
+        except Exception:
+            return ex.upper(), None
+
+    raw_ex: dict[str, dict] = {}
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        for nm, d in ex.map(_get_one, exchs):
+            if d:
+                raw_ex[nm] = d
+    if not raw_ex:
+        return hit[1] if hit else None
+
+    bid_agg: dict[float, list] = {}  # px -> [qty, set(venues)]
+    ask_agg: dict[float, list] = {}
+    prints: list[dict] = []
+    tot_vol = 0.0
+    last_px = 0.0
+    status_lbl = ""
+    ts_lbl = ""
+    for ex_nm, d in raw_ex.items():
+        tot_vol += float(d.get("volume") or 0.0)
+        if not last_px and float(d.get("last") or 0.0) > 0:
+            last_px = float(d["last"])
+        if not status_lbl and d.get("status"):
+            status_lbl = str(d["status"])
+        if not ts_lbl and d.get("timestamp"):
+            ts_lbl = str(d["timestamp"])
+        for row in (d.get("bids") or []):
+            if len(row) >= 2:
+                qty, px = float(row[0] or 0.0), round(float(row[1] or 0.0), 4)
+                if qty > 0 and px > 0:
+                    sl = bid_agg.setdefault(px, [0.0, set()])
+                    sl[0] += qty
+                    sl[1].add(ex_nm)
+        for row in (d.get("asks") or []):
+            if len(row) >= 2:
+                qty, px = float(row[0] or 0.0), round(float(row[1] or 0.0), 4)
+                if qty > 0 and px > 0:
+                    sl = ask_agg.setdefault(px, [0.0, set()])
+                    sl[0] += qty
+                    sl[1].add(ex_nm)
+        # Parse trade rows: ['HH:MM:SS', 'qty', 'price', 'HH:MM:SS.ffffff']
+        date_part = str(d.get("timestamp") or "")[:10]
+        for idx_t, tr in enumerate(d.get("trades") or []):
+            if len(tr) >= 3:
+                try:
+                    t_str = str(tr[3] if len(tr) >= 4 else tr[0])
+                    qty = float(tr[1] or 0.0)
+                    px = float(tr[2] or 0.0)
+                    if qty <= 0 or px <= 0:
+                        continue
+                    ts_ms = 0
+                    if date_part and len(t_str) >= 8:
+                        iso = f"{date_part}T{t_str[:15]}+00:00"
+                        try:
+                            # Cboe book timestamps are US/Eastern wall clock -> convert to UTC epoch
+                            naive = dt.datetime.strptime(f"{date_part} {t_str[:15]}", "%Y-%m-%d %H:%M:%S.%f" if "." in t_str[:15] else "%Y-%m-%d %H:%M:%S")
+                            et_tz = ZoneInfo("America/New_York")
+                            ts_ms = int(naive.replace(tzinfo=et_tz).timestamp() * 1000)
+                        except Exception:
+                            ts_ms = int(now_t * 1000) - idx_t * 1000
+                    prints.append({
+                        "venue": ex_nm,
+                        "time": t_str[:8],
+                        "ts_ms": ts_ms,
+                        "price": px,
+                        "qty": qty,
+                    })
+                except Exception:
+                    pass
+    prints.sort(key=lambda x: (x["ts_ms"], x["price"]))
+    # Assign aggressor side via tick rule across merged Cboe matching-engine prints
+    prev_p = 0.0
+    last_s = "BUY"
+    for p_it in prints:
+        if prev_p > 0:
+            if p_it["price"] > prev_p:
+                last_s = "BUY"
+            elif p_it["price"] < prev_p:
+                last_s = "SELL"
+        p_it["side"] = last_s
+        prev_p = p_it["price"]
+    out = {
+        "symbol": sym_u,
+        "venues": sorted(raw_ex.keys()),
+        "bids": sorted([[px, v[0], "+".join(sorted(v[1]))] for px, v in bid_agg.items()], key=lambda x: -x[0]),
+        "asks": sorted([[px, v[0], "+".join(sorted(v[1]))] for px, v in ask_agg.items()], key=lambda x: x[0]),
+        "prints": prints,
+        "volume": tot_vol,
+        "last": last_px,
+        "status": status_lbl,
+        "timestamp": ts_lbl,
+        "ts": now_t,
+    }
+    with LOCK:
+        CBOE_BOOK_CACHE[sym_u] = (now_t, out)
+    return out
+
+
+def _fetch_sina_futures_bbo() -> dict[str, dict]:
+    """Single-shot real L1 BBO + contract bid/ask sizes for CME NQ, ES, COMEX GC, London XAU (~1.1s)."""
+    now_t = time.time()
+    with LOCK:
+        hit = SINA_BBO_CACHE.get("_all")
+    if hit and (now_t - hit[0]) < 1.5:
+        return hit[1]
+    try:
+        req = urllib.request.Request(
+            "https://hq.sinajs.cn/list=hf_GC,hf_NQ,hf_ES,hf_XAU",
+            headers={"User-Agent": eng.UA, "Referer": "https://finance.sina.com.cn/"},
+        )
+        with urllib.request.urlopen(req, timeout=3.0) as r:
+            txt = r.read().decode("gb18030", errors="ignore")
+        parsed: dict[str, dict] = {}
+        for line in txt.splitlines():
+            if not line.startswith("var hq_str_"):
+                continue
+            eq = line.find("=")
+            if eq < 0:
+                continue
+            code = line[len("var hq_str_"):eq].strip()
+            val = line[eq + 1:].strip().strip('";')
+            parts = val.split(",")
+            if len(parts) < 12:
+                continue
+            bid = float(parts[2] or 0.0) if parts[2] else 0.0
+            ask = float(parts[3] or 0.0) if parts[3] else 0.0
+            b_sz = float(parts[10] or 0.0) if parts[10] else 0.0
+            a_sz = float(parts[11] or 0.0) if parts[11] else 0.0
+            if bid > 0 and ask >= bid:
+                parsed[code] = {"bid": bid, "ask": ask, "bid_size": b_sz, "ask_size": a_sz, "ts_str": parts[6]}
+        if parsed:
+            with LOCK:
+                SINA_BBO_CACHE["_all"] = (now_t, parsed)
+        return parsed
+    except Exception:
+        return hit[1] if hit else {}
+
+
+def _fetch_em_comex_gc_tape() -> list[dict]:
+    """Real COMEX GC00Y contract prints (price, contracts, side 1=SELL/2=BUY) from Eastmoney."""
+    now_t = time.time()
+    with LOCK:
+        hit = EM_GC_TAPE_CACHE.get("GC")
+    if hit and (now_t - hit[0]) < 8.0:
+        return hit[1]
+    try:
+        req = urllib.request.Request(
+            "https://push2.eastmoney.com/api/qt/stock/details/get?secid=101.GC00Y&pos=-60&fields1=f1,f2,f3,f4&fields2=f51,f52,f53,f54,f55",
+            headers={"User-Agent": eng.UA, "Accept": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=5.5) as r:
+            j = json.loads(r.read().decode("utf-8"))
+        dets = ((j.get("data") or {}).get("details")) or []
+        out: list[dict] = []
+        base_ms = int(now_t * 1000)
+        for ix, row in enumerate(dets):
+            ps = str(row).split(",")
+            if len(ps) < 5:
+                continue
+            px = float(ps[1] or 0.0)
+            qty = float(ps[2] or 0.0)
+            side_c = str(ps[4])
+            if px <= 0 or qty <= 0:
+                continue
+            out.append({
+                "id": 900000 + ix,
+                "ts_ms": base_ms - (len(dets) - ix) * 1000,
+                "time_lbl": ps[0],
+                "price": px,
+                "qty": qty,
+                "side": "SELL" if side_c == "1" else "BUY",
+                "buy_v": 0.0 if side_c == "1" else qty,
+                "sell_v": qty if side_c == "1" else 0.0,
+            })
+        if out:
+            with LOCK:
+                EM_GC_TAPE_CACHE["GC"] = (now_t, out)
+        return out
+    except Exception:
+        return hit[1] if hit else []
+
+
+def _build_depth_walls(sym_u: str, bids_raw: list, asks_raw: list, source_lbl: str, px_scale: float = 1.0) -> dict:
+    best_bid = float(bids_raw[0][0]) * px_scale
+    best_ask = float(asks_raw[0][0]) * px_scale
+    mid = (best_bid + best_ask) * 0.5
+    is_top20 = len(bids_raw) <= 25 and len(asks_raw) <= 25
+    if mid >= 20000:
+        step = 1.0 if is_top20 else 10.0
+    elif mid >= 5000:
+        step = 0.25 if is_top20 else 2.5
+    elif mid >= 1000:
+        step = 0.10 if is_top20 else 1.0
+    else:
+        step = 0.02 if is_top20 else 0.25
+    b_map: dict[float, list[float]] = {}
+    a_map: dict[float, list[float]] = {}
+    bid_usd_tot = 0.0
+    ask_usd_tot = 0.0
+    for p_s, q_s in bids_raw:
+        pf_raw, qf = float(p_s), float(q_s)
+        if not (pf_raw > 0 and qf > 0):
+            continue
+        usd = pf_raw * qf
+        pf = pf_raw * px_scale
+        bid_usd_tot += usd
+        bk = round(pf, 2) if is_top20 else round(math.floor(pf / step) * step, 2)
+        sl = b_map.setdefault(bk, [0.0, 0.0])
+        sl[0] += qf
+        sl[1] += usd
+    for p_s, q_s in asks_raw:
+        pf_raw, qf = float(p_s), float(q_s)
+        if not (pf_raw > 0 and qf > 0):
+            continue
+        usd = pf_raw * qf
+        pf = pf_raw * px_scale
+        ask_usd_tot += usd
+        bk = round(pf, 2) if is_top20 else round(math.ceil(pf / step) * step, 2)
+        sl = a_map.setdefault(bk, [0.0, 0.0])
+        sl[0] += qf
+        sl[1] += usd
+    top_bids = [
+        {"price": k, "qty": round(v[0], 4), "usd": round(v[1], 0), "dist_pct": round((k - mid) / mid * 100.0, 3)}
+        for k, v in (sorted(b_map.items(), key=lambda kv: -kv[0])[:10] if is_top20 else sorted(b_map.items(), key=lambda kv: -kv[1][1])[:10])
+    ]
+    top_asks = [
+        {"price": k, "qty": round(v[0], 4), "usd": round(v[1], 0), "dist_pct": round((k - mid) / mid * 100.0, 3)}
+        for k, v in (sorted(a_map.items(), key=lambda kv: kv[0])[:10] if is_top20 else sorted(a_map.items(), key=lambda kv: -kv[1][1])[:10])
+    ]
+    tot = bid_usd_tot + ask_usd_tot
+    return {
+        "symbol": sym_u,
+        "supported": True,
+        "unit_mode": "usd",
+        "source": source_lbl,
+        "ws_live": "WS" in source_lbl,
+        "mid": round(mid, 2),
+        "best_bid": round(best_bid, 2),
+        "best_ask": round(best_ask, 2),
+        "bucket_step": step,
+        "bid_usd_total": round(bid_usd_tot, 0),
+        "ask_usd_total": round(ask_usd_tot, 0),
+        "imbalance_pct": round((bid_usd_tot / tot * 100.0) if tot > 0 else 50.0, 1),
+        "bids": top_bids,
+        "asks": top_asks,
+        "updated": dt.datetime.now(dt.timezone.utc).strftime("%H:%M:%S.%f")[:-5] + " UTC",
+    }
+
+
+def fetch_hyperliquid_l2(symbol: str) -> dict:
+    """Real 24/7 Hyperliquid L2 Order Book (Crypto + HIP-3 TradFi perp DEX xyz:*, zero API key!)."""
+    sym_u = symbol.upper().replace("/", "").strip()
+    coin = HL_L2_MAP.get(sym_u)
+    if not coin:
+        return {"symbol": sym_u, "supported": False, "reason": f"No Hyperliquid L2 market mapped for {sym_u}.", "bids": [], "asks": []}
+    now_t = time.time()
+    with LOCK:
+        bk = HL_L2_BOOK.get(coin)
+        ws_ok = bool(WS_STATUS.get("hyperliquid"))
+    if not bk or (now_t - float(bk.get("ts") or 0.0)) > 8.0:
+        try:
+            req = urllib.request.Request(
+                "https://api.hyperliquid.xyz/info",
+                data=json.dumps({"type": "l2Book", "coin": coin}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "User-Agent": eng.UA},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=4.5) as r:
+                j = json.loads(r.read().decode("utf-8"))
+            lv = j.get("levels") or [[], []]
+            if lv[0] and lv[1]:
+                bk = {"coin": coin, "bids": lv[0][:20], "asks": lv[1][:20], "ts": now_t, "ws": False}
+                with LOCK:
+                    HL_L2_BOOK[coin] = bk
+        except Exception as e:
+            if not bk:
+                return {"symbol": sym_u, "supported": False, "reason": f"Hyperliquid L2 unavailable: {e}", "bids": [], "asks": []}
+    bids_raw = bk.get("bids") or []
+    asks_raw = bk.get("asks") or []
+    if not bids_raw or not asks_raw:
+        return {"symbol": sym_u, "supported": False, "reason": "Empty Hyperliquid L2 book", "bids": [], "asks": []}
+    best_b = float(bids_raw[0]["px"])
+    best_a = float(asks_raw[0]["px"])
+    mid = (best_b + best_a) * 0.5
+    b_rows = []
+    a_rows = []
+    b_usd = 0.0
+    a_usd = 0.0
+    for x in bids_raw[:15]:
+        px, sz, cnt = float(x["px"]), float(x["sz"]), int(x.get("n") or 1)
+        u = px * sz
+        b_usd += u
+        b_rows.append({"price": px, "qty": sz, "usd": round(u, 0), "n": cnt, "tier_label": f"{cnt} ord", "dist_pct": round((px - mid) / mid * 100.0, 4)})
+    for x in asks_raw[:15]:
+        px, sz, cnt = float(x["px"]), float(x["sz"]), int(x.get("n") or 1)
+        u = px * sz
+        a_usd += u
+        a_rows.append({"price": px, "qty": sz, "usd": round(u, 0), "n": cnt, "tier_label": f"{cnt} ord", "dist_pct": round((px - mid) / mid * 100.0, 4)})
+    tot_u = b_usd + a_usd
+    is_hip3 = ":" in coin
+    lbl = f"Hyperliquid {'HIP-3 Perp' if is_hip3 else 'Perp'} L2 ({coin} · {'WS' if (ws_ok and bk.get('ws')) else 'REST'} · {len(b_rows)}B/{len(a_rows)}A)"
+    return {
+        "symbol": sym_u,
+        "coin": coin,
+        "supported": True,
+        "unit_mode": "hl_l2",
+        "source": lbl,
+        "ws_live": bool(ws_ok and bk.get("ws")),
+        "mid": round(mid, 4 if mid < 50 else 2),
+        "best_bid": best_b,
+        "best_ask": best_a,
+        "bucket_step": 0.01,
+        "bid_usd_total": round(b_usd, 0),
+        "ask_usd_total": round(a_usd, 0),
+        "imbalance_pct": round((b_usd / tot_u * 100.0) if tot_u > 0 else 50.0, 1),
+        "bids": b_rows,
+        "asks": a_rows,
+        "updated": dt.datetime.now(dt.timezone.utc).strftime("%H:%M:%S.%f")[:-5] + " UTC",
+    }
+
+
+def fetch_orderbook_walls(symbol: str) -> dict:
+    """Real L2/Interbank Book:
+    - Priority 0 (when ctrader_* configured): cTrader Open API Broker LP Real Level 2 DOM.
+    - BTC/ETH: Binance Vision 100ms WebSocket L2 Depth.
+    - XAUUSD/GOLD/XAG: Swissquote Bank SA Multi-Venue Interbank Book (9 Tiers).
+    - US Equities/ETFs: Cboe 4-Venue Real Equities Order Book (EDGX/BZX/BYX/EDGA).
+    - US Indices: Sina CME Futures L1 BBO / Live Institutional BBO."""
+    sym_u = symbol.upper().replace("/", "").strip()
+    now_t = time.time()
+    # Priority 0: Live cTrader Open API Broker LP Level 2 DOM (auto-activates when user sets ctrader_* keys!)
+    with LOCK:
+        ct_d = CTRADER_DEPTH_BOOK.get(sym_u)
+        ct_ok = bool(WS_STATUS.get("ctrader"))
+    if ct_d and (now_t - float(ct_d.get("ts") or 0.0)) < 15.0 and ct_d.get("bids") and ct_d.get("asks"):
+        bids_s = sorted(ct_d["bids"].values(), key=lambda x: -x["price"])[:10]
+        asks_s = sorted(ct_d["asks"].values(), key=lambda x: x["price"])[:10]
+        best_b, best_a = bids_s[0]["price"], asks_s[0]["price"]
+        mid = (best_b + best_a) * 0.5
+        b_tot = sum(x["size"] for x in bids_s)
+        a_tot = sum(x["size"] for x in asks_s)
+        tot = b_tot + a_tot
+        return {
+            "symbol": sym_u,
+            "supported": True,
+            "unit_mode": "ctrader_l2",
+            "source": f"cTrader Open API LP L2 DOM ({ct_d.get('sym_name', sym_u)} · {'WS' if ct_ok else 'buf'} · {len(bids_s)}B/{len(asks_s)}A)",
+            "ws_live": ct_ok,
+            "mid": round(mid, 3 if mid < 5000 else 2),
+            "best_bid": best_b,
+            "best_ask": best_a,
+            "bucket_step": 0.01,
+            "bid_usd_total": round(sum(x["price"] * x["size"] for x in bids_s), 0),
+            "ask_usd_total": round(sum(x["price"] * x["size"] for x in asks_s), 0),
+            "imbalance_pct": round((b_tot / tot * 100.0) if tot > 0 else 50.0, 1),
+            "bids": [{"price": x["price"], "qty": x["size"], "usd": round(x["price"] * x["size"], 0), "tier_label": "LP L2", "dist_pct": round((x["price"] - mid) / mid * 100.0, 4)} for x in bids_s],
+            "asks": [{"price": x["price"], "qty": x["size"], "usd": round(x["price"] * x["size"], 0), "tier_label": "LP L2", "dist_pct": round((x["price"] - mid) / mid * 100.0, 4)} for x in asks_s],
+            "updated": dt.datetime.now(dt.timezone.utc).strftime("%H:%M:%S.%f")[:-5] + " UTC",
+        }
+    if sym_u in ("BTC", "ETH"):
+        with LOCK:
+            ws_d = WS_DEPTH_RAW.get(sym_u)
+            ws_ok = bool(WS_STATUS.get("binance"))
+        if ws_d and (now_t - float(ws_d.get("ts") or 0.0)) < 10.0 and ws_d.get("bids") and ws_d.get("asks"):
+            lbl = f"Binance Vision WS {sym_u}USDT depth20@100ms" if ws_ok else f"Binance Vision {sym_u}USDT L2 (buffered)"
+            out = _build_depth_walls(sym_u, ws_d["bids"], ws_d["asks"], lbl)
+            with LOCK:
+                DEPTH_CACHE[sym_u] = (now_t, out)
+            return out
+        with LOCK:
+            hit = DEPTH_CACHE.get(sym_u)
+        if hit and (now_t - hit[0]) < 1.5:
+            return hit[1]
+        try:
+            raw = eng.fetch_json(f"https://data-api.binance.vision/api/v3/depth?symbol={sym_u}USDT&limit=1000", timeout=8)
+        except Exception as e:
+            if hit and hit[1]:
+                return {**hit[1], "stale": True}
+            return {"symbol": sym_u, "supported": True, "unit_mode": "usd", "bids": [], "asks": [], "error": f"depth fetch failed: {e}"}
+        bids_raw = raw.get("bids") or []
+        asks_raw = raw.get("asks") or []
+        if not bids_raw or not asks_raw:
+            if hit and hit[1]:
+                return {**hit[1], "stale": True}
+            return {"symbol": sym_u, "supported": True, "unit_mode": "usd", "bids": [], "asks": [], "error": "empty depth"}
+        out = _build_depth_walls(sym_u, bids_raw, asks_raw, f"Binance Vision {sym_u}USDT L2 Depth (1000 lvls)")
+        with LOCK:
+            DEPTH_CACHE[sym_u] = (now_t, out)
+        return out
+
+    # Precious metals: Swissquote Bank SA Multi-Venue Interbank Book (9 real tiers, zero crypto!)
+    if sym_u in ("XAUUSD", "XAU", "GOLD", "GC", "XAGUSD", "XAG"):
+        pair = "XAG/USD" if sym_u in ("XAGUSD", "XAG") else "XAU/USD"
+        sqb = _fetch_swissquote_interbank_book(pair)
+        if sqb and sqb["bids"] and sqb["asks"]:
+            best_b = max(x["price"] for x in sqb["bids"])
+            best_a = min(x["price"] for x in sqb["asks"])
+            sq_mid = (best_b + best_a) * 0.5
+            basis = 0.0
+            with LOCK:
+                tc = LIVE_TICK_CACHE.get(sym_u)
+                ref_sp = float((tc or {}).get("tick", {}).get("spot") or 0.0)
+            if sym_u in ("GOLD", "GC") and ref_sp > 0 and sq_mid > 0 and abs(ref_sp - sq_mid) / sq_mid < 0.05:
+                basis = ref_sp - sq_mid
+            mid = sq_mid + basis
+            bids_sorted = sorted(sqb["bids"], key=lambda x: (-x["price"], x["spread"]))
+            asks_sorted = sorted(sqb["asks"], key=lambda x: (x["price"], x["spread"]))
+            b_out = [
+                {
+                    "price": round(x["price"] + basis, 3),
+                    "qty": round(x["spread"], 1),
+                    "usd": 0,
+                    "tier_label": f"{x['venue']} {x['tier']}",
+                    "spread_pts": round(x["spread"], 1),
+                    "dist_pct": round(((x["price"] + basis) - mid) / mid * 100.0, 4),
+                }
+                for x in bids_sorted[:9]
+            ]
+            a_out = [
+                {
+                    "price": round(x["price"] + basis, 3),
+                    "qty": round(x["spread"], 1),
+                    "usd": 0,
+                    "tier_label": f"{x['venue']} {x['tier']}",
+                    "spread_pts": round(x["spread"], 1),
+                    "dist_pct": round(((x["price"] + basis) - mid) / mid * 100.0, 4),
+                }
+                for x in asks_sorted[:9]
+            ]
+            return {
+                "symbol": sym_u,
+                "supported": True,
+                "unit_mode": "interbank_tiers",
+                "source": f"Swissquote Bank SA Multi-Venue Interbank Book ({len(bids_sorted)} Bid / {len(asks_sorted)} Ask Tiers)",
+                "ws_live": False,
+                "mid": round(mid, 3),
+                "best_bid": round(best_b + basis, 3),
+                "best_ask": round(best_a + basis, 3),
+                "bucket_step": 0.01,
+                "bid_usd_total": 0,
+                "ask_usd_total": 0,
+                "imbalance_pct": None,
+                "bids": b_out,
+                "asks": a_out,
+                "updated": dt.datetime.now(dt.timezone.utc).strftime("%H:%M:%S.%f")[:-5] + " UTC",
+            }
+        return {"symbol": sym_u, "supported": False, "reason": f"Swissquote {pair} Interbank Book temporarily unavailable.", "bids": [], "asks": []}
+
+    # US Equities / ETFs: Real Multi-Venue Cboe Matching-Engine Order Book (EDGX + BZX + BYX + EDGA)!
+    if sym_u in CBOE_BOOK_SYMS:
+        cb = _fetch_cboe_multi_book(sym_u)
+        if cb and cb.get("bids") and cb.get("asks"):
+            best_b = float(cb["bids"][0][0])
+            best_a = float(cb["asks"][0][0])
+            mid = (best_b + best_a) * 0.5
+            b_usd_tot = sum(float(x[0]) * float(x[1]) for x in cb["bids"])
+            a_usd_tot = sum(float(x[0]) * float(x[1]) for x in cb["asks"])
+            tot_u = b_usd_tot + a_usd_tot
+            b_rows = [
+                {
+                    "price": round(float(x[0]), 2),
+                    "qty": round(float(x[1]), 0),
+                    "usd": round(float(x[0]) * float(x[1]), 0),
+                    "tier_label": str(x[2]),
+                    "dist_pct": round((float(x[0]) - mid) / mid * 100.0, 4),
+                }
+                for x in cb["bids"][:10]
+            ]
+            a_rows = [
+                {
+                    "price": round(float(x[0]), 2),
+                    "qty": round(float(x[1]), 0),
+                    "usd": round(float(x[0]) * float(x[1]), 0),
+                    "tier_label": str(x[2]),
+                    "dist_pct": round((float(x[0]) - mid) / mid * 100.0, 4),
+                }
+                for x in cb["asks"][:10]
+            ]
+            v_str = "/".join(cb["venues"])
+            return {
+                "symbol": sym_u,
+                "supported": True,
+                "unit_mode": "usd",
+                "source": f"Cboe U.S. Equities Live Book ({v_str} · {len(b_rows)}B/{len(a_rows)}A · {cb.get('status') or 'Book'})",
+                "ws_live": False,
+                "mid": round(mid, 2),
+                "best_bid": round(best_b, 2),
+                "best_ask": round(best_a, 2),
+                "bucket_step": 0.01,
+                "bid_usd_total": round(b_usd_tot, 0),
+                "ask_usd_total": round(a_usd_tot, 0),
+                "imbalance_pct": round((b_usd_tot / tot_u * 100.0) if tot_u > 0 else 50.0, 1),
+                "bids": b_rows,
+                "asks": a_rows,
+                "updated": dt.datetime.now(dt.timezone.utc).strftime("%H:%M:%S.%f")[:-5] + " UTC",
+            }
+
+    # US Indices / Equities / ETFs fallback: Real L1 Institutional BBO (Sina CME/COMEX sizes / OANDA / Biquote / Yahoo)
+    spec = TRADFI_TV_SPEC.get(sym_u)
+    tv_sym = spec[0] if spec else sym_u
+    bid_p, ask_p, bid_sz, ask_sz, bbo_src = 0.0, 0.0, 0.0, 0.0, ""
+    if sym_u in SINA_FUT_MAP:
+        s_code, s_lbl = SINA_FUT_MAP[sym_u]
+        sb = _fetch_sina_futures_bbo().get(s_code)
+        if sb and sb.get("bid", 0) > 0 and sb.get("ask", 0) >= sb.get("bid", 0):
+            with LOCK:
+                tc_s = LIVE_TICK_CACHE.get(sym_u)
+                ref_s = float((tc_s or {}).get("tick", {}).get("spot") or 0.0)
+            s_mid = (sb["bid"] + sb["ask"]) * 0.5
+            if ref_s <= 0 or abs(s_mid - ref_s) / ref_s <= 0.03:
+                bid_p, ask_p = float(sb["bid"]), float(sb["ask"])
+                bid_sz, ask_sz = float(sb.get("bid_size") or 0.0), float(sb.get("ask_size") or 0.0)
+                bbo_src = f"Sina {s_lbl} L1 BBO"
+    if bid_p <= 0 and sym_u in BIQUOTE_MAP:
+        bq = fetch_biquote_quote(BIQUOTE_MAP[sym_u])
+        if bq and bq.get("bid", 0) > 0 and bq.get("ask", 0) > 0:
+            bid_p, ask_p = float(bq["bid"]), float(bq["ask"])
+            bbo_src = f"Biquote MT5 ({bq.get('source', 'OTC')})"
+    with LOCK:
+        tq = dict(TRADFI_QUOTES.get(tv_sym) or {})
+    if tq.get("bid", 0) > 0 and tq.get("ask", 0) > 0:
+        if bid_p <= 0 or float(tq.get("bid_size") or 0) > 0:
+            bid_p, ask_p = float(tq["bid"]), float(tq["ask"])
+            bid_sz = float(tq.get("bid_size") or 0.0)
+            ask_sz = float(tq.get("ask_size") or 0.0)
+            bbo_src = f"{tv_sym} Live BBO"
+    if bid_p <= 0 or ask_p <= 0:
+        yh_sym = "NQ=F" if sym_u in ("USTEC", "NQ", "NAS100") else ("ES=F" if sym_u in ("US500", "ES") else ("^SPX" if sym_u in ("SPX", "SPXW") else sym_u))
+        try:
+            q_yh = (fetch_yahoo_quotes([yh_sym]) or {}).get(yh_sym) or {}
+            qb, qa = float(q_yh.get("bid") or 0.0), float(q_yh.get("ask") or 0.0)
+            q_reg = float(q_yh.get("regularMarketPrice") or 0.0)
+            if qb > 0 and qa > 0 and (q_reg <= 0 or abs(((qb + qa) * 0.5) - q_reg) / q_reg <= 0.02):
+                bid_p, ask_p = qb, qa
+                bid_sz = float(q_yh.get("bidSize") or 0.0)
+                ask_sz = float(q_yh.get("askSize") or 0.0)
+                bbo_src = f"Yahoo L1 ({yh_sym})"
+        except Exception:
+            pass
+    if bid_p > 0 and ask_p > 0 and ask_p >= bid_p:
+        mid = (bid_p + ask_p) * 0.5
+        tot_sz = bid_sz + ask_sz
+        return {
+            "symbol": sym_u,
+            "supported": True,
+            "unit_mode": "l1_bbo",
+            "source": f"L1 Institutional BBO ({bbo_src} — Full L2 requires paid CME/TotalView license)",
+            "ws_live": bool(WS_STATUS.get("tradfi")),
+            "mid": round(mid, 2),
+            "best_bid": round(bid_p, 2),
+            "best_ask": round(ask_p, 2),
+            "bucket_step": 0.01,
+            "bid_usd_total": round(bid_sz * bid_p, 0) if bid_sz > 0 else 0,
+            "ask_usd_total": round(ask_sz * ask_p, 0) if ask_sz > 0 else 0,
+            "imbalance_pct": round(bid_sz / tot_sz * 100.0, 1) if tot_sz > 0 else None,
+            "bids": [{"price": round(bid_p, 2), "qty": bid_sz, "usd": round(bid_sz * bid_p, 0) if bid_sz > 0 else 0, "tier_label": "L1 BID", "dist_pct": round((bid_p - mid) / mid * 100.0, 4)}],
+            "asks": [{"price": round(ask_p, 2), "qty": ask_sz, "usd": round(ask_sz * ask_p, 0) if ask_sz > 0 else 0, "tier_label": "L1 ASK", "dist_pct": round((ask_p - mid) / mid * 100.0, 4)}],
+            "updated": dt.datetime.now(dt.timezone.utc).strftime("%H:%M:%S.%f")[:-5] + " UTC",
+        }
+    return {
+        "symbol": sym_u,
+        "supported": False,
+        "reason": f"No live L1/L2 bid-ask book for {sym_u} right now (cash index / closed session; full CME/TotalView L2 requires paid license).",
+        "bids": [],
+        "asks": [],
+    }
+
+
+def fetch_futures_metrics(symbol: str) -> dict:
+    """Real crypto perpetual Funding Rate, Open Interest & Basis via Hyperliquid + Gate.io (BTC/ETH only)."""
+    sym_u = symbol.upper().replace("/", "").strip()
+    if sym_u not in ("BTC", "ETH"):
+        return {
+            "symbol": sym_u,
+            "supported": False,
+            "reason": "Perpetual Funding/OI applies to crypto perpetuals (BTC/ETH via Hyperliquid + Gate.io)",
+        }
+    now_t = time.time()
+    with LOCK:
+        hit = FUTURES_CACHE.get(sym_u)
+    if hit and (now_t - hit[0]) < 12.0:
+        return hit[1]
+
+    hl_data = None
+    gate_data = None
+
+    def _get_hl():
+        req = urllib.request.Request(
+            "https://api.hyperliquid.xyz/info",
+            data=json.dumps({"type": "metaAndAssetCtxs"}).encode(),
+            headers={"Content-Type": "application/json", "User-Agent": "Mozilla/5.0"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=6) as r:
+            d = json.loads(r.read().decode("utf-8"))
+        names = [x["name"] for x in d[0]["universe"]]
+        if sym_u not in names:
+            return None
+        ctx = d[1][names.index(sym_u)]
+        oracle = float(ctx.get("oraclePx") or 0.0)
+        mark = float(ctx.get("markPx") or 0.0)
+        oi_coin = float(ctx.get("openInterest") or 0.0)
+        f_1h = float(ctx.get("funding") or 0.0)
+        return {
+            "venue": "Hyperliquid Perp",
+            "mark_px": mark,
+            "oracle_px": oracle,
+            "basis_usd": round(mark - oracle, 2),
+            "basis_pct": round(((mark - oracle) / oracle * 100.0) if oracle > 0 else 0.0, 4),
+            "funding_1h_pct": round(f_1h * 100.0, 5),
+            "funding_8h_pct": round(f_1h * 8.0 * 100.0, 5),
+            "oi_coin": round(oi_coin, 2),
+            "oi_usd": round(oi_coin * oracle, 0),
+            "vol_24h_usd": round(float(ctx.get("dayNtlVlm") or 0.0), 0),
+        }
+
+    def _get_gate():
+        req = urllib.request.Request(
+            f"https://api.gateio.ws/api/v4/futures/usdt/tickers?contract={sym_u}_USDT",
+            headers={"User-Agent": "Mozilla/5.0"},
+        )
+        with urllib.request.urlopen(req, timeout=6) as r:
+            arr = json.loads(r.read().decode("utf-8"))
+        if not arr:
+            return None
+        g = arr[0]
+        mk = float(g.get("mark_price") or 0.0)
+        ix = float(g.get("index_price") or 0.0)
+        f8 = float(g.get("funding_rate") or 0.0)
+        t_sz = float(g.get("total_size") or 0.0)
+        q_mult = float(g.get("quanto_multiplier") or 0.0)
+        oi_usd_g = round(t_sz * q_mult * mk, 0) if (t_sz > 0 and q_mult > 0 and mk > 0) else None
+        return {
+            "venue": "Gate.io USDT-M Perp",
+            "mark_px": mk,
+            "index_px": ix,
+            "basis_usd": round(mk - ix, 2),
+            "basis_pct": round(((mk - ix) / ix * 100.0) if ix > 0 else 0.0, 4),
+            "funding_8h_pct": round(f8 * 100.0, 5),
+            "oi_usd": oi_usd_g,
+            "vol_24h_usd": round(float(g.get("volume_24h_settle") or 0.0), 0),
+        }
+
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        f1 = ex.submit(_get_hl)
+        f2 = ex.submit(_get_gate)
+        try:
+            hl_data = f1.result()
+        except Exception:
+            hl_data = None
+        try:
+            gate_data = f2.result()
+        except Exception:
+            gate_data = None
+
+    if not hl_data and not gate_data and hit and hit[1]:
+        return {**hit[1], "stale": True}
+    out = {
+        "symbol": sym_u,
+        "supported": True,
+        "hyperliquid": hl_data,
+        "gate": gate_data,
+        "updated": dt.datetime.now(dt.timezone.utc).strftime("%H:%M:%S UTC"),
+    }
+    if hl_data or gate_data:
+        with LOCK:
+            FUTURES_CACHE[sym_u] = (now_t, out)
+    return out
+
+
+def compute_em_stats(symbol: str) -> dict:
+    """100% real causal historical EM respect stats using trailing 20-day Realized Volatility (RV20) on real D1 bars."""
+    sym_u = symbol.upper().replace("/", "").strip()
+    now_t = time.time()
+    with LOCK:
+        hit = EM_STATS_CACHE.get(sym_u)
+    if hit and (now_t - hit[0]) < 600.0:
+        return hit[1]
+    try:
+        res = fetch_superchart_candles(sym_u, "d1", tail_only=False)
+    except Exception as e:
+        if hit and hit[1]:
+            return {**hit[1], "stale": True}
+        return {"symbol": sym_u, "supported": False, "reason": f"D1 history unavailable: {e}"}
+    bars = res.get("bars") or []
+    ann = math.sqrt(365.0) if sym_u in ("BTC", "ETH") else math.sqrt(252.0)
+    win = 20
+    if len(bars) < win + 15:
+        return {"symbol": sym_u, "supported": False, "reason": "Insufficient real D1 history"}
+    n_look = min(len(bars) - 1, 365 if sym_u in ("BTC", "ETH") else 252)
+    start_i = max(win + 1, len(bars) - n_look)
+    tot = in_05_c = in_10_c = in_10_hl = revisit_pc = 0
+    last_rv = 0.0
+    last_em1 = 0.0
+    for i in range(start_i, len(bars)):
+        rets = []
+        for j in range(i - win, i):
+            c0 = float(bars[j - 1]["c"])
+            c1 = float(bars[j]["c"])
+            if c0 > 0 and c1 > 0:
+                rets.append(math.log(c1 / c0))
+        if len(rets) < 15:
+            continue
+        mu = sum(rets) / len(rets)
+        sd = math.sqrt(sum((r - mu) ** 2 for r in rets) / max(1, len(rets) - 1))
+        rv_ann = sd * ann
+        prev_c = float(bars[i - 1]["c"])
+        cur = bars[i]
+        em_1 = prev_c * sd  # exact 1-day 1-sigma move (causal RV20)
+        em_05 = em_1 * 0.5
+        if em_1 <= 0:
+            continue
+        # Count closed days in historical stats; store latest day separately
+        if i < len(bars) - 1:
+            tot += 1
+            if abs(float(cur["c"]) - prev_c) <= em_05:
+                in_05_c += 1
+            if abs(float(cur["c"]) - prev_c) <= em_1:
+                in_10_c += 1
+            if float(cur["h"]) <= prev_c + em_1 and float(cur["l"]) >= prev_c - em_1:
+                in_10_hl += 1
+            if float(cur["l"]) <= prev_c <= float(cur["h"]):
+                revisit_pc += 1
+        last_rv = rv_ann * 100.0
+        last_em1 = em_1
+    if tot < 1 or last_em1 <= 0:
+        if hit and hit[1]:
+            return {**hit[1], "stale": True}
+        return {"symbol": sym_u, "supported": False, "reason": "Insufficient non-zero daily range for RV20"}
+    cur_b = bars[-1]
+    prev_b = bars[-2]
+    used_pct = round(abs(float(cur_b["c"]) - float(prev_b["c"])) / last_em1 * 100.0, 1)
+    rng_used_pct = round((float(cur_b["h"]) - float(cur_b["l"])) / (2.0 * last_em1) * 100.0, 1)
+    out = {
+        "symbol": sym_u,
+        "supported": True,
+        "basis": "Causal 20-session Realized Vol (RV20) on real D1 bars (not past option IV)",
+        "sessions": tot,
+        "close_in_05_pct": round(100.0 * in_05_c / max(1, tot), 1),
+        "close_in_10_pct": round(100.0 * in_10_c / max(1, tot), 1),
+        "hl_in_10_pct": round(100.0 * in_10_hl / max(1, tot), 1),
+        "revisit_prev_close_pct": round(100.0 * revisit_pc / max(1, tot), 1),
+        "rv20_pct": round(last_rv, 2),
+        "em1_today": round(last_em1, 2),
+        "prev_close": round(float(prev_b["c"]), 2),
+        "today_move_vs_em_pct": used_pct,
+        "today_range_vs_2em_pct": rng_used_pct,
+        "source": res.get("source", ""),
+    }
+    with LOCK:
+        EM_STATS_CACHE[sym_u] = (now_t, out)
+    return out
+
+
+def get_watchlist_snapshot() -> dict:
+    items = []
+    for sym in RADAR_SYMS:
+        with LOCK:
+            rc = RADAR_CACHE.get(sym)
+            fc = CACHE.get(f"{sym}|0dte") or CACHE.get(f"{sym}|0dte|oi")
+            tc = LIVE_TICK_CACHE.get(sym)
+        fr = fc[1] if fc else None
+        now_w = time.time()
+        tc_fresh = bool(tc and tc.get("tick") and (now_w - float(tc.get("ts") or 0.0)) < 10.0)
+        sp = float((tc["tick"]["spot"] if tc_fresh else (rc["spot"] if (rc and rc.get("spot")) else (fr["spot"] if fr else 0.0))) or 0.0)
+        cw = float((fr["call_wall"] if fr else (rc.get("call_wall") if rc else 0.0)) or 0.0)
+        pw = float((fr["put_wall"] if fr else (rc.get("put_wall") if rc else 0.0)) or 0.0)
+        zg = float((fr["flip"] if fr else (rc.get("flip") if rc else 0.0)) or 0.0)
+        ng = float((fr["net_gex"] if fr else (rc.get("net_gex") if rc else 0.0)) or 0.0)
+        gx = (fr.get("greeks_ext") or {}) if fr else {}
+        nc = gx.get("net_charm") if gx else (rc.get("net_charm") if rc else None)
+        nv = gx.get("net_vanna") if gx else (rc.get("net_vanna") if rc else None)
+        mp_v = gx.get("max_pain") if gx else (rc.get("max_pain") if rc else None)
+        iv_v = fr.get("iv") if fr else (rc.get("iv") if rc else None)
+        loaded = bool(fr or rc)
+        flip_ok = bool(fr.get("flip_exists", True)) if fr else True
+        items.append({
+            "symbol": sym,
+            "spot": round(sp, 2) if sp > 0 else None,
+            "regime": ("+GEX" if (ng >= 0 and (not flip_ok or zg <= 0 or sp >= zg)) else "-GEX") if loaded else "—",
+            "net_gex": round(ng, 0) if loaded else None,
+            "call_wall": cw or None,
+            "put_wall": pw or None,
+            "flip": zg or None,
+            "cw_dist_pct": round((cw - sp) / sp * 100.0, 2) if (sp > 0 and cw > 0) else None,
+            "pw_dist_pct": round((pw - sp) / sp * 100.0, 2) if (sp > 0 and pw > 0) else None,
+            "zg_dist_pct": round((zg - sp) / sp * 100.0, 2) if (sp > 0 and zg > 0) else None,
+            "net_charm": round(float(nc), 0) if nc is not None else None,
+            "net_vanna": round(float(nv), 0) if nv is not None else None,
+            "max_pain": mp_v,
+            "iv": iv_v,
+            "market_state": (rc.get("market_state") if (rc and rc.get("market_state")) else (fr.get("market_state") if fr else "")),
+        })
+    return {"items": items, "updated": dt.datetime.now(dt.timezone.utc).strftime("%H:%M:%S UTC")}
+
+
+VP_REFS_CACHE: dict[str, tuple[float, dict]] = {}
+
+
+def _is_us_dst_utc(ts_sec: float) -> bool:
+    """Exact US Eastern DST rule (2nd Sunday Mar 07:00 UTC to 1st Sunday Nov 06:00 UTC); zero tzdata dependency."""
+    d_utc = dt.datetime.fromtimestamp(ts_sec, dt.timezone.utc)
+    yr = d_utc.year
+    mar1 = dt.datetime(yr, 3, 1, 7, 0, tzinfo=dt.timezone.utc)
+    # weekday(): Mon=0..Sun=6; days until first Sunday = (6 - mar1.weekday()) % 7
+    dst_start = mar1 + dt.timedelta(days=(6 - mar1.weekday()) % 7 + 7)
+    nov1 = dt.datetime(yr, 11, 1, 6, 0, tzinfo=dt.timezone.utc)
+    dst_end = nov1 + dt.timedelta(days=(6 - nov1.weekday()) % 7)
+    return dst_start <= d_utc < dst_end
+
+
+def _ny_dt(ts_sec: float) -> dt.datetime:
+    off_h = -4 if _is_us_dst_utc(ts_sec) else -5
+    return dt.datetime.fromtimestamp(ts_sec, dt.timezone(dt.timedelta(hours=off_h)))
+
+
+def _us_exp_close_utc(exp_val) -> float:
+    """Convert YYYY-MM-DD or midnight-UTC exp_ts to exact 16:00 ET (20:00 UTC EDT / 21:00 UTC EST) timestamp."""
+    if isinstance(exp_val, str):
+        d_obj = dt.datetime.strptime(exp_val[:10], "%Y-%m-%d").date()
+    else:
+        ts_f = float(exp_val)
+        if ts_f % 86400 != 0:
+            return ts_f
+        d_obj = dt.datetime.fromtimestamp(ts_f, dt.timezone.utc).date()
+    noon_utc = dt.datetime(d_obj.year, d_obj.month, d_obj.day, 17, 0, tzinfo=dt.timezone.utc).timestamp()
+    close_h_utc = 20 if _is_us_dst_utc(noon_utc) else 21
+    return dt.datetime(d_obj.year, d_obj.month, d_obj.day, close_h_utc, 0, tzinfo=dt.timezone.utc).timestamp()
+
+
+def _easter_date(yr: int) -> dt.date:
+    a = yr % 19
+    b = yr // 100
+    c = yr % 100
+    d = b // 4
+    e = b % 4
+    f = (b + 8) // 25
+    g = (b - f + 1) // 3
+    h = (19 * a + b - d - g + 15) % 30
+    i = c // 4
+    k = c % 4
+    l_v = (32 + 2 * e + 2 * i - h - k) % 7
+    m = (a + 11 * h + 22 * l_v) // 451
+    month = (h + l_v - 7 * m + 114) // 31
+    day = ((h + l_v - 7 * m + 114) % 31) + 1
+    return dt.date(yr, month, day)
+
+
+def _us_market_holiday_name(d_date: dt.date) -> str:
+    yr = d_date.year
+    def _obs(dt_in: dt.date) -> dt.date:
+        if dt_in.weekday() == 5:
+            return dt_in - dt.timedelta(days=1)
+        if dt_in.weekday() == 6:
+            return dt_in + dt.timedelta(days=1)
+        return dt_in
+    def _nth_wd(m: int, wd: int, n: int) -> dt.date:
+        first = dt.date(yr, m, 1)
+        return first + dt.timedelta(days=(wd - first.weekday()) % 7 + 7 * (n - 1))
+    def _last_wd(m: int, wd: int) -> dt.date:
+        nxt = dt.date(yr + (1 if m == 12 else 0), 1 if m == 12 else m + 1, 1)
+        last = nxt - dt.timedelta(days=1)
+        return last - dt.timedelta(days=(last.weekday() - wd) % 7)
+    hols = {
+        _obs(dt.date(yr, 1, 1)): "New Year's Day",
+        _obs(dt.date(yr + 1, 1, 1)): "New Year's Day",
+        _nth_wd(1, 0, 3): "Martin Luther King Jr. Day",
+        _nth_wd(2, 0, 3): "Presidents' Day",
+        _easter_date(yr) - dt.timedelta(days=2): "Good Friday",
+        _last_wd(5, 0): "Memorial Day",
+        _obs(dt.date(yr, 6, 19)): "Juneteenth",
+        _obs(dt.date(yr, 7, 4)): "Independence Day",
+        _nth_wd(9, 0, 1): "Labor Day",
+        _nth_wd(11, 3, 4): "Thanksgiving Day",
+        _obs(dt.date(yr, 12, 25)): "Christmas Day",
+    }
+    return hols.get(d_date, "")
+
+
+def _is_market_open_now(sym: str, ts_sec: float | None = None) -> tuple[bool, str]:
+    sym_u = str(sym or "").upper().replace("/", "").strip()
+    if sym_u in ("BTC", "ETH"):
+        return True, "OPEN"
+    now_t = time.time() if ts_sec is None else float(ts_sec)
+    d_ny = _ny_dt(now_t)
+    wd = d_ny.weekday()  # Mon=0..Sun=6
+    hm = d_ny.hour * 60 + d_ny.minute
+    hol = _us_market_holiday_name(d_ny.date())
+    if wd == 5:
+        return False, "CLOSED"
+    if sym_u in ("USTEC", "NQ", "NAS100", "US500", "ES", "XAUUSD", "XAU", "GOLD", "GC"):
+        if hol in ("New Year's Day", "Good Friday", "Christmas Day"):
+            return False, "CLOSED"
+        if wd == 6:
+            return (hm >= 1080, "GLOBEX" if hm >= 1080 else "CLOSED")
+        if wd == 4 and hm >= 1020:
+            return False, "CLOSED"
+        if 1020 <= hm < 1080:
+            return False, "CLOSED"
+        return True, ("RTH" if 570 <= hm < 960 else "GLOBEX")
+    if sym_u in ("SPX", "SPXW"):
+        if wd == 6 or hol:
+            return False, "CLOSED"
+        if 570 <= hm <= 975:
+            return True, "REGULAR"
+        return False, "CLOSED"
+    if wd == 6 or hol:
+        return False, "CLOSED"
+    if 570 <= hm < 960:
+        return True, "REGULAR"
+    if 240 <= hm < 570:
+        return True, "PRE"
+    if 960 <= hm < 1200:
+        return True, "POST"
+    return False, "CLOSED"
+
+
+def _calc_vp_summary_py(bars_slice: list[dict], n_bins: int = 800, va_frac: float = 0.70, label: str = "") -> dict | None:
+    """Exact 800-row / 70% Value Area volume profile summary matching frontend SVP math."""
+    if not bars_slice or len(bars_slice) < 3:
+        return None
+    lo = float("inf")
+    hi = float("-inf")
+    real_cnt = 0
+    for b in bars_slice:
+        if b["l"] < lo:
+            lo = b["l"]
+        if b["h"] > hi:
+            hi = b["h"]
+        if b["v"] > 0:
+            real_cnt += 1
+    if not (hi > lo) or real_cnt < 2:
+        return None
+    bins = [0.0] * n_bins
+    step = (hi - lo) / n_bins
+    tot_v = 0.0
+    for b in bars_slice:
+        v = b["v"]
+        if v <= 0:
+            continue
+        b0 = max(0, min(n_bins - 1, int((b["l"] - lo) / step)))
+        b1 = max(b0, min(n_bins - 1, int((b["h"] - lo) / step)))
+        per = v / (b1 - b0 + 1)
+        for k in range(b0, b1 + 1):
+            bins[k] += per
+        tot_v += v
+    if tot_v <= 0:
+        return None
+    poc_b = 0
+    max_bv = bins[0]
+    for k in range(1, n_bins):
+        if bins[k] > max_bv:
+            max_bv = bins[k]
+            poc_b = k
+    acc = max_bv
+    lo_b = poc_b
+    hi_b = poc_b
+    target = tot_v * va_frac
+    while acc < target and (lo_b > 0 or hi_b < n_bins - 1):
+        v_dn = bins[lo_b - 1] if lo_b > 0 else -1.0
+        v_up = bins[hi_b + 1] if hi_b < n_bins - 1 else -1.0
+        if v_up >= v_dn:
+            hi_b += 1
+            acc += bins[hi_b]
+        else:
+            lo_b -= 1
+            acc += bins[lo_b]
+    lvns: list[float] = []
+    if hi_b - lo_b >= 6 and max_bv > 0:
+        for k in range(max(1, lo_b + 1), min(n_bins - 1, hi_b)):
+            if bins[k] > 0 and bins[k] <= bins[k - 1] and bins[k] <= bins[k + 1] and bins[k] < max_bv * 0.45:
+                lvns.append((bins[k], round(lo + (k + 0.5) * step, 2)))
+        lvns_sorted = [p for _, p in sorted(lvns, key=lambda x: x[0])]
+        picked_lvns: list[float] = []
+        min_gap = max((hi - lo) * 0.04, 1e-6)
+        for pv in lvns_sorted:
+            if all(abs(pv - qv) >= min_gap for qv in picked_lvns):
+                picked_lvns.append(pv)
+            if len(picked_lvns) >= 3:
+                break
+        lvns = picked_lvns
+    return {
+        "label": label,
+        "start_ts": bars_slice[0]["ts"],
+        "end_ts": bars_slice[-1]["ts"],
+        "poc": round(lo + (poc_b + 0.5) * step, 2),
+        "vah": round(lo + (hi_b + 1) * step, 2),
+        "val": round(lo + lo_b * step, 2),
+        "lvns": lvns,
+        "bars": len(bars_slice),
+        "vol": round(tot_v, 2),
+    }
+
+
+def fetch_vp_refs(symbol: str) -> dict:
+    """Real multi-week 5m Volume Profile reference levels (PW, PD, pON POC/VAH/VAL; 800 rows / 70% VA)."""
+    sym_u = symbol.upper().replace("/", "").strip()
+    now_t = time.time()
+    ttl = 180.0 if sym_u in ("BTC", "ETH") else 300.0
+    with LOCK:
+        hit = VP_REFS_CACHE.get(sym_u)
+    if hit and (now_t - hit[0]) < ttl:
+        return hit[1]
+
+    bars: list[dict] = []
+    source_lbl = ""
+    try:
+        if sym_u in ("BTC", "ETH"):
+            # 5 parallel pages x 1000 5m klines = 17.4 full days -> ALWAYS covers full PW (Mon-Sun), PD & pON!
+            now_ms = int(now_t // 300) * 300 * 1000
+            def _fetch_bn_p(p_idx: int):
+                u = f"https://data-api.binance.vision/api/v3/klines?symbol={sym_u}USDT&interval=5m&limit=1000"
+                if p_idx > 0:
+                    end_ms = now_ms - p_idx * 1000 * 300 * 1000 + 300 * 1000
+                    u += f"&endTime={end_ms}"
+                return eng.fetch_json(u, timeout=10)
+            by_ts: dict[float, dict] = {}
+            with ThreadPoolExecutor(max_workers=5) as ex:
+                futs = [ex.submit(_fetch_bn_p, i) for i in range(5)]
+                for fu in futs:
+                    try:
+                        rows = fu.result()
+                    except Exception:
+                        continue
+                    for r in rows or []:
+                        cl = float(r[4])
+                        if cl > 0:
+                            ts = float(r[0]) / 1000.0
+                            by_ts[ts] = {
+                                "ts": ts,
+                                "h": max(float(r[2]), float(r[1]), cl),
+                                "l": min(float(r[3]), float(r[1]), cl),
+                                "c": cl,
+                                "v": max(0.0, float(r[5] or 0.0)),
+                            }
+            bars = [by_ts[k] for k in sorted(by_ts)]
+            source_lbl = f"Binance Vision {sym_u}USDT (5m · 800 rows · 70% VA)"
+        else:
+            if sym_u in ("USTEC", "NQ", "NAS100"):
+                yh_sym = "NQ=F"
+            elif sym_u in ("US500", "ES", "SPX", "SPXW"):
+                yh_sym = "ES=F"
+            elif sym_u in ("XAUUSD", "XAU", "GOLD", "GC"):
+                yh_sym = "GC=F"
+            else:
+                yh_sym, _ = ALIASES.get(sym_u, (sym_u, None))
+            cookie_hdr, _ = get_yahoo_session()
+            enc = urllib.parse.quote(yh_sym, safe="")
+            data = _yahoo_get_json(
+                f"https://query2.finance.yahoo.com/v8/finance/chart/{enc}?interval=5m&range=30d&includePrePost=true",
+                cookie_hdr,
+                timeout=14,
+            )
+            res = data["chart"]["result"][0]
+            ts_list = res.get("timestamp") or []
+            q0 = (res.get("indicators") or {}).get("quote", [{}])[0]
+            opens = q0.get("open") or []
+            highs = q0.get("high") or []
+            lows = q0.get("low") or []
+            closes = q0.get("close") or []
+            vols = q0.get("volume") or []
+            tmp_b: list[dict] = []
+            for idx, (t, op, hi, lo, cl) in enumerate(zip(ts_list, opens, highs, lows, closes)):
+                if cl is None or float(cl) <= 0:
+                    continue
+                cf = float(cl)
+                of = float(op) if op is not None and float(op) > 0 else cf
+                hf = max(float(hi) if hi is not None and float(hi) > 0 else cf, of, cf)
+                lf = min(float(lo) if lo is not None and float(lo) > 0 else cf, of, cf)
+                vf = float(vols[idx]) if idx < len(vols) and vols[idx] is not None and float(vols[idx]) > 0 else 0.0
+                tmp_b.append({"ts": float(t), "h": hf, "l": lf, "c": cf, "v": vf})
+            # Additive basis alignment to live cash/CFD spot (matches fetch_superchart_candles!)
+            basis = 0.0
+            basis_ok = False
+            basis_tag = ""
+            need_basis = sym_u in ("USTEC", "NQ", "NAS100", "US500", "ES", "SPX", "SPXW", "XAUUSD", "XAU")
+            if tmp_b and need_basis:
+                live_spot = 0.0
+                with LOCK:
+                    tc = LIVE_TICK_CACHE.get(sym_u)
+                    if tc and tc.get("tick") and (now_t - float(tc.get("ts") or 0.0)) <= 120.0:
+                        live_spot = float(tc["tick"].get("spot") or 0.0)
+                    if live_spot <= 0:
+                        rc = RADAR_CACHE.get(sym_u)
+                        if rc:
+                            live_spot = float(rc.get("spot") or 0.0)
+                if live_spot <= 0:
+                    ref_q = {"USTEC": "^NDX", "NQ": "^NDX", "NAS100": "^NDX", "US500": "^GSPC", "ES": "^GSPC", "SPX": "^SPX", "SPXW": "^SPX"}.get(sym_u)
+                    if ref_q:
+                        try:
+                            qs_r = fetch_yahoo_quotes([ref_q])
+                            live_spot = float((qs_r.get(ref_q) or {}).get("regularMarketPrice") or 0.0)
+                        except Exception:
+                            live_spot = 0.0
+                    elif sym_u in ("XAUUSD", "XAU"):
+                        try:
+                            sq = fetch_swissquote_xau() or fetch_gold_api_xau()
+                            if sq and sq[0] > 0:
+                                live_spot = float(sq[0])
+                        except Exception:
+                            live_spot = 0.0
+                if live_spot > 0 and tmp_b[-1]["c"] > 0 and abs(live_spot - tmp_b[-1]["c"]) / tmp_b[-1]["c"] < 0.04:
+                    basis = live_spot - tmp_b[-1]["c"]
+                    basis_ok = True
+                    basis_tag = f" basis->{sym_u}"
+            if need_basis and not basis_ok:
+                if hit and hit[1]:
+                    return {**hit[1], "stale": True}
+                return {"symbol": sym_u, "source": f"Yahoo {yh_sym} (basis unavailable)", "pd": None, "pw": None, "pon": None, "error": "Could not align futures basis to live spot"}
+            if basis != 0.0:
+                bars = [{"ts": b["ts"], "h": b["h"] + basis, "l": b["l"] + basis, "c": b["c"] + basis, "v": b["v"]} for b in tmp_b]
+            else:
+                bars = tmp_b
+            source_lbl = f"Yahoo {yh_sym}{basis_tag} (5m · 800 rows · 70% VA)"
+    except Exception as e:
+        if hit and hit[1]:
+            return {**hit[1], "stale": True}
+        return {"symbol": sym_u, "source": "", "pd": None, "pw": None, "pon": None, "error": str(e)}
+
+    if len(bars) < 6:
+        if hit and hit[1]:
+            return {**hit[1], "stale": True}
+        return {"symbol": sym_u, "source": source_lbl, "pd": None, "pw": None, "pon": None}
+
+    day_map: dict[str, list[dict]] = {}
+    wk_map: dict[str, list[dict]] = {}
+    is_cry = sym_u in ("BTC", "ETH")
+    on_blocks: list[tuple[str, list[dict]]] = []
+    cur_tag = ""
+    cur_list: list[dict] = []
+    for b in bars:
+        ts_i = int(b["ts"])
+        if is_cry:
+            d_obj = dt.datetime.fromtimestamp(ts_i, dt.timezone.utc).date()
+            hr = dt.datetime.fromtimestamp(ts_i, dt.timezone.utc).hour
+            in_on = (hr >= 21 or hr < 7)
+            s_ts = ts_i + 86400 if hr >= 21 else ts_i
+            b_tag = dt.datetime.fromtimestamp(s_ts, dt.timezone.utc).strftime("%Y-%m-%d")
+        else:
+            d_ny = _ny_dt(ts_i)
+            hm = d_ny.hour * 60 + d_ny.minute
+            # Globex/NY trading day rolls at 18:00 NY (so Sunday evening belongs to Monday's session & week)
+            d_obj = (d_ny + dt.timedelta(days=1)).date() if d_ny.hour >= 18 else d_ny.date()
+            in_on = (hm >= 960 or hm < 570)
+            s_ny = d_ny + dt.timedelta(days=1) if hm >= 960 else d_ny
+            b_tag = s_ny.strftime("%Y-%m-%d")
+        dk = d_obj.strftime("%Y-%m-%d")
+        day_map.setdefault(dk, []).append(b)
+        wk_mon = (d_obj - dt.timedelta(days=d_obj.weekday())).strftime("%Y-%m-%d")
+        wk_map.setdefault(f"W-{wk_mon}", []).append(b)
+        if in_on:
+            if not on_blocks or b_tag != cur_tag:
+                cur_tag = b_tag
+                cur_list = [b]
+                on_blocks.append((b_tag, cur_list))
+            else:
+                cur_list.append(b)
+
+    d_keys = sorted(day_map)
+    w_keys = sorted(wk_map)
+    if is_cry:
+        now_sess_d = dt.datetime.fromtimestamp(now_t, dt.timezone.utc).date()
+    else:
+        ny_now_s = _ny_dt(now_t)
+        now_sess_d = (ny_now_s + dt.timedelta(days=1)).date() if ny_now_s.hour >= 18 else ny_now_s.date()
+    now_dk = now_sess_d.strftime("%Y-%m-%d")
+    now_wk = f"W-{(now_sess_d - dt.timedelta(days=now_sess_d.weekday())).strftime('%Y-%m-%d')}"
+    mkt_open_vp = _is_market_open_now(sym_u, now_t)[0]
+
+    pd_res = None
+    if d_keys:
+        if len(d_keys) >= 2 and (mkt_open_vp and (d_keys[-1] == now_dk or day_map[d_keys[-1]][-1]["ts"] >= now_t - 900.0)):
+            pd_pick = d_keys[-2]
+        else:
+            pd_pick = d_keys[-1]
+        pd_res = _calc_vp_summary_py(day_map[pd_pick], 800, 0.70, pd_pick)
+
+    pw_res = None
+    if w_keys:
+        wk_done_weekend = (not is_cry) and (now_sess_d.weekday() >= 5 or (now_sess_d.weekday() == 4 and not mkt_open_vp))
+        wk_still_live = (not wk_done_weekend) and (w_keys[-1] == now_wk or (mkt_open_vp and wk_map[w_keys[-1]][-1]["ts"] >= now_t - 900.0))
+        if len(w_keys) >= 2 and wk_still_live:
+            pw_pick = w_keys[-2]
+        else:
+            pw_pick = w_keys[-1]
+        pw_res = _calc_vp_summary_py(wk_map[pw_pick], 800, 0.70, pw_pick)
+    pon_res = None
+    if on_blocks:
+        last_tag, last_blk = on_blocks[-1]
+        if is_cry:
+            now_hr = dt.datetime.fromtimestamp(now_t, dt.timezone.utc).hour
+            now_in_on = (now_hr >= 21 or now_hr < 7)
+        else:
+            ny_now = _ny_dt(now_t)
+            now_hm = ny_now.hour * 60 + ny_now.minute
+            now_in_on = (now_hm >= 960 or now_hm < 570)
+        still_open = now_in_on and (last_blk[-1]["ts"] >= now_t - 900.0)
+        pick_tag, pick_blk = on_blocks[-2] if (still_open and len(on_blocks) >= 2) else (last_tag, last_blk)
+        if len(pick_blk) >= 3:
+            pon_res = _calc_vp_summary_py(pick_blk, 800, 0.70, pick_tag)
+
+    # Fallback for US stocks (e.g., NVDA) where Yahoo 5m overnight bars carry 0 volume: use fresh Biquote tickVolume
+    if pon_res is None and sym_u in BIQUOTE_MAP and not is_cry:
+        bq_sym = BIQUOTE_MAP[sym_u]
+        try:
+            raw_bq = _biquote_get_json(f"/api/{urllib.parse.quote(bq_sym)}/ohlc?interval=5m&limit=500", timeout=6.0)
+            bq_rows = (raw_bq.get("bars") or raw_bq.get("candles")) if isinstance(raw_bq, dict) else (raw_bq if isinstance(raw_bq, list) else [])
+            bq_on: dict[str, list[dict]] = {}
+            bq_last_ts = 0.0
+            for rw in bq_rows or []:
+                ts_b = _parse_iso_ts(rw.get("openTime") or rw.get("timestamp") or rw.get("time") or "")
+                if ts_b <= 0:
+                    continue
+                if ts_b > bq_last_ts:
+                    bq_last_ts = ts_b
+                tv_b = float(rw.get("tickVolume") or rw.get("volume") or 0.0)
+                cl_b = float(rw.get("close") or 0.0)
+                if cl_b <= 0 or tv_b <= 0:
+                    continue
+                d_ny = _ny_dt(ts_b)
+                hm = d_ny.hour * 60 + d_ny.minute
+                if hm >= 960 or hm < 570:
+                    s_ny = d_ny + dt.timedelta(days=1) if hm >= 960 else d_ny
+                    tag = s_ny.strftime("%Y-%m-%d")
+                    op_b = float(rw.get("open") or cl_b)
+                    hi_b = max(float(rw.get("high") or cl_b), op_b, cl_b)
+                    lo_b = min(float(rw.get("low") or cl_b), op_b, cl_b)
+                    bq_on.setdefault(tag, []).append({"ts": ts_b, "h": hi_b, "l": lo_b, "c": cl_b, "v": tv_b})
+            if bq_on and bq_last_ts >= (bars[-1]["ts"] - 4 * 86400.0):
+                b_tags = sorted(bq_on)
+                pick_t = b_tags[-2] if (len(b_tags) >= 2 and bq_on[b_tags[-1]][-1]["ts"] >= now_t - 900.0) else b_tags[-1]
+                if len(bq_on[pick_t]) >= 3:
+                    pon_res = _calc_vp_summary_py(bq_on[pick_t], 800, 0.70, pick_t)
+                    if pon_res:
+                        pon_res["source"] = f"Biquote {bq_sym} tickVolume"
+                        source_lbl = f"{source_lbl} · pON: Biquote tickVolume"
+        except Exception:
+            pass
+
+    out = {
+        "symbol": sym_u,
+        "source": source_lbl,
+        "pd": pd_res,
+        "pw": pw_res,
+        "pon": pon_res,
+        "days_covered": len(d_keys),
+        "weeks_covered": len(w_keys),
+        "updated": dt.datetime.now(dt.timezone.utc).strftime("%H:%M:%S UTC"),
+    }
+    cache_ok = bool(pd_res or pw_res or pon_res) and (sym_u not in ("USTEC", "NQ", "NAS100", "US500", "ES", "SPX", "SPXW", "XAUUSD", "XAU") or "basis->" in source_lbl)
+    if cache_ok:
+        with LOCK:
+            VP_REFS_CACHE[sym_u] = (now_t, out)
+    return out
+
+
+TAPE_CACHE: dict[str, tuple[float, dict]] = {}
+OPT_FLOW_CACHE: dict[str, tuple[float, dict]] = {}
+
+
+def _build_orderflow_desk(sym_u: str, rows: list, source_lbl: str, px_scale: float = 1.0) -> dict:
+    prices_all = [float(tr["p"]) * px_scale for tr in rows] if rows else []
+    px_span = (max(prices_all) - min(prices_all)) if len(prices_all) >= 2 else 0.0
+    mid_px = prices_all[-1] if prices_all else 0.0
+    if mid_px >= 20000:
+        step = 1.0 if px_span < 25.0 else 5.0
+    elif mid_px >= 5000:
+        step = 0.25 if px_span < 6.0 else 1.0
+    elif mid_px >= 1000:
+        step = 0.10 if px_span < 2.5 else 0.50
+    else:
+        step = 0.02 if px_span < 0.4 else (0.05 if px_span < 1.5 else 0.10)
+    big_thresh = 50000.0 if sym_u == "BTC" else (25000.0 if sym_u in ("ETH", "XAUUSD", "XAU", "GOLD", "GC", "NVDA") else 15000.0)
+    tape_out = []
+    buy_usd_all = 0.0
+    sell_usd_all = 0.0
+    for tr in reversed(rows[-60:]):
+        p_raw = float(tr["p"])
+        p = p_raw * px_scale
+        q = float(tr["q"])
+        usd = p_raw * q
+        is_sell = bool(tr.get("m"))
+        ts_ms = int(tr.get("T") or 0)
+        tape_out.append({
+            "id": int(tr.get("a") or 0),
+            "ts_ms": ts_ms,
+            "time": dt.datetime.fromtimestamp(ts_ms / 1000.0, dt.timezone.utc).strftime("%H:%M:%S"),
+            "price": round(p, 2),
+            "qty": round(q, 4),
+            "usd": round(usd, 0),
+            "side": "SELL" if is_sell else "BUY",
+            "big": usd >= big_thresh,
+        })
+
+    t_first = int(rows[0].get("T") or 0) / 1000.0
+    t_last = int(rows[-1].get("T") or 0) / 1000.0
+    span_sec = max(1.0, t_last - t_first)
+    bins: dict[float, list[float]] = {}
+    tot_usd = 0.0
+    for tr in rows:
+        p_raw = float(tr["p"])
+        p = p_raw * px_scale
+        q = float(tr["q"])
+        usd = p_raw * q
+        tot_usd += usd
+        is_sell = bool(tr.get("m"))
+        if is_sell:
+            sell_usd_all += usd
+        else:
+            buy_usd_all += usd
+        pk = round(round(p / step) * step, 2)
+        sl = bins.setdefault(pk, [0.0, 0.0])
+        if is_sell:
+            sl[0] += usd
+        else:
+            sl[1] += usd
+
+    fp_rows = []
+    poc_px = None
+    poc_tot = -1.0
+    for pk in sorted(bins, reverse=True):
+        bid_u, ask_u = bins[pk]
+        row_tot = bid_u + ask_u
+        if row_tot > poc_tot:
+            poc_tot = row_tot
+            poc_px = pk
+        imb = ""
+        if ask_u >= max(bid_u * 3.0, 5000.0):
+            imb = "BUY_IMB"
+        elif bid_u >= max(ask_u * 3.0, 5000.0):
+            imb = "SELL_IMB"
+        fp_rows.append({
+            "price": pk,
+            "bid_usd": round(bid_u, 0),
+            "ask_usd": round(ask_u, 0),
+            "delta_usd": round(ask_u - bid_u, 0),
+            "total_usd": round(row_tot, 0),
+            "imb": imb,
+        })
+    if len(fp_rows) > 16 and poc_px is not None:
+        p_idx = next((i for i, r in enumerate(fp_rows) if r["price"] == poc_px), len(fp_rows) // 2)
+        lo_i = max(0, min(len(fp_rows) - 16, p_idx - 8))
+        fp_rows = fp_rows[lo_i:lo_i + 16]
+    for r in fp_rows:
+        r["is_poc"] = (r["price"] == poc_px)
+
+    return {
+        "symbol": sym_u,
+        "supported": True,
+        "unit_mode": "usd",
+        "source": source_lbl,
+        "ws_live": "WS" in source_lbl,
+        "step": step,
+        "tape": tape_out,
+        "footprint": fp_rows,
+        "poc_price": poc_px,
+        "window_sec": round(span_sec, 1),
+        "tape_speed": {
+            "tps": round(len(rows) / span_sec, 2),
+            "usd_per_sec": round(tot_usd / span_sec, 0),
+            "buy_usd": round(buy_usd_all, 0),
+            "sell_usd": round(sell_usd_all, 0),
+            "delta_usd": round(buy_usd_all - sell_usd_all, 0),
+        },
+        "updated": dt.datetime.now(dt.timezone.utc).strftime("%H:%M:%S.%f")[:-5] + " UTC",
+    }
+
+
+def _build_tradfi_desk_from_units(sym_u: str, items: list[dict], source_lbl: str, unit_label: str, ws_live: bool) -> dict:
+    prices_all = [float(x["price"]) for x in items] if items else []
+    px_span = (max(prices_all) - min(prices_all)) if len(prices_all) >= 2 else 0.0
+    mid_px = prices_all[-1] if prices_all else 0.0
+    if mid_px >= 20000:
+        step = 1.0 if px_span < 25.0 else 5.0
+    elif mid_px >= 5000:
+        step = 0.25 if px_span < 6.0 else 1.0
+    elif mid_px >= 1000:
+        step = 0.10 if px_span < 2.5 else 0.50
+    else:
+        step = 0.02 if px_span < 0.4 else (0.05 if px_span < 1.5 else 0.10)
+    qtys_sorted = sorted(float(x["qty"]) for x in items if float(x["qty"]) > 0)
+    big_q = qtys_sorted[int(len(qtys_sorted) * 0.85)] if qtys_sorted else 0.0
+    tape_out = []
+    buy_tot = 0.0
+    sell_tot = 0.0
+    for x in reversed(items[-60:]):
+        q = float(x["qty"])
+        side = str(x["side"])
+        ts_ms = int(x["ts_ms"])
+        tape_out.append({
+            "id": int(x["id"]),
+            "ts_ms": ts_ms,
+            "time": dt.datetime.fromtimestamp(ts_ms / 1000.0, dt.timezone.utc).strftime("%H:%M:%S"),
+            "price": round(float(x["price"]), 2),
+            "qty": round(q, 2),
+            "usd": 0,
+            "side": side,
+            "big": (big_q > 0 and q >= big_q),
+        })
+    t_first = int(items[0]["ts_ms"]) / 1000.0 if items else 0.0
+    t_last = int(items[-1]["ts_ms"]) / 1000.0 if items else 0.0
+    span_sec = max(1.0, t_last - t_first)
+    bins: dict[float, list[float]] = {}
+    for x in items:
+        p = float(x["price"])
+        bv = float(x["buy_v"])
+        sv = float(x["sell_v"])
+        buy_tot += bv
+        sell_tot += sv
+        pk = round(round(p / step) * step, 2)
+        sl = bins.setdefault(pk, [0.0, 0.0])
+        sl[0] += sv
+        sl[1] += bv
+    fp_rows = []
+    poc_px = None
+    poc_tot = -1.0
+    for pk in sorted(bins, reverse=True):
+        bid_v, ask_v = bins[pk]
+        row_tot = bid_v + ask_v
+        if row_tot > poc_tot:
+            poc_tot = row_tot
+            poc_px = pk
+        imb = ""
+        if ask_v >= max(bid_v * 3.0, 1.0):
+            imb = "BUY_IMB"
+        elif bid_v >= max(ask_v * 3.0, 1.0):
+            imb = "SELL_IMB"
+        fp_rows.append({
+            "price": pk,
+            "bid_usd": round(bid_v, 1),
+            "ask_usd": round(ask_v, 1),
+            "delta_usd": round(ask_v - bid_v, 1),
+            "total_usd": round(row_tot, 1),
+            "imb": imb,
+        })
+    if len(fp_rows) > 16 and poc_px is not None:
+        p_idx = next((i for i, r in enumerate(fp_rows) if r["price"] == poc_px), len(fp_rows) // 2)
+        lo_i = max(0, min(len(fp_rows) - 16, p_idx - 8))
+        fp_rows = fp_rows[lo_i:lo_i + 16]
+    for r in fp_rows:
+        r["is_poc"] = (r["price"] == poc_px)
+    return {
+        "symbol": sym_u,
+        "supported": True,
+        "unit_mode": "units",
+        "unit_label": unit_label,
+        "source": source_lbl,
+        "ws_live": ws_live,
+        "step": step,
+        "tape": tape_out,
+        "footprint": fp_rows,
+        "poc_price": poc_px,
+        "window_sec": round(span_sec, 1),
+        "tape_speed": {
+            "tps": round(len(items) / span_sec, 2),
+            "usd_per_sec": round((buy_tot + sell_tot) / span_sec, 1),
+            "buy_usd": round(buy_tot, 1),
+            "sell_usd": round(sell_tot, 1),
+            "delta_usd": round(buy_tot - sell_tot, 1),
+        },
+        "updated": dt.datetime.now(dt.timezone.utc).strftime("%H:%M:%S.%f")[:-5] + " UTC",
+    }
+
+
+def fetch_orderflow_desk(symbol: str) -> dict:
+    """Real-time Time & Sales + Active Footprint:
+    - BTC/ETH: Binance Vision Spot WS @aggTrade.
+    - Non-crypto: Live OANDA/NASDAQ/Cboe BZX Lee-Ready tick stream (open session) or real 1m exchange sub-bars."""
+    sym_u = symbol.upper().replace("/", "").strip()
+    now_t = time.time()
+    if sym_u in ("BTC", "ETH"):
+        with LOCK:
+            ws_rows = list(WS_TRADES[sym_u])
+            ws_ok = bool(WS_STATUS.get("binance"))
+        if len(ws_rows) >= 5:
+            lbl = f"Binance Vision WS {sym_u}USDT @aggTrade (live 0.1s · {len(ws_rows)} ticks)" if ws_ok else f"Binance Vision {sym_u}USDT (buffered {len(ws_rows)} ticks)"
+            out = _build_orderflow_desk(sym_u, ws_rows[-300:], lbl)
+            with LOCK:
+                TAPE_CACHE[sym_u] = (now_t, out)
+            return out
+        with LOCK:
+            hit = TAPE_CACHE.get(sym_u)
+        if hit and (now_t - hit[0]) < 1.0:
+            return hit[1]
+        try:
+            rows = eng.fetch_json(f"https://data-api.binance.vision/api/v3/aggTrades?symbol={sym_u}USDT&limit=300", timeout=7)
+        except Exception as e:
+            if hit and hit[1]:
+                return {**hit[1], "stale": True}
+            return {"symbol": sym_u, "supported": True, "unit_mode": "usd", "tape": [], "footprint": [], "tape_speed": None, "error": str(e)}
+        if not rows:
+            if hit and hit[1]:
+                return {**hit[1], "stale": True}
+            return {"symbol": sym_u, "supported": True, "unit_mode": "usd", "tape": [], "footprint": [], "tape_speed": None, "error": "empty aggTrades"}
+        out = _build_orderflow_desk(sym_u, rows, f"Binance Vision {sym_u}USDT aggTrades (300 real ticks)")
+        with LOCK:
+            TAPE_CACHE[sym_u] = (now_t, out)
+        return out
+
+    spec = TRADFI_TV_SPEC.get(sym_u)
+    if not spec:
+        return {
+            "symbol": sym_u,
+            "supported": False,
+            "reason": f"Real-time exchange sub-bar orderflow not configured for {sym_u}.",
+            "tape": [],
+            "footprint": [],
+            "tape_speed": None,
+        }
+    tv_sym, ext_sess, src_lbl, unit_lbl = spec
+    mkt_open, _ = _is_market_open_now(sym_u, now_t)
+    with LOCK:
+        live_rows = list(TRADFI_TAPE.get(tv_sym) or ())
+    if mkt_open and len(live_rows) >= 5:
+        items = []
+        for tr in live_rows[-120:]:
+            q = float(tr["q"])
+            is_sell = bool(tr["m"])
+            items.append({
+                "id": int(tr["id"]),
+                "ts_ms": int(tr["ts_ms"]),
+                "price": float(tr["p"]),
+                "qty": q,
+                "side": "SELL" if is_sell else "BUY",
+                "buy_v": 0.0 if is_sell else q,
+                "sell_v": q if is_sell else 0.0,
+            })
+        out = _build_tradfi_desk_from_units(sym_u, items, f"{src_lbl} · Live Lee-Ready Stream ({len(live_rows)} ticks)", unit_lbl, ws_live=True)
+        with LOCK:
+            TAPE_CACHE[sym_u] = (now_t, out)
+        return out
+
+    with LOCK:
+        hit = TAPE_CACHE.get(sym_u)
+    if hit and (now_t - hit[0]) < 15.0:
+        return hit[1]
+
+    # 1) Cboe 4-Venue Real Matching-Engine Prints (QQQ, SPY, NVDA, AAPL, ...) merged with millisecond timestamps
+    if sym_u in CBOE_BOOK_SYMS:
+        cb = _fetch_cboe_multi_book(sym_u)
+        cb_prints = (cb or {}).get("prints") or []
+        if cb_prints:
+            items = []
+            for ix, tr in enumerate(cb_prints[-60:]):
+                q = float(tr["qty"])
+                is_sell = tr["side"] == "SELL"
+                items.append({
+                    "id": 800000 + ix,
+                    "ts_ms": int(tr["ts_ms"] or (now_t * 1000)),
+                    "price": float(tr["price"]),
+                    "qty": q,
+                    "side": tr["side"],
+                    "buy_v": 0.0 if is_sell else q,
+                    "sell_v": q if is_sell else 0.0,
+                })
+            v_str = "/".join(cb["venues"])
+            st_sfx = " · Market Closed" if not mkt_open else ""
+            out = _build_tradfi_desk_from_units(sym_u, items, f"Cboe {v_str} Real Prints ({len(items)}{st_sfx})", unit_lbl, ws_live=False)
+            with LOCK:
+                TAPE_CACHE[sym_u] = (now_t, out)
+            return out
+
+    # 2) COMEX GC00Y Real Contract Prints (Eastmoney) for GOLD / GC
+    if sym_u in ("GOLD", "GC"):
+        em_rows = _fetch_em_comex_gc_tape()
+        if len(em_rows) >= 10:
+            st_sfx = " · Market Closed" if not mkt_open else ""
+            out = _build_tradfi_desk_from_units(sym_u, em_rows[-60:], f"COMEX GC00Y Real Contract Prints ({len(em_rows)}{st_sfx})", "contracts", ws_live=False)
+            with LOCK:
+                TAPE_CACHE[sym_u] = (now_t, out)
+            return out
+
+    # 3) Dukascopy Jetta Real 50ms Swiss ECN Bid/Ask Ticks (XAUUSD, USTEC, NQ, US500, ES, SPX, QQQ, SPY, NVDA...)
+    if sym_u in DUKA_JETTA_MAP:
+        ref_desk_ts = 0
+        with LOCK:
+            for c_key in (f"{sym_u}|m5|full", f"{sym_u}|m1|full", f"{sym_u}|m5|tail", f"{sym_u}|h1|full"):
+                ch = CANDLE_CACHE.get(c_key)
+                if ch and ch[1] and (ch[1].get("bars")):
+                    ref_desk_ts = int(float(ch[1]["bars"][-1].get("ts") or 0.0))
+                    if ref_desk_ts > 0:
+                        break
+        duka_sym, duka_ticks = _fetch_duka_jetta_recent_ticks(
+            sym_u,
+            ref_end_ts=(ref_desk_ts or None),
+            n_hours=1,
+            max_probe_back=(10 if ref_desk_ts > 0 else 72),
+        )
+        if len(duka_ticks) >= 20:
+            items = []
+            prev_m = 0.0
+            last_buy = True
+            tail_tk = duka_ticks[-120:]
+            for ix, (ts_ms, b_p, a_p, bv, av) in enumerate(tail_tk):
+                mid = (b_p + a_p) * 0.5
+                if prev_m > 0:
+                    if mid > prev_m + 1e-9:
+                        last_buy = True
+                    elif mid < prev_m - 1e-9:
+                        last_buy = False
+                prev_m = mid
+                q = max(av if last_buy else bv, 1.0)
+                items.append({
+                    "id": ts_ms + ix,
+                    "ts_ms": int(ts_ms),
+                    "price": mid,
+                    "qty": q,
+                    "side": "BUY" if last_buy else "SELL",
+                    "buy_v": q if last_buy else 0.0,
+                    "sell_v": 0.0 if last_buy else q,
+                })
+            st_sfx = " · Market Closed" if not mkt_open else ""
+            out = _build_tradfi_desk_from_units(sym_u, items, f"Dukascopy ECN {duka_sym} ({len(tail_tk)} Real Ticks{st_sfx})", unit_lbl, ws_live=False)
+            with LOCK:
+                TAPE_CACHE[sym_u] = (now_t, out)
+            return out
+
+    # 4) Fallback: Real 1m exchange sub-bars (CME NQ=F / ES=F / GC=F or OANDA / NASDAQ / Cboe BZX extended)
+    sub_bars: list[tuple[int, float, float, float, float, float]] = []
+    sub_src = src_lbl
+    yh_1m_sym = "NQ=F" if sym_u in ("USTEC", "NAS100", "NQ") else ("ES=F" if sym_u in ("US500", "ES") else ("GC=F" if sym_u in ("GOLD", "GC") else ("^SPX" if sym_u in ("SPX", "SPXW") else "")))
+    if yh_1m_sym:
+        try:
+            cookie_hdr, _ = get_yahoo_session()
+            yd = _yh_fetch_sub(yh_1m_sym, "interval=1m&range=5d&includePrePost=true", cookie_hdr, 30.0, 8.0)
+            res = yd["chart"]["result"][0]
+            ts_l = res.get("timestamp") or []
+            q0 = (res.get("indicators") or {}).get("quote", [{}])[0]
+            for ix, (t, op, hi, lo, cl) in enumerate(zip(ts_l, q0.get("open") or [], q0.get("high") or [], q0.get("low") or [], q0.get("close") or [])):
+                vl = float((q0.get("volume") or [])[ix] or 0.0) if ix < len(q0.get("volume") or []) else 0.0
+                if cl is not None and float(cl) > 0 and vl > 0:
+                    cf = float(cl)
+                    of = float(op) if op is not None and float(op) > 0 else cf
+                    hf = max(float(hi) if hi is not None and float(hi) > 0 else cf, of, cf)
+                    lf = min(float(lo) if lo is not None and float(lo) > 0 else cf, of, cf)
+                    sub_bars.append((int(t), of, hf, lf, cf, vl))
+            if sub_bars:
+                sub_src = f"{'CBOE' if yh_1m_sym == '^SPX' else 'CME'} {yh_1m_sym}"
+        except Exception:
+            pass
+    if len(sub_bars) < 20:
+        tv_got = _fetch_tv_bars_batch([(tv_sym, "1", 120, ext_sess, 25.0)], timeout_s=4.5)
+        tv_rows = tv_got.get((tv_sym, "1", ext_sess)) or []
+        if tv_rows:
+            sub_bars = [r for r in tv_rows if r[5] > 0]
+            sub_src = f"{tv_sym}"
+    if not sub_bars:
+        return {"symbol": sym_u, "supported": False, "reason": f"No 1m exchange sub-bars returned for {sym_u}.", "tape": [], "footprint": [], "tape_speed": None}
+    items = []
+    prev_c = 0.0
+    for ts_i, of, hf, lf, cf, vl in sub_bars[-60:]:
+        bf = _ohlc_tick_path_buy_frac(of, hf, lf, cf, prev_c)
+        prev_c = cf
+        bv = vl * bf
+        sv = max(0.0, vl - bv)
+        items.append({
+            "id": ts_i,
+            "ts_ms": ts_i * 1000,
+            "price": cf,
+            "qty": vl,
+            "side": "BUY" if bf >= 0.5 else "SELL",
+            "buy_v": bv,
+            "sell_v": sv,
+        })
+    st_sfx = " · Market Closed" if not mkt_open else ""
+    out = _build_tradfi_desk_from_units(sym_u, items, f"{sub_src} (1m Real Exchange Sub-Bars{st_sfx})", unit_lbl, ws_live=False)
+    with LOCK:
+        TAPE_CACHE[sym_u] = (now_t, out)
+    return out
+
+
+def _build_deribit_opt_flow(sym_u: str, trs: list, source_lbl: str) -> dict:
+    items = []
+    call_not = 0.0
+    put_not = 0.0
+    for t in trs[:40]:
+        try:
+            nm = str(t.get("instrument_name") or "")
+            parts = nm.split("-")
+            exp_s = parts[1] if len(parts) > 1 else ""
+            strike = float(parts[2]) if len(parts) > 2 else 0.0
+            side = parts[3] if len(parts) > 3 else ""
+            amt = float(t.get("amount") or 0.0)
+            px_coin = float(t.get("price") or 0.0)
+            idx_px = float(t.get("index_price") or 0.0)
+            prem_usd = amt * px_coin * idx_px
+            not_usd = amt * idx_px
+            if side == "C":
+                call_not += not_usd
+            elif side == "P":
+                put_not += not_usd
+            ts_ms = int(t.get("timestamp") or 0)
+            items.append({
+                "time": dt.datetime.fromtimestamp(ts_ms / 1000.0, dt.timezone.utc).strftime("%H:%M:%S"),
+                "ts_ms": ts_ms,
+                "instrument": nm,
+                "expiry": exp_s,
+                "strike": strike,
+                "side": side,
+                "direction": str(t.get("direction") or "").upper(),
+                "size": round(amt, 2),
+                "iv": round(float(t.get("iv") or 0.0), 1),
+                "premium_usd": round(prem_usd, 0),
+                "notional_usd": round(not_usd, 0),
+                "block": not_usd >= (500000.0 if sym_u == "BTC" else 250000.0),
+            })
+        except Exception:
+            continue
+    return {
+        "symbol": sym_u,
+        "mode": "live_trades",
+        "ws_live": "WS" in source_lbl,
+        "source": source_lbl,
+        "summary": {"call_notional": round(call_not, 0), "put_notional": round(put_not, 0), "count": len(items)},
+        "items": items,
+        "updated": dt.datetime.now(dt.timezone.utc).strftime("%H:%M:%S.%f")[:-5] + " UTC",
+    }
+
+
+def fetch_option_flow(symbol: str) -> dict:
+    """Real-time Option Flow:
+    - BTC/ETH: live Deribit 100ms WebSocket option trades tape (REST fallback).
+    - Equities/Indices/Metals: real high Vol/OI contracts from live cached Yahoo/Tradier OPRA chain."""
+    sym_u = symbol.upper().replace("/", "").strip()
+    now_t = time.time()
+    if sym_u in ("BTC", "ETH"):
+        with LOCK:
+            ws_trs = list(WS_OPT_TRADES[sym_u])
+            ws_ok = bool(WS_STATUS.get("deribit"))
+        if ws_trs:
+            lbl = f"Deribit WS 24/7 Live Option Trades 100ms ({sym_u})" if ws_ok else f"Deribit 24/7 Option Trades ({sym_u}, buffered)"
+            out = _build_deribit_opt_flow(sym_u, ws_trs, lbl)
+            with LOCK:
+                OPT_FLOW_CACHE[sym_u] = (now_t, out)
+            return out
+    ttl = 6.0 if sym_u in ("BTC", "ETH") else 15.0
+    with LOCK:
+        hit = OPT_FLOW_CACHE.get(sym_u)
+    if hit and (now_t - hit[0]) < ttl:
+        return hit[1]
+
+    if sym_u in ("BTC", "ETH"):
+        try:
+            url = f"https://www.deribit.com/api/v2/public/get_last_trades_by_currency?currency={sym_u}&kind=option&count=40"
+            raw = eng.fetch_json(url, timeout=8)
+            trs = (raw.get("result") or {}).get("trades") or []
+            out = _build_deribit_opt_flow(sym_u, trs, f"Deribit 24/7 Live Option Trades ({sym_u})")
+            with LOCK:
+                OPT_FLOW_CACHE[sym_u] = (now_t, out)
+            return out
+        except Exception as e:
+            if hit and hit[1]:
+                return {**hit[1], "stale": True}
+            return {"symbol": sym_u, "mode": "live_trades", "source": "Deribit", "items": [], "error": str(e)}
+
+    # Non-crypto: real high Volume & Vol/OI contracts directly from live options chain (honest OPRA chain snapshot)
+    try:
+        bundle = None
+        for dk in ("0dte", "1w", "1m"):
+            with LOCK:
+                b = CHAIN_CACHE.get(f"{sym_u}|{dk}")
+            if b and b.get("contracts") and (now_t - float(b.get("fetched_at") or 0.0)) < 600.0:
+                bundle = b
+                break
+        if bundle is None:
+            bundle = load_chain_bundle(sym_u, "0dte", force=False)
+        contracts = bundle.get("contracts") or []
+        scale = float(bundle.get("base_scale") or 1.0)
+        under = str(bundle.get("under") or sym_u)
+        cands = []
+        call_vol = 0.0
+        put_vol = 0.0
+        for c in contracts:
+            vol = float(c.get("volume") or 0.0)
+            oi = float(c.get("oi") or 0.0)
+            if vol < 10:
+                continue
+            mult = float(c.get("contract_mult") or 100.0)
+            lp = float(c.get("mid") or c.get("last") or c.get("bid") or 0.0)
+            prem_usd = vol * lp * mult
+            side = str(c.get("side") or "")
+            if side == "C":
+                call_vol += vol
+            else:
+                put_vol += vol
+            ratio = (vol / oi) if oi > 0 else vol
+            iv_v = float(c.get("iv") or 0.0)
+            exp_lbl = dt.datetime.fromtimestamp(int(c["exp_ts"]), dt.timezone.utc).strftime("%b %d").upper()
+            cands.append({
+                "instrument": f"{under} {exp_lbl} {round(float(c['strike']) * scale, 2):g}{side}",
+                "expiry": exp_lbl,
+                "strike": round(float(c["strike"]) * scale, 2),
+                "side": side,
+                "volume": int(vol),
+                "oi": int(oi),
+                "vol_oi": round(ratio, 2),
+                "iv": round(iv_v * 100.0, 1) if not is_broken_iv(iv_v) else None,
+                "premium_usd": round(prem_usd, 0),
+                "unusual": (oi > 0 and ratio >= 1.5 and vol >= 100),
+            })
+        cands.sort(key=lambda x: (-int(x["unusual"]), -x["volume"]))
+        out = {
+            "symbol": sym_u,
+            "mode": "chain_uoa",
+            "source": f"Yahoo OPRA Chain Vol/OI ({under} · live sweeps need paid OPRA feed)",
+            "summary": {"call_vol": int(call_vol), "put_vol": int(put_vol), "count": len(cands[:30])},
+            "items": cands[:30],
+            "updated": dt.datetime.now(dt.timezone.utc).strftime("%H:%M:%S UTC"),
+        }
+        with LOCK:
+            OPT_FLOW_CACHE[sym_u] = (now_t, out)
+        return out
+    except Exception as e:
+        if hit and hit[1]:
+            return {**hit[1], "stale": True}
+        return {"symbol": sym_u, "mode": "chain_uoa", "source": "OPRA Chain", "items": [], "error": str(e)}
+
+
+_load_gex_snaps()
+
+
+def is_broken_iv(iv: float, bid: float | None = None, ask: float | None = None, is_yahoo: bool = True) -> bool:
+    """Detect Yahoo Finance overnight dyadic sentinel IVs (1/2^n) when bid/ask are 0; skip false positives on Deribit/Tradier."""
+    if iv < 0.04 or iv > 4.0:
+        return True
+    if not is_yahoo:
+        return False
+    if bid is not None and ask is not None and (bid > 0.0 or ask > 0.0):
+        return False
+    return (
+        iv < 0.065
+        or abs(iv - 0.250007) < 0.00003
+        or abs(iv - 0.500007) < 0.00003
+        or any(abs(iv - s) < 0.00035 for s in YAHOO_SENTINEL_IVS)
+    )
+
+
+def get_yahoo_session(force: bool = False) -> tuple[str, str]:
+    """Thread-safe cached (cookie_header, crumb) session for Yahoo Finance."""
+    now_t = time.time()
+    with LOCK:
+        if not force and YAHOO_SESS["crumb"] and now_t - float(YAHOO_SESS["ts"]) < YAHOO_SESS_TTL:
+            return str(YAHOO_SESS["cookie"]), str(YAHOO_SESS["crumb"])
+    cj = http.cookiejar.CookieJar()
+    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+    opener.addheaders = [("User-Agent", eng.UA)]
+    try:
+        opener.open("https://fc.yahoo.com", timeout=4).read()
+    except Exception:
+        pass
+    crumb = opener.open("https://query2.finance.yahoo.com/v1/test/getcrumb", timeout=5).read().decode("utf-8").strip()
+    if not crumb:
+        raise RuntimeError("Failed to obtain Yahoo Finance crumb.")
+    cookie_hdr = "; ".join(f"{c.name}={c.value}" for c in cj)
+    with LOCK:
+        YAHOO_SESS["ts"] = time.time()
+        YAHOO_SESS["cookie"] = cookie_hdr
+        YAHOO_SESS["crumb"] = crumb
+    return cookie_hdr, crumb
+
+
+def _yahoo_get_json(url: str, cookie_hdr: str, timeout: int = 8) -> dict:
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": eng.UA,
+            "Accept": "application/json",
+            "Cookie": cookie_hdr,
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def fetch_yahoo_quotes(symbols: list[str]) -> dict[str, dict]:
+    """Batch-fetch live quotes in 1 HTTP call (~180-250ms) for futures/indices/stocks."""
+    if not symbols:
+        return {}
+    enc = urllib.parse.quote(",".join(symbols), safe=",")
+    for attempt in range(2):
+        cookie_hdr, crumb = get_yahoo_session(force=(attempt == 1))
+        url = f"https://query2.finance.yahoo.com/v7/finance/quote?symbols={enc}&crumb={urllib.parse.quote(crumb)}"
+        try:
+            data = _yahoo_get_json(url, cookie_hdr, timeout=3)
+            rows = (data.get("quoteResponse") or {}).get("result") or []
+            return {str(r.get("symbol")): r for r in rows if r.get("symbol")}
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 403) and attempt == 0:
+                continue
+            return {}
+        except Exception:
+            return {}
+    return {}
+
+
+def fetch_swissquote_xau() -> tuple[float, float, float] | None:
+    """Real-time Interbank XAU/USD BBO spot with fast timeout + cooldown on unreachable networks."""
+    global SWISSQUOTE_FAIL_UNTIL
+    now_t = time.time()
+    with LOCK:
+        if now_t < SWISSQUOTE_FAIL_UNTIL:
+            return None
+    try:
+        req = urllib.request.Request(
+            "https://forex-data-feed.swissquote.com/public-quotes/bboquotes/instrument/XAU/USD",
+            headers={"User-Agent": eng.UA, "Accept": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=1.5) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        prices = data[0].get("spreadProfilePrices") or []
+        if not prices:
+            return None
+        p0 = prices[0]
+        bid = float(p0["bid"])
+        ask = float(p0["ask"])
+        if bid > 0 and ask > 0:
+            return ((bid + ask) * 0.5, bid, ask)
+    except Exception:
+        with LOCK:
+            SWISSQUOTE_FAIL_UNTIL = now_t + 300.0
+    return None
+
+
+BIQUOTE_MAP = {
+    "USTEC": "USTEC",
+    "NAS100": "USTEC",
+    "NQ": "USTEC",
+    "US500": "US500",
+    "ES": "US500",
+    "XAUUSD": "XAUUSD",
+    "XAU": "XAUUSD",
+    "US30": "US30",
+    "NVDA": "NVDA",
+    "AAPL": "AAPL",
+    "TSLA": "TSLA",
+    "MSFT": "MSFT",
+    "AMD": "AMD",
+    "GOOGL": "GOOGL",
+    "AMZN": "AMZN",
+    "META": "META",
+    "AVGO": "AVGO",
+}
+_BQ_TLS = threading.local()
+_BQ_QUOTE_CACHE: dict[str, tuple[float, dict]] = {}
+_BQ_BARS_CACHE: dict[tuple[str, str], tuple[float, list[dict]]] = {}
+_SPX_BASIS_CACHE: dict[str, tuple[float, float]] = {}
+_BQ_FAIL_UNTIL: dict[str, float] = {}
+_BQ_BARS_FAIL_UNTIL: dict[tuple[str, str], float] = {}
+_HTML_CACHE: dict[str, object] = {"mtime": -1, "bytes": b"", "gz": b""}
+
+
+def _biquote_get_json(path: str, timeout: float = 5.0) -> object:
+    """Thread-local HTTP/1.1 keep-alive GET to biquote.io (retries dropped sockets only, never stalls on timeouts)."""
+    for attempt in range(2):
+        conn = getattr(_BQ_TLS, "conn", None)
+        if conn is None:
+            conn = http.client.HTTPSConnection("biquote.io", timeout=timeout)
+            _BQ_TLS.conn = conn
+        try:
+            conn.timeout = timeout
+            conn.request("GET", path, headers={"User-Agent": eng.UA, "Accept": "application/json", "Connection": "keep-alive"})
+            resp = conn.getresponse()
+            raw = resp.read()
+            if resp.status != 200:
+                if resp.status in (400, 404):
+                    return None
+                raise RuntimeError(f"biquote HTTP {resp.status}")
+            return json.loads(raw.decode("utf-8"))
+        except (TimeoutError, socket.timeout):
+            try:
+                conn.close()
+            except Exception:
+                pass
+            _BQ_TLS.conn = None
+            raise
+        except Exception:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            _BQ_TLS.conn = None
+            if attempt == 1:
+                raise
+    return None
+
+
+def _parse_iso_ts(s: str) -> float:
+    try:
+        return dt.datetime.fromisoformat(str(s).replace("Z", "+00:00")).timestamp()
+    except Exception:
+        return 0.0
+
+
+def _sanitize_bars(bars: list[dict], tf_sec: int, tf_l: str, tail_limit: int = 0) -> list[dict]:
+    """Canonical OHLCV gatekeeper: grid-align ts, dedupe, clamp H>=max(O,C) & L<=min(O,C), strip corrupt rows."""
+    if not bars:
+        return []
+    b_sec = 86400 if tf_l == "d1" else max(60, int(tf_sec or 300))
+    buckets: dict[int, dict] = {}
+    for b in bars:
+        try:
+            ts_raw = float(b.get("ts") or 0.0)
+            cl = float(b.get("c") or 0.0)
+            if not (ts_raw > 0 and math.isfinite(ts_raw) and cl > 0 and math.isfinite(cl)):
+                continue
+            op = float(b.get("o") or cl)
+            if not (op > 0 and math.isfinite(op)):
+                op = cl
+            hi = float(b.get("h") or max(op, cl))
+            lo = float(b.get("l") or min(op, cl))
+            if not (hi > 0 and math.isfinite(hi)):
+                hi = max(op, cl)
+            if not (lo > 0 and math.isfinite(lo)):
+                lo = min(op, cl)
+            hi = max(hi, op, cl)
+            lo = min(lo, op, cl)
+            is_tape = bool(b.get("is_tape", False))
+            vl = 0.0 if is_tape else max(0.0, float(b.get("v") or 0.0))
+            if not math.isfinite(vl):
+                vl = 0.0
+            tbv_raw = b.get("tbv")
+            tbv_f: float | None = None
+            if (not is_tape) and tbv_raw is not None:
+                tv = float(tbv_raw)
+                if math.isfinite(tv) and tv >= 0:
+                    tbv_f = min(vl, tv)
+            qv_raw = b.get("qv")
+            qv_f: float | None = None
+            if (not is_tape) and qv_raw is not None:
+                qf = float(qv_raw)
+                if math.isfinite(qf) and qf >= 0:
+                    qv_f = qf
+            tbqv_raw = b.get("tbqv")
+            tbqv_f: float | None = None
+            if (not is_tape) and qv_f is not None and tbqv_raw is not None:
+                tqf = float(tbqv_raw)
+                if math.isfinite(tqf) and tqf >= 0:
+                    tbqv_f = min(qv_f, tqf)
+            tr_raw = b.get("tr")
+            tr_i: int | None = int(tr_raw) if (not is_tape and tr_raw is not None and int(tr_raw) >= 0) else None
+            of_v_raw = b.get("of_v")
+            of_v_f: float | None = None
+            if (not is_tape) and of_v_raw is not None:
+                ov = float(of_v_raw)
+                if math.isfinite(ov) and ov >= 0:
+                    of_v_f = ov
+            of_tbv_raw = b.get("of_tbv")
+            of_tbv_f: float | None = None
+            if (not is_tape) and of_v_f is not None and of_tbv_raw is not None:
+                otv = float(of_tbv_raw)
+                if math.isfinite(otv) and otv >= 0:
+                    of_tbv_f = min(of_v_f, otv)
+            of_vwap_raw = b.get("of_vwap")
+            of_vwap_f: float | None = None
+            if (not is_tape) and of_vwap_raw is not None:
+                ow = float(of_vwap_raw)
+                if math.isfinite(ow) and ow > 0:
+                    of_vwap_f = max(lo, min(hi, ow))
+            of_sym_s: str | None = str(b.get("of_sym")) if (not is_tape and b.get("of_sym")) else None
+            of_unit_s: str | None = str(b.get("of_unit")) if (not is_tape and b.get("of_unit")) else None
+            of_ticks_i: int | None = int(b.get("of_ticks")) if (not is_tape and b.get("of_ticks")) else None
+        except Exception:
+            continue
+        bk = int(ts_raw // b_sec) * b_sec
+        cur = buckets.get(bk)
+        if cur is None:
+            buckets[bk] = {
+                "ts": float(bk),
+                "o": round(op, 2),
+                "h": round(hi, 2),
+                "l": round(lo, 2),
+                "c": round(cl, 2),
+                "v": round(vl, 4 if vl < 100 and vl != int(vl) else 2),
+                "tbv": round(tbv_f, 4 if tbv_f < 100 and tbv_f != int(tbv_f) else 2) if tbv_f is not None else None,
+                "qv": round(qv_f, 2) if qv_f is not None else None,
+                "tbqv": round(tbqv_f, 2) if tbqv_f is not None else None,
+                "tr": tr_i,
+                "of_v": round(of_v_f, 4) if of_v_f is not None else None,
+                "of_tbv": round(of_tbv_f, 4) if of_tbv_f is not None else None,
+                "of_vwap": round(of_vwap_f, 4) if of_vwap_f is not None else None,
+                "of_sym": of_sym_s,
+                "of_unit": of_unit_s,
+                "of_ticks": of_ticks_i,
+                "is_tape": is_tape,
+                "_src_ts": ts_raw,
+            }
+        else:
+            # Prefer real exchange bar over synthetic tape bar on the same bucket
+            if cur["is_tape"] and not is_tape:
+                cur["o"] = round(op, 2)
+                cur["h"] = round(max(hi, op, cl), 2)
+                cur["l"] = round(min(lo, op, cl), 2)
+                cur["c"] = round(cl, 2)
+                cur["v"] = round(vl, 4 if vl < 100 and vl != int(vl) else 2)
+                cur["tbv"] = round(tbv_f, 4 if tbv_f < 100 and tbv_f != int(tbv_f) else 2) if tbv_f is not None else None
+                cur["qv"] = round(qv_f, 2) if qv_f is not None else None
+                cur["tbqv"] = round(tbqv_f, 2) if tbqv_f is not None else None
+                cur["tr"] = tr_i
+                cur["of_v"] = round(of_v_f, 4) if of_v_f is not None else None
+                cur["of_tbv"] = round(of_tbv_f, 4) if of_tbv_f is not None else None
+                cur["of_vwap"] = round(of_vwap_f, 4) if of_vwap_f is not None else None
+                cur["of_sym"] = of_sym_s
+                cur["of_unit"] = of_unit_s
+                cur["of_ticks"] = of_ticks_i
+                cur["is_tape"] = False
+                cur["_src_ts"] = ts_raw
+            elif not is_tape or cur["is_tape"]:
+                cur["h"] = round(max(cur["h"], hi, op, cl), 2)
+                cur["l"] = round(min(cur["l"], lo, op, cl), 2)
+                if ts_raw >= cur["_src_ts"]:
+                    cur["c"] = round(cl, 2)
+                    cur["_src_ts"] = ts_raw
+                if tbv_f is not None and (cur.get("tbv") is None or vl >= cur["v"]):
+                    cur["tbv"] = round(tbv_f, 4 if tbv_f < 100 and tbv_f != int(tbv_f) else 2)
+                if qv_f is not None and (cur.get("qv") is None or qv_f >= cur["qv"]):
+                    cur["qv"] = round(qv_f, 2)
+                    if tbqv_f is not None:
+                        cur["tbqv"] = round(tbqv_f, 2)
+                    if tr_i is not None:
+                        cur["tr"] = tr_i
+                    if of_v_f is not None:
+                        cur["of_v"] = round(of_v_f, 4)
+                    if of_tbv_f is not None:
+                        cur["of_tbv"] = round(of_tbv_f, 4)
+                    if of_vwap_f is not None:
+                        cur["of_vwap"] = round(of_vwap_f, 4)
+                    if of_sym_s:
+                        cur["of_sym"] = of_sym_s
+                    if of_unit_s:
+                        cur["of_unit"] = of_unit_s
+                    if of_ticks_i:
+                        cur["of_ticks"] = of_ticks_i
+                elif of_v_f is not None and (cur.get("of_v") is None or of_v_f >= cur["of_v"]):
+                    cur["of_v"] = round(of_v_f, 4)
+                    if of_tbv_f is not None:
+                        cur["of_tbv"] = round(of_tbv_f, 4)
+                    if of_vwap_f is not None:
+                        cur["of_vwap"] = round(of_vwap_f, 4)
+                    if of_sym_s:
+                        cur["of_sym"] = of_sym_s
+                    if of_unit_s:
+                        cur["of_unit"] = of_unit_s
+                    if of_ticks_i:
+                        cur["of_ticks"] = of_ticks_i
+                cur["v"] = round(max(cur["v"], vl), 4 if max(cur["v"], vl) < 100 else 2)
+                cur["is_tape"] = bool(cur["is_tape"] and is_tape)
+    out = []
+    for k in sorted(buckets.keys()):
+        r = buckets[k]
+        row = {"ts": r["ts"], "o": r["o"], "h": max(r["h"], r["o"], r["c"]), "l": min(r["l"], r["o"], r["c"]), "c": r["c"], "v": 0.0 if r["is_tape"] else r["v"]}
+        if (not r["is_tape"]) and r.get("tbv") is not None:
+            row["tbv"] = min(row["v"], r["tbv"])
+        if (not r["is_tape"]) and r.get("qv") is not None:
+            row["qv"] = r["qv"]
+            if r.get("tbqv") is not None:
+                row["tbqv"] = min(row["qv"], r["tbqv"])
+            if r.get("tr") is not None:
+                row["tr"] = r["tr"]
+        if (not r["is_tape"]) and r.get("of_v") is not None:
+            row["of_v"] = r["of_v"]
+            if r.get("of_tbv") is not None:
+                row["of_tbv"] = min(row["of_v"], r["of_tbv"])
+        if (not r["is_tape"]) and r.get("of_vwap") is not None:
+            row["of_vwap"] = max(row["l"], min(row["h"], r["of_vwap"]))
+        if (not r["is_tape"]) and r.get("of_sym"):
+            row["of_sym"] = r["of_sym"]
+        if (not r["is_tape"]) and r.get("of_unit"):
+            row["of_unit"] = r["of_unit"]
+        if (not r["is_tape"]) and r.get("of_ticks"):
+            row["of_ticks"] = r["of_ticks"]
+        if r["is_tape"]:
+            row["is_tape"] = True
+        out.append(row)
+    if tail_limit > 0 and len(out) > tail_limit:
+        out = out[-tail_limit:]
+    return out
+
+
+def fetch_biquote_quote(bq_sym: str) -> dict | None:
+    """Live Bid/Ask quote from biquote.io (matches OANDA:XAUUSD ~$0.13, PEPPERSTONE:NAS100 ~4pts)."""
+    now_t = time.time()
+    with LOCK:
+        hit = _BQ_QUOTE_CACHE.get(bq_sym)
+        fail_until = _BQ_FAIL_UNTIL.get(bq_sym, 0.0)
+    if now_t < fail_until:
+        # Reuse recent Biquote quote instead of jumping +275pts onto NQ=F futures during transient blips!
+        if hit and (now_t - hit[0]) < 900.0:
+            return hit[1]
+        return None
+    if hit and (now_t - hit[0]) < 0.22:
+        return hit[1]
+    try:
+        d = _biquote_get_json(f"/api/{urllib.parse.quote(bq_sym)}", timeout=5.5)
+        if not isinstance(d, dict):
+            return hit[1] if (hit and (now_t - hit[0]) < 900.0) else None
+        bid = float(d.get("bid") or 0.0)
+        ask = float(d.get("ask") or 0.0)
+        if bid <= 0 or ask <= 0:
+            return hit[1] if (hit and (now_t - hit[0]) < 900.0) else None
+        mid = (bid + ask) * 0.5
+        ts_raw = d.get("timestamp")
+        ts_f = _parse_iso_ts(ts_raw) if ts_raw else 0.0
+        if ts_f <= 0:
+            ts_f = 0.0
+        out = {
+            "mid": mid,
+            "bid": bid,
+            "ask": ask,
+            "ts": ts_f,
+            "source": str(d.get("source") or "MT5 CFD"),
+            "high": float(d.get("high") or mid),
+            "low": float(d.get("low") or mid),
+            "day_diff_pct": float(d.get("dayDiffPercent") or 0.0),
+        }
+        with LOCK:
+            _BQ_QUOTE_CACHE[bq_sym] = (now_t, out)
+        return out
+    except Exception:
+        with LOCK:
+            _BQ_FAIL_UNTIL[bq_sym] = now_t + 15.0
+        return hit[1] if (hit and (now_t - hit[0]) < 900.0) else None
+
+
+def fetch_biquote_bars(bq_sym: str, iv: str = "5m", limit: int = 500) -> list[dict]:
+    """Fetch continuous real-time OHLC bars (sorted oldest->newest) with retry + stale cache fallback."""
+    iv_map = {"m1": "1m", "m3": "1m", "m5": "5m", "m15": "15m", "m30": "30m", "h1": "1h", "h4": "4h", "d1": "1d",
+              "1m": "1m", "5m": "5m", "15m": "15m", "30m": "30m", "1h": "1h", "4h": "4h", "1d": "1d"}
+    bq_iv = iv_map.get(iv.lower(), "5m")
+    tf_sec = {"1m": 60, "5m": 300, "15m": 900, "30m": 1800, "1h": 3600, "4h": 14400, "1d": 86400}.get(bq_iv, 300)
+    ck = (bq_sym, bq_iv)
+    now_t = time.time()
+    with LOCK:
+        fail_until = _BQ_BARS_FAIL_UNTIL.get(ck, 0.0)
+        prev_fast = _BQ_BARS_CACHE.get(ck)
+    if now_t < fail_until:
+        if prev_fast and (now_t - prev_fast[0]) < 900.0 and len(prev_fast[1]) >= 5:
+            fallback = prev_fast[1][-limit:] if limit > 0 else prev_fast[1]
+            return _aggregate_ohlcv(fallback, 180) if iv.lower() == "m3" else list(fallback)
+        return []
+    try:
+        d = _biquote_get_json(f"/api/{urllib.parse.quote(bq_sym)}/ohlc?interval={bq_iv}&limit={limit}", timeout=6.0)
+        if not isinstance(d, dict):
+            raise RuntimeError("empty biquote bars payload")
+        raw_bars = d.get("bars") or []
+        out: list[dict] = []
+        for b in raw_bars:
+            ts_s = b.get("openTime")
+            ts_f = _parse_iso_ts(ts_s) if ts_s else 0.0
+            cl = float(b.get("close") or 0.0)
+            if ts_f <= 0 or cl <= 0:
+                continue
+            op = float(b.get("open") or cl)
+            hi = float(b.get("high") or max(op, cl))
+            lo = float(b.get("low") or min(op, cl))
+            vol = float(b.get("tickVolume") or b.get("volume") or 0.0)
+            out.append({
+                "ts": ts_f,
+                "o": op,
+                "h": max(hi, op, cl),
+                "l": min(lo, op, cl),
+                "c": cl,
+                "v": max(0.0, vol),
+            })
+        out = _sanitize_bars(out, tf_sec, "d1" if bq_iv == "1d" else bq_iv)
+        if len(out) >= 5:
+            with LOCK:
+                prev = _BQ_BARS_CACHE.get(ck)
+                # Keep the deeper cached history when a short tail call returns fewer bars
+                if prev is None or len(out) >= len(prev[1]):
+                    _BQ_BARS_CACHE[ck] = (now_t, out)
+        if iv.lower() == "m3":
+            out = _aggregate_ohlcv(out, 180)
+        return out
+    except Exception:
+        with LOCK:
+            _BQ_BARS_FAIL_UNTIL[ck] = now_t + 30.0
+            prev = _BQ_BARS_CACHE.get(ck)
+        if prev and (now_t - prev[0]) < 900.0 and len(prev[1]) >= 5:
+            fallback = prev[1][-limit:] if limit > 0 else prev[1]
+            return _aggregate_ohlcv(fallback, 180) if iv.lower() == "m3" else list(fallback)
+        return []
+
+
+def fetch_gold_api_xau() -> tuple[float, float, float] | None:
+    """Real-time Spot Gold XAU/USD from official public Gold-API (1.0s cache)."""
+    now_t = time.time()
+    with LOCK:
+        hit_ts = float(GOLD_API_CACHE.get("ts") or 0.0)
+        hit_val = GOLD_API_CACHE.get("val")
+    if hit_val is not None and (now_t - hit_ts) < 1.0:
+        return hit_val  # type: ignore[return-value]
+    try:
+        req = urllib.request.Request(
+            "https://api.gold-api.com/price/XAU",
+            headers={"User-Agent": eng.UA, "Accept": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=4) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        px = float(data.get("price") or 0.0)
+        if px > 0:
+            val = (px, px, px)
+            with LOCK:
+                GOLD_API_CACHE["ts"] = now_t
+                GOLD_API_CACHE["val"] = val
+            return val
+    except Exception:
+        pass
+    return hit_val if hit_val is not None else None  # type: ignore[return-value]
+
+
+def fetch_oanda_spot(instrument: str) -> tuple[float, float, float] | None:
+    """Optional OANDA v20 pricing upgrade when OANDA_API_KEY & OANDA_ACCOUNT_ID are set."""
+    key = FEEDS.get("oanda_api_key")
+    acc = FEEDS.get("oanda_account_id")
+    if not key or not acc:
+        return None
+    host = "https://api-fxtrade.oanda.com" if FEEDS.get("oanda_env") == "live" else "https://api-fxpractice.oanda.com"
+    url = f"{host}/v3/accounts/{urllib.parse.quote(acc)}/pricing?instruments={urllib.parse.quote(instrument)}"
+    try:
+        req = urllib.request.Request(
+            url,
+            headers={"Authorization": f"Bearer {key}", "Accept": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=4) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        prices = data.get("prices") or []
+        if not prices:
+            return None
+        bids = prices[0].get("bids") or []
+        asks = prices[0].get("asks") or []
+        if bids and asks:
+            bid = float(bids[0]["price"])
+            ask = float(asks[0]["price"])
+            return ((bid + ask) * 0.5, bid, ask)
+    except Exception:
+        pass
+    return None
+
+
+def fetch_oanda_candles(instrument: str, tf_l: str, count: int = 500) -> list[dict]:
+    """Direct OANDA v20 historical/live midpoint OHLCV candles when OANDA keys are configured."""
+    key = FEEDS.get("oanda_api_key")
+    if not key:
+        return []
+    gran_map = {"m1": "M1", "m3": "M1", "m5": "M5", "m15": "M15", "m30": "M30", "h1": "H1", "h4": "H4", "d1": "D"}
+    gran = gran_map.get(tf_l, "M5")
+    req_cnt = min(5000, count * 3 if tf_l == "m3" else count)
+    host = "https://api-fxtrade.oanda.com" if FEEDS.get("oanda_env") == "live" else "https://api-fxpractice.oanda.com"
+    url = f"{host}/v3/instruments/{urllib.parse.quote(instrument)}/candles?granularity={gran}&count={req_cnt}&price=M"
+    try:
+        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {key}", "Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        out: list[dict] = []
+        for c in data.get("candles") or []:
+            mid = c.get("mid") or {}
+            if not mid:
+                continue
+            t_s = str(c.get("time") or "").replace("Z", "+00:00")
+            try:
+                # Truncate nanoseconds to microseconds for Python fromisoformat
+                if "." in t_s and "+" in t_s:
+                    base, tzp = t_s.split("+", 1)
+                    sec_p, frac_p = base.split(".", 1)
+                    t_s = f"{sec_p}.{frac_p[:6]}+{tzp}"
+                ts_f = dt.datetime.fromisoformat(t_s).timestamp()
+            except Exception:
+                continue
+            o_f = float(mid.get("o") or 0.0)
+            h_f = float(mid.get("h") or 0.0)
+            l_f = float(mid.get("l") or 0.0)
+            c_f = float(mid.get("c") or 0.0)
+            v_f = float(c.get("volume") or 0.0)
+            if c_f > 0:
+                out.append({"ts": ts_f, "o": o_f, "h": max(h_f, o_f, c_f), "l": min(l_f, o_f, c_f), "c": c_f, "v": v_f})
+        if tf_l == "m3" and out:
+            out = _aggregate_ohlcv(out, 180)
+        return out
+    except Exception:
+        return []
+
+
+def fetch_binance_book(sym: str) -> tuple[float, float, float] | None:
+    """Real-time 24/7 Binance Vision public spot bookTicker."""
+    try:
+        raw = eng.fetch_json(f"https://data-api.binance.vision/api/v3/ticker/bookTicker?symbol={sym}USDT", timeout=3)
+        bid = float(raw["bidPrice"])
+        ask = float(raw["askPrice"])
+        if bid > 0 and ask > 0:
+            return ((bid + ask) * 0.5, bid, ask)
+    except Exception:
+        pass
+    return None
+
+
+def _deribit_reachable(sym: str, timeout: float = 2.5) -> bool:
+    """Fast circuit-breaker probe for Deribit so ISP timeouts fail over immediately."""
+    global DERIBIT_FAIL_UNTIL
+    now_t = time.time()
+    with LOCK:
+        if now_t < DERIBIT_FAIL_UNTIL:
+            return False
+    try:
+        idx = f"{sym.lower()}_usd"
+        eng.fetch_json(f"https://www.deribit.com/api/v2/public/get_index_price?index_name={idx}", timeout=timeout)
+        return True
+    except Exception:
+        with LOCK:
+            DERIBIT_FAIL_UNTIL = time.time() + 300.0
+        return False
+
+
+def fetch_tradier_contracts(ticker: str, max_expirations: int = 10) -> tuple[float, list[dict], int] | None:
+    """Optional Tradier OPRA/CBOE options chain when TRADIER_API_KEY is configured."""
+    key = FEEDS.get("tradier_api_key")
+    if not key:
+        return None
+    hdrs = {"Authorization": f"Bearer {key}", "Accept": "application/json"}
+    host = "https://sandbox.tradier.com" if FEEDS.get("tradier_env") == "sandbox" else "https://api.tradier.com"
+    try:
+        sym = ticker.lstrip("^")
+        q_req = urllib.request.Request(f"{host}/v1/markets/quotes?symbols={urllib.parse.quote(sym)}", headers=hdrs)
+        with urllib.request.urlopen(q_req, timeout=6) as r:
+            qd = json.loads(r.read().decode("utf-8"))
+        q_obj = (qd.get("quotes") or {}).get("quote") or {}
+        if isinstance(q_obj, list):
+            q_obj = q_obj[0] if q_obj else {}
+        spot = float(q_obj.get("last") or q_obj.get("close") or 0.0)
+        if spot <= 0:
+            return None
+        e_req = urllib.request.Request(f"{host}/v1/markets/options/expirations?symbol={urllib.parse.quote(sym)}", headers=hdrs)
+        with urllib.request.urlopen(e_req, timeout=6) as r:
+            ed = json.loads(r.read().decode("utf-8"))
+        exp_dates = ((ed.get("expirations") or {}).get("date") or [])[:max_expirations]
+        if not exp_dates:
+            return None
+        now_ts = time.time()
+        contracts: list[dict] = []
+
+        def _fetch_one(exp_s: str):
+            try:
+                c_req = urllib.request.Request(
+                    f"{host}/v1/markets/options/chains?symbol={urllib.parse.quote(sym)}&expiration={exp_s}&greeks=true",
+                    headers=hdrs,
+                )
+                with urllib.request.urlopen(c_req, timeout=8) as r:
+                    return exp_s, json.loads(r.read().decode("utf-8"))
+            except Exception:
+                return exp_s, {}
+
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            results = list(ex.map(_fetch_one, exp_dates))
+        loaded = 0
+        for exp_s, cd in results:
+            opts = (cd.get("options") or {}).get("option") or []
+            if not opts:
+                continue
+            exp_close_ts = _us_exp_close_utc(exp_s)
+            if exp_close_ts < now_ts - 600.0:
+                continue
+            exp_ts = int(exp_close_ts)
+            t_years = max((exp_close_ts - now_ts) / (365.0 * 86400.0), 1.0 / (365.0 * 24.0))
+            dte_days = max((exp_close_ts - now_ts) / 86400.0, 1.0 / 24.0)
+            for o in opts:
+                oi = float(o.get("open_interest") or 0.0)
+                vol = float(o.get("volume") or 0.0)
+                strike = float(o.get("strike") or 0.0)
+                greeks = o.get("greeks") or {}
+                iv = float(greeks.get("mid_iv") or greeks.get("smv_vol") or 0.0)
+                if strike <= 0 or (oi <= 0 and vol <= 0) or iv <= 0.005 or iv > 4.0:
+                    continue
+                if strike < spot * 0.65 or strike > spot * 1.35:
+                    continue
+                is_call = str(o.get("option_type", "")).lower() == "call"
+                bid_p = float(o.get("bid") or 0.0)
+                ask_p = float(o.get("ask") or 0.0)
+                last_p = float(o.get("last") or 0.0)
+                mid_p = (bid_p + ask_p) * 0.5 if (bid_p > 0.0 and ask_p > 0.0) else 0.0
+                contracts.append({
+                    "strike": strike,
+                    "side": "C" if is_call else "P",
+                    "sgn": 1.0 if is_call else -1.0,
+                    "oi": oi,
+                    "volume": vol,
+                    "iv": iv,
+                    "last": last_p,
+                    "bid": bid_p,
+                    "ask": ask_p,
+                    "mid": mid_p,
+                    "t_years": t_years,
+                    "dte_days": dte_days,
+                    "exp_ts": exp_ts,
+                    "contract_mult": 100.0,
+                    "is_yahoo": False,
+                })
+            loaded += 1
+        if contracts:
+            return spot, contracts, loaded
+    except Exception:
+        pass
+    return None
+
+
+def fetch_yahoo_contracts_fast(ticker: str, max_expirations: int = 10) -> tuple[float, list[dict], int]:
+    """Parallel Yahoo Finance options chain fetcher (~4-5x faster than sequential)."""
+    tradier_res = fetch_tradier_contracts(ticker, max_expirations=max_expirations)
+    if tradier_res:
+        return tradier_res
+
+    enc = urllib.parse.quote(ticker, safe="")
+    first = None
+    cookie_hdr = ""
+    crumb = ""
+    for attempt in range(2):
+        cookie_hdr, crumb = get_yahoo_session(force=(attempt == 1))
+        base_url = f"https://query2.finance.yahoo.com/v7/finance/options/{enc}?crumb={urllib.parse.quote(crumb)}"
+        try:
+            first = _yahoo_get_json(base_url, cookie_hdr, timeout=10)
+            break
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 403) and attempt == 0:
+                continue
+            raise
+    if not first:
+        return eng.fetch_yahoo_contracts(ticker, max_expirations=max_expirations)
+
+    res0 = first["optionChain"]["result"][0]
+    spot = float(res0["quote"]["regularMarketPrice"])
+    all_exps = list(res0.get("expirationDates", []))
+    now_ts = time.time()
+    selected_exps = [int(e) for e in all_exps if _us_exp_close_utc(e) >= now_ts - 600.0][:max_expirations]
+    if not selected_exps:
+        selected_exps = [int(e) for e in all_exps if int(e) >= now_ts - 86400][:max_expirations] or [int(e) for e in all_exps[:max_expirations]]
+
+    contracts: list[dict] = []
+
+    def ingest_chain(opt_block: dict, exp_ts: int) -> None:
+        exp_close = _us_exp_close_utc(exp_ts)
+        t_years = max((exp_close - now_ts) / (365.0 * 86400.0), 1.0 / (365.0 * 24.0))
+        dte_days = max((exp_close - now_ts) / 86400.0, 1.0 / 24.0)
+        for side, sgn in (("calls", 1.0), ("puts", -1.0)):
+            for c in opt_block.get(side, []):
+                oi = float(c.get("openInterest") or 0.0)
+                vol = float(c.get("volume") or 0.0)
+                iv = float(c.get("impliedVolatility") or 0.0)
+                strike = float(c.get("strike") or 0.0)
+                if strike <= 0.0 or (oi <= 0.0 and vol <= 0.0):
+                    continue
+                if iv <= 0.005 or iv > 4.0:
+                    continue
+                if strike < spot * 0.65 or strike > spot * 1.35:
+                    continue
+                bid_p = float(c.get("bid") or 0.0)
+                ask_p = float(c.get("ask") or 0.0)
+                last_p = float(c.get("lastPrice") or c.get("last") or 0.0)
+                mid_p = (bid_p + ask_p) * 0.5 if (bid_p > 0.0 and ask_p > 0.0) else 0.0
+                contracts.append({
+                    "strike": strike,
+                    "side": "C" if sgn > 0 else "P",
+                    "sgn": sgn,
+                    "oi": oi,
+                    "volume": vol,
+                    "iv": iv,
+                    "last": last_p,
+                    "bid": bid_p,
+                    "ask": ask_p,
+                    "mid": mid_p,
+                    "t_years": t_years,
+                    "dte_days": dte_days,
+                    "exp_ts": exp_ts,
+                    "contract_mult": 100.0,
+                })
+
+    loaded_exps = 0
+    if res0.get("options"):
+        first_exp = int(res0["options"][0].get("expirationDate", selected_exps[0]))
+        if _us_exp_close_utc(first_exp) >= now_ts - 600.0:
+            ingest_chain(res0["options"][0], first_exp)
+            loaded_exps += 1
+        remaining = [e for e in selected_exps if e != first_exp]
+    else:
+        remaining = selected_exps
+
+    todo = remaining[: max(0, max_expirations - loaded_exps)]
+    if todo:
+        base_url = f"https://query2.finance.yahoo.com/v7/finance/options/{enc}?crumb={urllib.parse.quote(crumb)}"
+
+        def _fetch_exp(exp_ts: int):
+            try:
+                d_e = _yahoo_get_json(f"{base_url}&date={exp_ts}", cookie_hdr, timeout=10)
+                r_e = d_e["optionChain"]["result"][0]
+                if r_e.get("options"):
+                    return (exp_ts, r_e["options"][0])
+            except Exception:
+                return None
+            return None
+
+        with ThreadPoolExecutor(max_workers=6) as ex:
+            for item in ex.map(_fetch_exp, todo):
+                if item:
+                    ingest_chain(item[1], item[0])
+                    loaded_exps += 1
+
+    return spot, contracts, loaded_exps
+
+
+def fetch_realized_vol(under: str, sym: str) -> float:
+    """Fetch 20-day annualized realized volatility as clean overnight fallback."""
+    cache_key = f"{sym}|{under}"
+    now_t = time.time()
+    with LOCK:
+        hit = RV_CACHE.get(cache_key)
+    if hit and now_t - hit[0] < RV_CACHE_TTL:
+        return hit[1]
+    rv = 0.20
+    try:
+        closes: list[float] = []
+        annualizer = 252.0
+        if sym in ("BTC", "ETH"):
+            annualizer = 365.0
+            url = f"https://data-api.binance.vision/api/v3/klines?symbol={sym}USDT&interval=1d&limit=30"
+            raw = eng.fetch_json(url, timeout=10)
+            closes = [float(row[4]) for row in raw if row and float(row[4]) > 0]
+        else:
+            cookie_hdr, _ = get_yahoo_session()
+            enc = urllib.parse.quote(under, safe="")
+            url = f"https://query2.finance.yahoo.com/v8/finance/chart/{enc}?interval=1d&range=2mo"
+            data = _yahoo_get_json(url, cookie_hdr, timeout=8)
+            res = data["chart"]["result"][0]
+            inds = res.get("indicators") or {}
+            adj = (inds.get("adjclose") or [{}])[0].get("adjclose")
+            raw_c = adj if adj else (inds.get("quote") or [{}])[0].get("close") or []
+            closes = [float(x) for x in raw_c if x is not None and float(x) > 0]
+        rets = []
+        for c0, c1 in zip(closes, closes[1:]):
+            r = math.log(c1 / c0)
+            if abs(r) <= 0.25:
+                rets.append(r)
+        rets = rets[-20:]
+        if len(rets) >= 5:
+            mean = sum(rets) / len(rets)
+            var = sum((r - mean) ** 2 for r in rets) / max(len(rets) - 1, 1)
+            rv = math.sqrt(var * annualizer)
+        rv = min(max(rv, 0.12), 0.90)
+    except Exception:
+        rv = 0.20
+    with LOCK:
+        RV_CACHE[cache_key] = (now_t, rv)
+    return rv
+
+
+def fetch_intraday_series(
+    under: str,
+    sym: str,
+    live_spot_u: float,
+    scale: float,
+    max_bars: int = 34,
+    ref: str | None = None,
+    interval: str = "5m",
+) -> tuple[list[dict], str]:
+    """Fetch real recent OHLC bars (5m or 1m) for Interval Map, Surface 2.0 & auction detection."""
+    bars: list[dict] = []
+    live_spot_disp = live_spot_u * scale
+    source_lbl = f"Yahoo {interval} OHLC + Real Options Chain"
+    min_ok = 12 if interval == "1m" else 8
+    try:
+        if sym in ("BTC", "ETH"):
+            chain_lbl = "Deribit Chain" if under in ("BTC", "ETH") else f"{under} OPRA Chain"
+            source_lbl = f"Binance Vision {interval} OHLC + {chain_lbl}"
+            url = f"https://data-api.binance.vision/api/v3/klines?symbol={sym}USDT&interval={interval}&limit={max_bars}"
+            raw = eng.fetch_json(url, timeout=8)
+            for row in raw:
+                ts = float(row[0]) / 1000.0
+                op, hi, lo, cl = float(row[1]), float(row[2]), float(row[3]), float(row[4])
+                if cl > 0:
+                    bars.append({
+                        "ts": ts,
+                        "open": round(op, 2),
+                        "high": round(hi, 2),
+                        "low": round(lo, 2),
+                        "close": round(cl, 2),
+                        "spot_u": cl / max(scale, 1e-6),
+                        "spot": round(cl, 2),
+                    })
+        elif sym in BIQUOTE_MAP or sym in ("SPX", "SPXW"):
+            bq_target = "US500" if sym in ("SPX", "SPXW") else BIQUOTE_MAP[sym]
+            bq_bars = fetch_biquote_bars(bq_target, iv=interval, limit=max(max_bars + 10, 60))
+            if len(bq_bars) >= min_ok:
+                tmp_bq = bq_bars[-max_bars:]
+                basis = 0.0
+                if sym in ("SPX", "SPXW") and live_spot_disp > 0 and tmp_bq[-1]["c"] > 0:
+                    if abs(live_spot_disp - tmp_bq[-1]["c"]) / tmp_bq[-1]["c"] < 0.04:
+                        basis = live_spot_disp - tmp_bq[-1]["c"]
+                for b in tmp_bq:
+                    op_f = b["o"] + basis
+                    hi_f = b["h"] + basis
+                    lo_f = b["l"] + basis
+                    cl_f = b["c"] + basis
+                    bars.append({
+                        "ts": float(b["ts"]),
+                        "open": round(op_f, 2),
+                        "high": round(hi_f, 2),
+                        "low": round(lo_f, 2),
+                        "close": round(cl_f, 2),
+                        "spot_u": cl_f / max(scale, 1e-6),
+                        "spot": round(cl_f, 2),
+                    })
+                source_lbl = f"Biquote {bq_target} {interval} Live (OANDA-aligned) + {under} Chain"
+        if not bars and sym not in ("BTC", "ETH"):
+            cookie_hdr, _ = get_yahoo_session()
+            # Prefer live 23h/day futures 5m OHLC for CME/Gold aliases so auction wicks stay live
+            bar_candidates: list[tuple[str, bool]] = []
+            if ref in ("NQ=F", "ES=F", "GC=F"):
+                bar_candidates.append((ref, True))
+            elif ref == "XAUUSD_BBO":
+                bar_candidates.append(("GC=F", True))
+            bar_candidates.append((under, False))
+
+            for bar_sym, is_fut_disp in bar_candidates:
+                enc = urllib.parse.quote(bar_sym, safe="")
+                got_bars = False
+                for rng in ("1d", "5d"):
+                    try:
+                        url = f"https://query2.finance.yahoo.com/v8/finance/chart/{enc}?interval={interval}&range={rng}&includePrePost=true"
+                        data = _yahoo_get_json(url, cookie_hdr, timeout=8)
+                        res = data["chart"]["result"][0]
+                        ts_list = res.get("timestamp") or []
+                        q0 = (res.get("indicators") or {}).get("quote", [{}])[0]
+                        opens = q0.get("open") or []
+                        highs = q0.get("high") or []
+                        lows = q0.get("low") or []
+                        closes = q0.get("close") or []
+                        tmp = []
+                        for t, op, hi, lo, cl in zip(ts_list, opens, highs, lows, closes):
+                            if cl is None or float(cl) <= 0:
+                                continue
+                            cl_f = float(cl)
+                            op_f = float(op) if op is not None and float(op) > 0 else cl_f
+                            hi_f = float(hi) if hi is not None and float(hi) > 0 else max(op_f, cl_f)
+                            lo_f = float(lo) if lo is not None and float(lo) > 0 else min(op_f, cl_f)
+                            if is_fut_disp:
+                                tmp.append({
+                                    "ts": float(t),
+                                    "open": op_f,
+                                    "high": hi_f,
+                                    "low": lo_f,
+                                    "close": cl_f,
+                                    "spot_u": cl_f / max(scale, 1e-6),
+                                    "spot": round(cl_f, 2),
+                                })
+                            else:
+                                tmp.append({
+                                    "ts": float(t),
+                                    "open": round(op_f * scale, 2),
+                                    "high": round(hi_f * scale, 2),
+                                    "low": round(lo_f * scale, 2),
+                                    "close": round(cl_f * scale, 2),
+                                    "spot_u": cl_f,
+                                    "spot": round(cl_f * scale, 2),
+                                })
+                        if len(tmp) >= min_ok:
+                            bars = tmp[-max_bars:]
+                            if is_fut_disp:
+                                # Remove tiny futures-vs-spot basis (e.g. GC=F vs XAU/USD Interbank BBO)
+                                basis = live_spot_disp - bars[-1]["close"]
+                                if abs(basis / max(live_spot_disp, 1e-6)) < 0.03:
+                                    for b in bars:
+                                        b["open"] = round(b["open"] + basis, 2)
+                                        b["high"] = round(b["high"] + basis, 2)
+                                        b["low"] = round(b["low"] + basis, 2)
+                                        b["close"] = round(b["close"] + basis, 2)
+                                        b["spot"] = b["close"]
+                                        b["spot_u"] = b["close"] / max(scale, 1e-6)
+                                source_lbl = f"CME {bar_sym} 5m OHLC + {under} Chain"
+                            got_bars = True
+                            break
+                    except Exception:
+                        continue
+                if got_bars:
+                    break
+    except Exception:
+        pass
+    if len(bars) < 4:
+        now_ts = time.time()
+        px = round(live_spot_disp, 2)
+        bars = [
+            {
+                "ts": now_ts - (max_bars - 1 - i) * 300.0,
+                "open": px,
+                "high": px,
+                "low": px,
+                "close": px,
+                "spot_u": live_spot_u,
+                "spot": px,
+            }
+            for i in range(16)
+        ]
+        source_lbl = "Live Spot Snapshot + Real Options Chain"
+    else:
+        px = round(live_spot_disp, 2)
+        bars[-1]["spot_u"] = live_spot_u
+        bars[-1]["spot"] = px
+        bars[-1]["close"] = px
+        bars[-1]["high"] = max(bars[-1]["high"], px)
+        bars[-1]["low"] = min(bars[-1]["low"], px)
+    return bars, source_lbl
+
+
+def fetch_live_tick(sym: str, under: str, ref: str | None, base_spot_u: float, base_scale: float) -> dict:
+    """Fetch fast real-time spot tick from CME / Interbank / Binance / Yahoo."""
+    now_t = time.time()
+    scale = base_scale if base_scale > 0 else 1.0
+    fallback = {
+        "spot": round(base_spot_u * scale, 2),
+        "spot_u": base_spot_u,
+        "scale": scale,
+        "bid": None,
+        "ask": None,
+        "feed": f"{under} Chain Snapshot",
+        "state": "SNAPSHOT",
+        "ts": now_t,
+    }
+
+    # Crypto 24/7 live bookTicker (Binance price is already in BTC/ETH display space; divide by scale for IBIT/ETHA proxy strikes)
+    if sym in ("BTC", "ETH"):
+        bk = fetch_binance_book(sym)
+        if bk:
+            mid, bid, ask = bk
+            _record_live_tape(sym, round(mid, 2), now_t)
+            spot_u = mid / scale if scale > 0 else base_spot_u
+            chain_lbl = "Deribit Chain" if under in ("BTC", "ETH") else f"{under} OPRA Chain (Deribit unavailable)"
+            return {
+                "spot": round(mid, 2),
+                "spot_u": spot_u,
+                "scale": scale,
+                "bid": round(bid, 2),
+                "ask": round(ask, 2),
+                "feed": f"Binance 24/7 Live · {chain_lbl}",
+                "state": "LIVE 24/7",
+                "ts": now_t,
+            }
+        return fallback
+
+    # Optional OANDA v20 upgrade when keys configured
+    oanda_inst = OANDA_MAP.get(sym)
+    if oanda_inst:
+        oa = fetch_oanda_spot(oanda_inst)
+        if oa:
+            mid, bid, ask = oa
+            _record_live_tape(sym, round(mid, 2), now_t)
+            spot_u = mid / scale if scale > 0 else base_spot_u
+            return {
+                "spot": round(mid, 2),
+                "spot_u": spot_u,
+                "scale": scale,
+                "bid": round(bid, 2),
+                "ask": round(ask, 2),
+                "feed": f"OANDA v20 {oanda_inst} Live · {under} Chain",
+                "state": "OANDA LIVE",
+                "ts": now_t,
+            }
+
+    # Interbank Spot Gold XAU/USD (OANDA -> Biquote/OANDA-match -> Swissquote BBO -> Gold-API -> GC=F)
+    if ref == "XAUUSD_BBO":
+        mkt_open_x, _ = _is_market_open_now(sym, now_t)
+        bq_x = fetch_biquote_quote("XAUUSD")
+        if bq_x and bq_x["mid"] > 0 and (bq_x["ts"] <= 0 or (now_t - bq_x["ts"]) < 4 * 86400.0):
+            mid, bid, ask = bq_x["mid"], bq_x["bid"], bq_x["ask"]
+            is_live_x = mkt_open_x and bq_x["ts"] > 0 and (now_t - bq_x["ts"]) < 600.0
+            q_ts_x = bq_x["ts"] if bq_x["ts"] > 0 else now_t
+            if is_live_x:
+                _record_live_tape(sym, mid, q_ts_x)
+            spot_u = mid / scale if scale > 0 else base_spot_u
+            return {
+                "spot": round(mid, 2),
+                "spot_u": spot_u,
+                "scale": scale,
+                "bid": round(bid, 2),
+                "ask": round(ask, 2),
+                "feed": f"{'Live' if is_live_x else 'Last'} XAU/USD BBO ({bq_x['source']} · ≈OANDA) · GLD Chain",
+                "state": "OANDA-MATCH LIVE" if is_live_x else "CLOSED",
+                "ts": q_ts_x if not is_live_x else now_t,
+            }
+        if mkt_open_x:
+            sq = fetch_swissquote_xau()
+            if sq:
+                mid, bid, ask = sq
+                _record_live_tape(sym, mid, now_t)
+                spot_u = mid / scale if scale > 0 else base_spot_u
+                return {
+                    "spot": round(mid, 2),
+                    "spot_u": spot_u,
+                    "scale": scale,
+                    "bid": round(bid, 2),
+                    "ask": round(ask, 2),
+                    "feed": "Interbank XAU/USD BBO · GLD Chain",
+                    "state": "INTERBANK LIVE",
+                    "ts": now_t,
+                }
+            ga = fetch_gold_api_xau()
+            if ga:
+                mid = ga[0]
+                _record_live_tape(sym, mid, now_t)
+                spot_u = mid / scale if scale > 0 else base_spot_u
+                return {
+                    "spot": round(mid, 2),
+                    "spot_u": spot_u,
+                    "scale": scale,
+                    "bid": None,
+                    "ask": None,
+                    "feed": "Gold-API Spot XAU/USD · GLD Chain",
+                    "state": "SPOT LIVE",
+                    "ts": now_t,
+                }
+        qs = fetch_yahoo_quotes(["GC=F"])
+        q = qs.get("GC=F")
+        if q and float(q.get("regularMarketPrice") or 0) > 0:
+            px = float(q["regularMarketPrice"])
+            q_ts_g = float(q.get("regularMarketTime") or 0.0)
+            st_g = str(q.get("marketState") or ("LIVE" if mkt_open_x else "CLOSED"))
+            if not mkt_open_x:
+                st_g = "CLOSED"
+            if mkt_open_x and st_g not in ("CLOSED", "POSTPOST"):
+                _record_live_tape(sym, px, q_ts_g or now_t)
+            spot_u = px / scale if scale > 0 else base_spot_u
+            return {
+                "spot": round(px, 2),
+                "spot_u": spot_u,
+                "scale": scale,
+                "bid": None,
+                "ask": None,
+                "feed": "CME COMEX GC=F · GLD Chain",
+                "state": st_g,
+                "ts": q_ts_g if (not mkt_open_x and q_ts_g > 0) else now_t,
+            }
+        return fallback
+
+    # Cash CFD indices (USTEC / NAS100 / US500) match OANDA/Pepperstone/Exness directly (NO +275pt futures basis shift!)
+    # Keep Biquote cash price even on weekends/holidays (honestly labeled CLOSED) so GEX levels stay locked to chart candles!
+    if sym in ("USTEC", "NQ", "NAS100", "US500", "ES"):
+        mkt_open_i, _ = _is_market_open_now(sym, now_t)
+        bq_s = BIQUOTE_MAP.get(sym)
+        if bq_s:
+            bq = fetch_biquote_quote(bq_s)
+            if not bq:
+                with LOCK:
+                    _bc = _BQ_BARS_CACHE.get((bq_s, "5m")) or _BQ_BARS_CACHE.get((bq_s, "1m"))
+                if _bc and _bc[1]:
+                    _lb = _bc[1][-1]
+                    bq = {"mid": _lb["c"], "bid": _lb["c"], "ask": _lb["c"], "ts": _lb["ts"], "source": "CFD Cache"}
+            if bq and bq["mid"] > 0 and (bq["ts"] <= 0 or (now_t - bq["ts"]) < 4 * 86400.0):
+                mid, bid, ask = bq["mid"], bq["bid"], bq["ask"]
+                is_live_bq = mkt_open_i and bq["ts"] > 0 and (now_t - bq["ts"]) < 600.0
+                q_ts_b = bq["ts"] if bq["ts"] > 0 else now_t
+                if is_live_bq:
+                    _record_live_tape(sym, mid, q_ts_b)
+                spot_u = mid / scale if scale > 0 else base_spot_u
+                return {
+                    "spot": round(mid, 2),
+                    "spot_u": spot_u,
+                    "scale": scale,
+                    "bid": round(bid, 2),
+                    "ask": round(ask, 2),
+                    "feed": f"{'Live' if is_live_bq else 'Last'} {bq_s} BBO ({bq['source']} · ≈OANDA/Exness) · {under} Chain",
+                    "state": "CFD LIVE" if is_live_bq else "CLOSED",
+                    "ts": q_ts_b if not is_live_bq else now_t,
+                }
+
+    # SPX / SPXW -> CBOE ^SPX live in RTH; outside RTH check ES=F only if CME Globex is genuinely open!
+    if sym in ("SPX", "SPXW"):
+        mkt_open_s, mkt_lbl_s = _is_market_open_now("SPX", now_t)
+        es_open_s, _ = _is_market_open_now("ES", now_t)
+        qs = fetch_yahoo_quotes(["^SPX", "ES=F"])
+        spx_q = qs.get("^SPX") or {}
+        es_q = qs.get("ES=F") or {}
+        spx_reg = float(spx_q.get("regularMarketPrice") or base_spot_u)
+        spx_t = float(spx_q.get("regularMarketTime") or 0.0)
+        spx_state = str(spx_q.get("marketState") or ("REGULAR" if mkt_open_s else "CLOSED"))
+        if spx_state == "REGULAR" and spx_reg > 0:
+            _record_live_tape(sym, spx_reg, spx_t or now_t)
+            return {
+                "spot": round(spx_reg, 2),
+                "spot_u": spx_reg,
+                "scale": 1.0,
+                "bid": None,
+                "ask": None,
+                "feed": "CBOE ^SPX Live",
+                "state": "REGULAR",
+                "ts": now_t,
+            }
+        # Only imply live move from ES=F when CME Globex is ACTUALLY open AND ES=F is strictly newer than ^SPX close!
+        es_state = str(es_q.get("marketState") or "CLOSED")
+        es_px = float(es_q.get("regularMarketPrice") or 0.0)
+        es_prev = float(es_q.get("regularMarketPreviousClose") or 0.0)
+        es_t = float(es_q.get("regularMarketTime") or 0.0)
+        if es_open_s and es_state not in ("CLOSED", "PREPRE", "POSTPOST") and es_t > spx_t + 300.0 and spx_reg > 0 and es_px > 0 and es_prev > 0:
+            ratio = es_px / es_prev
+            # Exact NY trading-day rollover (18:00 NY): decide whether es_prev is prior session or latest ^SPX close
+            spx_prev = float(spx_q.get("regularMarketPreviousClose") or 0.0)
+            def _ny_sd(ts_v: float):
+                d_n = _ny_dt(ts_v)
+                return (d_n + dt.timedelta(days=1)).date() if d_n.hour >= 18 else d_n.date()
+            if spx_t > 0 and es_t > 0 and _ny_sd(es_t) == _ny_sd(spx_t) and spx_prev > 0:
+                base_spx = spx_prev
+            else:
+                base_spx = spx_reg
+            if 0.85 <= ratio <= 1.15:
+                spx_imp = base_spx * ratio
+                _record_live_tape(sym, spx_imp, now_t)
+                return {
+                    "spot": round(spx_imp, 2),
+                    "spot_u": spx_imp,
+                    "scale": 1.0,
+                    "bid": None,
+                    "ask": None,
+                    "feed": "CBOE ^SPX · CME ES=F Live",
+                    "state": "CME FUTURES LIVE",
+                    "ts": now_t,
+                }
+        return {
+            "spot": round(spx_reg, 2),
+            "spot_u": spx_reg,
+            "scale": 1.0,
+            "bid": None,
+            "ask": None,
+            "feed": f"CBOE ^SPX (CLOSED)",
+            "state": "CLOSED" if (not es_open_s or es_state == "CLOSED") else spx_state,
+            "ts": spx_t if spx_t > 0 else now_t,
+        }
+
+    # CME / COMEX Futures-referenced aliases (GOLD->GC=F or fallback for USTEC/US500)
+    if ref:
+        mkt_open_r, _ = _is_market_open_now(sym, now_t)
+        syms_q = [ref]
+        if sym in ("USTEC", "NQ", "NAS100", "US500", "ES") and under:
+            syms_q.append(under)
+        qs = fetch_yahoo_quotes(syms_q)
+        q = qs.get(ref)
+        qu = qs.get(under) if under in qs else None
+        if q and float(q.get("regularMarketPrice") or 0) > 0:
+            px = float(q["regularMarketPrice"])
+            fut_t = float(q.get("regularMarketTime") or 0)
+            exch = "CME COMEX" if q.get("exchange") == "CMX" else str(q.get("exchange") or "CME")
+            feed_lbl = f"{exch} {ref} {'Live' if mkt_open_r else 'Last'} · {under} Chain"
+            state_lbl = str(q.get("marketState") or ("LIVE" if mkt_open_r else "CLOSED"))
+            if not mkt_open_r:
+                state_lbl = "CLOSED"
+            # Close CME delay using live extended-hours underlying quote & real ratio
+            if mkt_open_r and qu and sym in ("USTEC", "NQ", "NAS100", "US500", "ES"):
+                u_px, u_t, u_state = _yahoo_eff_quote(qu)
+                with LOCK:
+                    r_info = LIVE_RT_RATIO.get(sym)
+                if r_info and (now_t - r_info[1]) < 3600.0 and u_px > 0 and u_t > fut_t + 60:
+                    px_rt = u_px * r_info[0]
+                    if abs(px_rt - px) / max(px, 1e-6) < 0.012:
+                        px = px_rt
+                        feed_lbl = f"{under} {u_state or 'RT'} Live + CME {ref}"
+                        state_lbl = f"{u_state or 'LIVE'} RT"
+            if mkt_open_r and state_lbl != "CLOSED":
+                _record_live_tape(sym, px, fut_t or now_t)
+            spot_u = px / scale if scale > 0 else base_spot_u
+            return {
+                "spot": round(px, 2),
+                "spot_u": spot_u,
+                "scale": scale,
+                "bid": None,
+                "ask": None,
+                "feed": feed_lbl,
+                "state": state_lbl,
+                "ts": fut_t if (not mkt_open_r and fut_t > 0) else now_t,
+            }
+        return fallback
+
+    # Standard US Stocks & ETFs (prefer fresher live source between Biquote & Yahoo; honest CLOSED outside sessions!)
+    mkt_open_e, _ = _is_market_open_now(sym, now_t)
+    bq_st = fetch_biquote_quote(BIQUOTE_MAP[sym]) if (sym in BIQUOTE_MAP) else None
+    qs = fetch_yahoo_quotes([under])
+    q = qs.get(under) or {}
+    y_px, y_t, y_state = _yahoo_eff_quote(q)
+    if bq_st and bq_st["mid"] > 0 and bq_st["ts"] > 0 and (now_t - bq_st["ts"]) < 600.0 and bq_st["ts"] >= y_t - 60.0 and mkt_open_e:
+        mid, bid, ask = bq_st["mid"], bq_st["bid"], bq_st["ask"]
+        _record_live_tape(sym, round(mid * scale, 2), bq_st["ts"])
+        return {
+            "spot": round(mid * scale, 2),
+            "spot_u": mid,
+            "scale": scale,
+            "bid": round(bid, 2),
+            "ask": round(ask, 2),
+            "feed": f"Live {sym} BBO ({bq_st['source']}) · {under} Chain",
+            "state": "LIVE",
+            "ts": now_t,
+        }
+    if y_px > 0:
+        exch = str(q.get("exchange") or "US")
+        eff_st = str(y_state or "CLOSED")
+        if not mkt_open_e:
+            eff_st = "CLOSED"
+        if mkt_open_e and eff_st not in ("CLOSED", "PREPRE", "POSTPOST"):
+            _record_live_tape(sym, round(y_px * scale, 2), y_t or now_t)
+        return {
+            "spot": round(y_px * scale, 2),
+            "spot_u": y_px,
+            "scale": scale,
+            "bid": None,
+            "ask": None,
+            "feed": f"{exch} {under} ({eff_st})",
+            "state": eff_st,
+            "ts": y_t if (not mkt_open_e and y_t > 0) else now_t,
+        }
+    return fallback
+
+
+def _tick_poll_interval(sym: str, ref: str | None) -> float:
+    if sym in ("BTC", "ETH"):
+        return 0.15
+    if ref == "XAUUSD_BBO" or sym in ("XAUUSD", "XAU"):
+        return 0.20
+    return 0.25
+
+
+def ensure_tick_poller(sym: str, under: str, ref: str | None, base_spot_u: float, base_scale: float) -> None:
+    with LOCK:
+        LIVE_TICK_SPEC[sym] = {"under": under, "ref": ref, "base_spot_u": base_spot_u, "base_scale": base_scale}
+        if sym in LIVE_TICK_POLLERS:
+            return
+        LIVE_TICK_POLLERS.add(sym)
+
+    base_iv = _tick_poll_interval(sym, ref)
+
+    def _poller() -> None:
+        backoff = base_iv
+        try:
+            while True:
+                with LOCK:
+                    last_seen = LIVE_TICK_LAST_SEEN.get(sym, 0.0)
+                    sp_cfg = dict(LIVE_TICK_SPEC.get(sym) or {"under": under, "ref": ref, "base_spot_u": base_spot_u, "base_scale": base_scale})
+                if time.time() - last_seen > 45.0:
+                    return
+                t0 = time.time()
+                try:
+                    t_new = fetch_live_tick(sym, sp_cfg["under"], sp_cfg["ref"], sp_cfg["base_spot_u"], sp_cfg["base_scale"])
+                    with LOCK:
+                        LIVE_TICK_CACHE[sym] = {"tick": t_new, "ts": time.time()}
+                    backoff = base_iv
+                except Exception:
+                    backoff = min(0.9, base_iv * 3.0)
+                elapsed = time.time() - t0
+                time.sleep(max(0.05, backoff - elapsed))
+        finally:
+            with LOCK:
+                LIVE_TICK_POLLERS.discard(sym)
+
+    threading.Thread(target=_poller, daemon=True).start()
+
+
+def get_fast_live_tick(sym: str, under: str, ref: str | None, base_spot_u: float, base_scale: float) -> dict:
+    now_t = time.time()
+    with LOCK:
+        LIVE_TICK_LAST_SEEN[sym] = now_t
+        cached = LIVE_TICK_CACHE.get(sym)
+        ws_bn = bool(WS_STATUS.get("binance"))
+    if cached and cached.get("tick"):
+        c_ts = float(cached.get("ts") or 0.0)
+        c_scale = float(cached["tick"].get("scale") or 0.0)
+        if sym in ("BTC", "ETH") and ws_bn and (now_t - c_ts) < 5.0 and base_scale > 0:
+            tk0 = dict(cached["tick"])
+            tk0["spot_u"] = tk0["spot"] / base_scale
+            tk0["scale"] = base_scale
+            return tk0
+        if base_scale <= 0 or abs(c_scale - base_scale) / max(base_scale, 1e-6) < 0.01:
+            ensure_tick_poller(sym, under, ref, base_spot_u, base_scale)
+            return cached["tick"]
+    t_first = fetch_live_tick(sym, under, ref, base_spot_u, base_scale)
+    with LOCK:
+        LIVE_TICK_CACHE[sym] = {"tick": t_first, "ts": time.time()}
+    ensure_tick_poller(sym, under, ref, base_spot_u, base_scale)
+    return t_first
+
+
+def load_chain_bundle(symbol: str, dte_key: str, force: bool = False) -> dict:
+    """Load and cache options chain + base scale + intraday bars with stale-while-revalidate & parallel fetches."""
+    sym = symbol.upper().replace("/", "").strip()
+    key = f"{sym}|{dte_key}"
+    now_t = time.time()
+    if not force:
+        with LOCK:
+            hit = CHAIN_CACHE.get(key)
+        if hit:
+            age = now_t - hit["fetched_at"]
+            if age < CHAIN_TTL:
+                return hit
+            if age < CHAIN_MAX_STALE:
+                trigger_chain_refresh_async(sym, dte_key)
+                return hit
+
+    under, ref = ALIASES.get(sym, (sym, None))
+    base_scale = 1.0
+    crypto_proxy_scaled = False
+    if sym in ("BTC", "ETH"):
+        deribit_ok = False
+        # First check live Deribit WebSocket chain (works even when ISP times out REST!)
+        with LOCK:
+            ws_ch = WS_DERIBIT_CHAIN.get(sym)
+        if ws_ch and (now_t - ws_ch[0]) < 180.0 and len(ws_ch[2]) >= 10 and ws_ch[1] > 0:
+            spot_u = ws_ch[1]
+            contracts = [dict(c) for c in ws_ch[2]]
+            mult_default = 1.0
+            under = sym
+            deribit_ok = True
+        elif _deribit_reachable(sym, timeout=2.5):
+            try:
+                spot_u, contracts, _ = eng.fetch_deribit_contracts(sym)
+                for c_d in contracts:
+                    c_d["is_yahoo"] = False
+                mult_default = 1.0
+                under = sym
+                deribit_ok = True
+            except Exception:
+                global DERIBIT_FAIL_UNTIL
+                with LOCK:
+                    DERIBIT_FAIL_UNTIL = time.time() + 90.0
+        if not deribit_ok:
+            # Fallback to institutional BlackRock spot ETF OPRA options (IBIT/ETHA) when Deribit is unreachable
+            proxy_etf = CRYPTO_OPRA_PROXY[sym]
+            n_exp = 14 if dte_key == "1m" else 10
+            spot_u, contracts, _ = fetch_yahoo_contracts_fast(proxy_etf, max_expirations=n_exp)
+            under = proxy_etf
+            ref = f"{sym}-USD"
+            mult_default = 100.0
+            bk = fetch_binance_book(sym)
+            live_crypto = bk[0] if bk else float((fetch_yahoo_quotes([ref]).get(ref) or {}).get("regularMarketPrice") or 0.0)
+            with LOCK:
+                prev_sc = LAST_VALID_SCALE.get(f"{sym}|{proxy_etf}", 0.0)
+            etf_open = _is_market_open_now(proxy_etf, now_t)[0]
+            if (not etf_open) and prev_sc > 0:
+                base_scale = prev_sc
+                crypto_proxy_scaled = True
+            elif live_crypto > 0 and spot_u > 0:
+                base_scale = live_crypto / spot_u
+                with LOCK:
+                    LAST_VALID_SCALE[f"{sym}|{proxy_etf}"] = base_scale
+                crypto_proxy_scaled = True
+            else:
+                raise RuntimeError(f"Could not determine live {sym} spot to scale {proxy_etf} options")
+    else:
+        n_exp = 14 if dte_key == "1m" else 10
+        try:
+            spot_u, contracts, _ = fetch_yahoo_contracts_fast(under, max_expirations=n_exp)
+        except Exception:
+            if sym in ("SPX", "SPXW"):
+                under, ref = "SPY", "^GSPC"
+                spot_u, contracts, _ = fetch_yahoo_contracts_fast(under, max_expirations=n_exp)
+            else:
+                raise
+        mult_default = 100.0
+
+    if not contracts:
+        raise RuntimeError(f"No options data for {symbol}")
+    for c in contracts:
+        c.setdefault("contract_mult", mult_default)
+
+    # Compute EXACT live scale matching OANDA/Exness/Pepperstone cash CFD price (zero +269pt futures shift!)
+    if crypto_proxy_scaled:
+        pass
+    elif ref == "XAUUSD_BBO":
+        under_open = _is_market_open_now(under, now_t)[0]
+        with LOCK:
+            prev_sc = LAST_VALID_SCALE.get(f"{sym}|{under}", 0.0)
+        if (not under_open) and prev_sc > 0:
+            base_scale = prev_sc
+        else:
+            qs = fetch_yahoo_quotes([under, "GC=F"])
+            live_u, _, _ = _yahoo_eff_quote(qs.get(under))
+            if live_u > 0:
+                spot_u = live_u
+            oa = fetch_oanda_spot("XAU_USD")
+            bq_x = fetch_biquote_quote("XAUUSD")
+            ref_x = oa[0] if (oa and oa[0] > 0) else (bq_x["mid"] if bq_x else 0.0)
+            if not (ref_x > 0):
+                sq = fetch_swissquote_xau() or fetch_gold_api_xau()
+                ref_x = sq[0] if (sq and sq[0] > 0) else float((qs.get("GC=F") or {}).get("regularMarketPrice") or 0)
+            if ref_x > 0 and spot_u > 0:
+                base_scale = ref_x / spot_u
+                with LOCK:
+                    LAST_VALID_SCALE[f"{sym}|{under}"] = base_scale
+    elif ref:
+        under_open = _is_market_open_now(under, now_t)[0]
+        with LOCK:
+            prev_sc = LAST_VALID_SCALE.get(f"{sym}|{under}", 0.0)
+        if (not under_open) and prev_sc > 0:
+            base_scale = prev_sc
+        else:
+            qs = fetch_yahoo_quotes([ref, under])
+            live_u, _, _ = _yahoo_eff_quote(qs.get(under))
+            if live_u > 0:
+                spot_u = live_u
+            oanda_inst = OANDA_MAP.get(sym)
+            oa = fetch_oanda_spot(oanda_inst) if oanda_inst else None
+            bq_s = BIQUOTE_MAP.get(sym)
+            bq_q = fetch_biquote_quote(bq_s) if (bq_s and not oa) else None
+            if bq_s and not bq_q and not oa:
+                with LOCK:
+                    _bc = _BQ_BARS_CACHE.get((bq_s, "5m")) or _BQ_BARS_CACHE.get((bq_s, "1m"))
+                if _bc and _bc[1]:
+                    bq_q = {"mid": _bc[1][-1]["c"]}
+            if oa and oa[0] > 0 and spot_u > 0:
+                base_scale = oa[0] / spot_u
+            elif bq_q and bq_q["mid"] > 0 and spot_u > 0:
+                base_scale = bq_q["mid"] / spot_u
+            else:
+                ref_px = float((qs.get(ref) or {}).get("regularMarketPrice") or 0)
+                if ref_px > 0 and spot_u > 0:
+                    base_scale = ref_px / spot_u
+            if base_scale > 0:
+                with LOCK:
+                    LAST_VALID_SCALE[f"{sym}|{under}"] = base_scale
+        if sym in ("USTEC", "NQ", "NAS100", "US500", "ES") and base_scale > 0:
+            with LOCK:
+                LIVE_RT_RATIO[sym] = (base_scale, time.time())
+
+    has_broken = any(is_broken_iv(c["iv"], c.get("bid"), c.get("ask"), c.get("is_yahoo", True)) for c in contracts[:250])
+    with ThreadPoolExecutor(max_workers=3) as ex_b:
+        f_iv = ex_b.submit(fetch_intraday_series, under, sym, spot_u, base_scale, 34, ref, "5m")
+        f_sf = ex_b.submit(fetch_intraday_series, under, sym, spot_u, base_scale, 220, ref, "1m")
+        f_rv = ex_b.submit(fetch_realized_vol, under, sym) if has_broken else None
+        iv_bars, iv_src = f_iv.result()
+        sf_bars, _ = f_sf.result()
+        rv_fallback = f_rv.result() if f_rv is not None else 0.20
+
+    bundle = {
+        "sym": sym,
+        "under": under,
+        "ref": ref,
+        "base_spot_u": spot_u,
+        "base_scale": base_scale,
+        "contracts": contracts,
+        "iv_bars": iv_bars,
+        "sf_bars": sf_bars if len(sf_bars) >= 12 else iv_bars,
+        "iv_src": iv_src,
+        "rv_fallback": rv_fallback,
+        "fetched_at": time.time(),
+    }
+    with LOCK:
+        CHAIN_CACHE[key] = bundle
+    return bundle
+
+
+def trigger_chain_refresh_async(sym: str, dte_key: str) -> None:
+    key = f"{sym}|{dte_key}"
+    with LOCK:
+        if key in CHAIN_REFRESHING:
+            return
+        CHAIN_REFRESHING.add(key)
+
+    def _worker():
+        try:
+            load_chain_bundle(sym, dte_key, force=True)
+        except Exception:
+            pass
+        finally:
+            with LOCK:
+                CHAIN_REFRESHING.discard(key)
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+def build_gex_levels(
+    S: float,
+    scale: float,
+    spot_disp: float,
+    strikes: list[float],
+    by_k: dict[float, dict],
+    net: dict[float, float],
+    call_wall: float,
+    put_wall: float,
+    flip: float,
+    em: float,
+    net_total: float,
+) -> list[dict]:
+    """Classify up to 20 Pure-Gamma GEX levels per asset (zero Vanna/Delta/Charm)."""
+    if not strikes:
+        return []
+    sc = lambda v: round(v * scale, 2)
+    max_abs = max((abs(net[k]) for k in strikes), default=1.0) or 1.0
+    em_disp = round(em * scale, 2)
+    items: list[dict] = []
+    used_k: set[float] = set()
+
+    def make_item(
+        code: str,
+        name: str,
+        category: str,
+        tier: str,
+        price: float,
+        net_v: float,
+        call_v: float,
+        put_v: float,
+        role: str,
+        strength_override: int | None = None,
+    ) -> dict:
+        p = round(price, 2)
+        dp = round(p - spot_disp, 2)
+        pct = round((p - spot_disp) / max(spot_disp, 1e-6) * 100.0, 2)
+        if strength_override is not None:
+            st = strength_override
+        else:
+            st = int(min(100, max(5, round(abs(net_v) / max_abs * 100.0))))
+        return {
+            "code": code,
+            "name": name,
+            "category": category,
+            "tier": tier,
+            "price": p,
+            "net": net_v,
+            "call": call_v,
+            "put": put_v,
+            "dist_pts": dp,
+            "dist_pct": pct,
+            "strength": st,
+            "testing": abs(pct) <= 0.15,
+            "role": role,
+        }
+
+    # 1. CORE WALLS & EQUILIBRIUM (5 levels)
+    cw_v = by_k[call_wall]
+    items.append(make_item(
+        "CW", "CALL WALL", "core", "CORE", sc(call_wall),
+        net[call_wall], cw_v["call"], cw_v["put"],
+        "Trần kháng cự +GEX mạnh nhất — Dealer bán ghìm đà tăng",
+    ))
+    used_k.add(call_wall)
+
+    pw_v = by_k[put_wall]
+    items.append(make_item(
+        "PW", "PUT WALL", "core", "CORE", sc(put_wall),
+        net[put_wall], pw_v["call"], pw_v["put"],
+        "Sàn hỗ trợ -GEX sâu nhất — Giữ thì bật mạnh, thủng sẽ tăng tốc bán",
+    ))
+    used_k.add(put_wall)
+
+    items.append(make_item(
+        "ZG", "ZERO GAMMA", "core", "CORE", sc(flip),
+        net_total, 0.0, 0.0,
+        "Ranh giới cân bằng Gamma — Trên là +GEX nén biên, dưới là -GEX mở biên",
+        strength_override=85,
+    ))
+
+    pos_all = sorted([k for k in strikes if net[k] > 0], key=lambda k: net[k], reverse=True)
+    if pos_all:
+        top_pos = pos_all[0]
+        alt_pos = [k for k in pos_all if k not in used_k]
+        if alt_pos and net[alt_pos[0]] >= 0.5 * net[top_pos]:
+            abs_k = alt_pos[0]
+            abs_note = ""
+        elif top_pos == call_wall:
+            abs_k = top_pos
+            abs_note = " (trùng Call Wall)"
+        else:
+            abs_k = top_pos
+            abs_note = ""
+        ab_v = by_k[abs_k]
+        items.append(make_item(
+            "ABS", "ABSORPTION PEAK", "core", "CORE", sc(abs_k),
+            net[abs_k], ab_v["call"], ab_v["put"],
+            f"Đỉnh hấp thụ dòng lệnh +GEX lớn nhất — Nam châm hút và giữ giá{abs_note}",
+        ))
+        used_k.add(abs_k)
+
+    near_pin = [k for k in strikes if abs(k - S) / max(S, 1e-6) <= 0.015]
+    if len(near_pin) < 3:
+        near_pin = sorted(strikes, key=lambda k: abs(k - S))[:5]
+    pin_unused = [k for k in near_pin if k not in used_k and abs(k - S) / max(S, 1e-6) <= 0.01]
+    pin_k = max(pin_unused, key=lambda k: abs(net[k])) if pin_unused else max(near_pin, key=lambda k: abs(net[k]))
+    pn_v = by_k[pin_k]
+    pin_note = " (trùng Wall)" if pin_k in (call_wall, put_wall) else ""
+    items.append(make_item(
+        "PIN", "GAMMA PIN", "core", "CORE", sc(pin_k),
+        net[pin_k], pn_v["call"], pn_v["put"],
+        f"Điểm ghim giá gần Spot nhất — Hút giá đi ngang quanh vùng đáo hạn{pin_note}",
+    ))
+    used_k.add(pin_k)
+
+    # 2. +GEX RESISTANCE / ABSORPTION LADDER (up to 6 strikes)
+    win_6 = [k for k in strikes if S * 0.94 <= k <= S * 1.06]
+    win_15 = [k for k in strikes if S * 0.85 <= k <= S * 1.15] or strikes
+    pos_cands = [k for k in win_6 if k not in used_k and net[k] > 0]
+    if len(pos_cands) < 6:
+        pos_cands = [k for k in win_15 if k not in used_k and net[k] > 0]
+    pos_pick = sorted(pos_cands, key=lambda k: net[k], reverse=True)[:6]
+    for idx, k in enumerate(pos_pick, start=1):
+        kv = by_k[k]
+        tier = "MAJOR" if net[k] >= 0.25 * max_abs else "MINOR"
+        role = (
+            "Kháng cự / vùng hấp thụ +GEX mạnh (Major)"
+            if tier == "MAJOR"
+            else "Vùng +GEX phụ (Minor)"
+        )
+        items.append(make_item(f"CR{idx}", f"+GEX RESIST {idx}", "positive", tier, sc(k), net[k], kv["call"], kv["put"], role))
+        used_k.add(k)
+
+    # 3. -GEX SUPPORT / ACCELERATION LADDER (VT + up to 4 strikes)
+    neg_all = [k for k in strikes if net[k] < 0]
+    neg_unused_for_vt = [k for k in neg_all if k not in used_k]
+    vt_pool = neg_unused_for_vt or neg_all
+    if vt_pool:
+        vt_k = min(vt_pool, key=lambda k: abs(k - flip))
+        vv = by_k[vt_k]
+        vt_note = " (trùng Put Wall)" if vt_k == put_wall else ""
+        items.append(make_item(
+            "VT", "VOLATILITY TRIGGER", "negative", "MAJOR", sc(vt_k),
+            net[vt_k], vv["call"], vv["put"],
+            f"Điểm kích hoạt biến động -GEX gần Zero Gamma — Phá qua dễ mở rộng sóng{vt_note}",
+        ))
+        used_k.add(vt_k)
+
+    neg_cands = [k for k in win_6 if k not in used_k and net[k] < 0]
+    if len(neg_cands) < 4:
+        neg_cands = [k for k in win_15 if k not in used_k and net[k] < 0]
+    neg_pick = sorted(neg_cands, key=lambda k: abs(net[k]), reverse=True)[:4]
+    for idx, k in enumerate(neg_pick, start=1):
+        kv = by_k[k]
+        tier = "MAJOR" if abs(net[k]) >= 0.25 * max_abs else "MINOR"
+        role = (
+            "Hỗ trợ / nam châm -GEX mạnh (Major)"
+            if tier == "MAJOR"
+            else "Vùng -GEX phụ (Minor)"
+        )
+        items.append(make_item(f"PS{idx}", f"-GEX SUPPORT {idx}", "negative", tier, sc(k), net[k], kv["call"], kv["put"], role))
+        used_k.add(k)
+
+    # 4. IMPLIED GAMMA RANGE BOUNDS (4 levels)
+    items.append(make_item("1DMAX", "1D IMPLIED MAX (+1σ)", "range", "MAJOR", spot_disp + em_disp, 0.0, 0.0, 0.0, "Biên trên kỳ vọng 1σ theo ATM IV trong phiên", 75))
+    items.append(make_item("05HI", "HALF MOVE HIGH (+0.5σ)", "range", "MINOR", spot_disp + 0.5 * em_disp, 0.0, 0.0, 0.0, "Mốc mở rộng nửa biên trên (+0.5σ)", 45))
+    items.append(make_item("05LO", "HALF MOVE LOW (-0.5σ)", "range", "MINOR", spot_disp - 0.5 * em_disp, 0.0, 0.0, 0.0, "Mốc mở rộng nửa biên dưới (-0.5σ)", 45))
+    items.append(make_item("1DMIN", "1D IMPLIED MIN (-1σ)", "range", "MAJOR", spot_disp - em_disp, 0.0, 0.0, 0.0, "Biên dưới kỳ vọng 1σ theo ATM IV trong phiên", 75))
+
+    # Backfill up to 20 from remaining active real strikes if heavily one-sided
+    if len(items) < 20:
+        back_pool = sorted(
+            [k for k in strikes if k not in used_k and S * 0.90 <= k <= S * 1.10],
+            key=lambda k: abs(net[k]),
+            reverse=True,
+        )
+        cr_n = len([x for x in items if x["category"] == "positive"])
+        ps_n = len([x for x in items if x["category"] == "negative" and x["code"].startswith("PS")])
+        for k in back_pool:
+            if len(items) >= 20:
+                break
+            kv = by_k[k]
+            tier = "MAJOR" if abs(net[k]) >= 0.25 * max_abs else "MINOR"
+            if net[k] >= 0:
+                cr_n += 1
+                items.append(make_item(f"CR{cr_n}", f"+GEX RESIST {cr_n}", "positive", tier, sc(k), net[k], kv["call"], kv["put"], "Vùng +GEX bổ sung (tự động từ options chain)"))
+            else:
+                ps_n += 1
+                items.append(make_item(f"PS{ps_n}", f"-GEX SUPPORT {ps_n}", "negative", tier, sc(k), net[k], kv["call"], kv["put"], "Vùng -GEX bổ sung (tự động từ options chain)"))
+            used_k.add(k)
+
+    return items
+
+
+def compute_intraday_flow(
+    sel: list[dict],
+    S: float,
+    scale: float,
+    eff_t,
+    eff_iv,
+    by_k: dict[float, dict],
+) -> dict:
+    """Pure-Gamma Intraday ΔGEX Flow weighted strictly by contract volume (zero Vanna/Delta/Charm)."""
+    sc = lambda v: round(v * scale, 2)
+    flow_k: dict[float, dict] = {}
+    call_flow = 0.0
+    put_flow = 0.0
+    total_vol = 0
+    for c in sel:
+        vol = float(c.get("volume") or 0.0)
+        if vol <= 0:
+            continue
+        k = c["strike"]
+        if not (S * 0.94 <= k <= S * 1.06):
+            continue
+        gv = gamma(S, k, eff_t(c), eff_iv(c)) * vol * c["contract_mult"] * S * S * 0.01
+        d = flow_k.setdefault(k, {"vol_call": 0.0, "vol_put": 0.0, "vol_cnt": 0})
+        d["vol_cnt"] += int(vol)
+        total_vol += int(vol)
+        if c["side"] == "C":
+            d["vol_call"] += gv
+            call_flow += gv
+        else:
+            d["vol_put"] -= gv
+            put_flow -= gv
+    net_flow = call_flow + put_flow
+    tot_abs = call_flow + abs(put_flow)
+    ratio = round(call_flow / max(abs(put_flow), 1.0), 2)
+    if tot_abs <= 0:
+        bias = "NO VOLUME"
+    elif net_flow > 0.15 * tot_abs:
+        bias = "BULLISH FLOW"
+    elif net_flow < -0.15 * tot_abs:
+        bias = "BEARISH FLOW"
+    else:
+        bias = "BALANCED"
+
+    rows = []
+    for k, v in flow_k.items():
+        v_net = v["vol_call"] + v["vol_put"]
+        oi_obj = by_k.get(k) or {"call": 0.0, "put": 0.0}
+        oi_net = oi_obj["call"] + oi_obj["put"]
+        if abs(oi_net) > 0 and ((v_net > 0 and oi_net > 0) or (v_net < 0 and oi_net < 0)):
+            tag = "WALL REINFORCED"
+        elif abs(oi_net) > 0 and ((v_net > 0 and oi_net < 0) or (v_net < 0 and oi_net > 0)):
+            tag = "FLOW SHIFT"
+        else:
+            tag = "NEW CALL BUILD" if v_net >= 0 else "NEW PUT BUILD"
+        rows.append({
+            "k": sc(k),
+            "vol_call": v["vol_call"],
+            "vol_put": v["vol_put"],
+            "vol_net": v_net,
+            "oi_net": oi_net,
+            "vol_cnt": v["vol_cnt"],
+            "tag": tag,
+        })
+    top = sorted(rows, key=lambda r: abs(r["vol_net"]), reverse=True)[:12]
+    return {
+        "call_flow": call_flow,
+        "put_flow": put_flow,
+        "net_flow": net_flow,
+        "total_vol": total_vol,
+        "flow_ratio": ratio,
+        "bias": bias,
+        "top_strikes": top,
+    }
+
+
+def detect_auction_events(iv_bars: list[dict], gex_levels: list[dict], spot_disp: float) -> dict:
+    """Detect real 5m OHLC SWEEP / HOLD / BREAK auction events against key Pure-Gamma walls."""
+    key_codes = ("CW", "PW", "ZG", "ABS", "PIN", "VT")
+    walls = [lv for lv in gex_levels if lv["code"] in key_codes and lv["price"] > 0]
+    if not iv_bars or not walls:
+        return {"events": [], "latest": None, "active_state": "THEO DÕI (chờ nến M5)"}
+
+    n = len(iv_bars)
+    start_idx = max(1, n - 14)
+    best_per_key: dict[tuple[int, str], dict] = {}
+    prio = {"SWEEP": 3, "BREAK": 2, "HOLD": 1}
+
+    def put_ev(ev: dict) -> None:
+        key = (ev["bar_idx"], ev["code"])
+        cur = best_per_key.get(key)
+        if not cur or prio[ev["kind"]] > prio[cur["kind"]]:
+            best_per_key[key] = ev
+
+    for lv in walls:
+        p = float(lv["price"])
+        code = lv["code"]
+        name = lv["name"]
+        for i in range(start_idx, n):
+            b = iv_bars[i]
+            prev_c = float(iv_bars[i - 1].get("close", iv_bars[i - 1]["spot"]))
+            op = float(b.get("open", b["spot"]))
+            hi = float(b.get("high", b["spot"]))
+            lo = float(b.get("low", b["spot"]))
+            cl = float(b.get("close", b["spot"]))
+            lbl = dt.datetime.fromtimestamp(b["ts"], dt.timezone.utc).strftime("%H:%M")
+
+            # SWEEP (A+ liquidity grab & reclaim)
+            if hi > p * 1.00025 and cl < p and op <= p * 1.0005:
+                put_ev({
+                    "kind": "SWEEP", "dir": "BEAR", "grade": "A+", "code": code, "name": name,
+                    "price": round(p, 2), "bar_idx": i, "time": lbl,
+                    "summary_vi": f"Quét râu trên {name} ({p:,.2f}) rồi đóng cửa ngược xuống ({cl:,.2f}) lúc {lbl} UTC — tín hiệu từ chối bán A+.",
+                })
+            elif lo < p * 0.99975 and cl > p and op >= p * 0.9995:
+                put_ev({
+                    "kind": "SWEEP", "dir": "BULL", "grade": "A+", "code": code, "name": name,
+                    "price": round(p, 2), "bar_idx": i, "time": lbl,
+                    "summary_vi": f"Quét râu dưới {name} ({p:,.2f}) rồi rút chân đóng trên ({cl:,.2f}) lúc {lbl} UTC — tín hiệu hấp thụ mua A+.",
+                })
+
+            # BREAK (A momentum expansion)
+            elif prev_c <= p and cl > p * 1.0007:
+                put_ev({
+                    "kind": "BREAK", "dir": "BULL", "grade": "A", "code": code, "name": name,
+                    "price": round(p, 2), "bar_idx": i, "time": lbl,
+                    "summary_vi": f"Phá vỡ tăng dứt khoát qua {name} ({p:,.2f}) lên {cl:,.2f} lúc {lbl} UTC — mở rộng biên tăng.",
+                })
+            elif prev_c >= p and cl < p * 0.9993:
+                put_ev({
+                    "kind": "BREAK", "dir": "BEAR", "grade": "A", "code": code, "name": name,
+                    "price": round(p, 2), "bar_idx": i, "time": lbl,
+                    "summary_vi": f"Phá thủng giảm qua {name} ({p:,.2f}) xuống {cl:,.2f} lúc {lbl} UTC — kích hoạt đà bán.",
+                })
+
+        # HOLD (A multi-bar defense in last 4 bars)
+        if n >= 4:
+            tail = iv_bars[-4:]
+            touches = []
+            closes_above = 0
+            closes_below = 0
+            for idx_off, b in enumerate(tail):
+                hi = float(b.get("high", b["spot"]))
+                lo = float(b.get("low", b["spot"]))
+                cl = float(b.get("close", b["spot"]))
+                if abs(hi - p) / p <= 0.0016 or abs(lo - p) / p <= 0.0016:
+                    touches.append(n - 4 + idx_off)
+                if cl >= p * 0.9995:
+                    closes_above += 1
+                if cl <= p * 1.0005:
+                    closes_below += 1
+            if len(touches) >= 2 and (closes_above == 4 or closes_below == 4):
+                last_b = iv_bars[-1]
+                lbl = dt.datetime.fromtimestamp(last_b["ts"], dt.timezone.utc).strftime("%H:%M")
+                side_dir = "BULL" if closes_above == 4 else "BEAR"
+                put_ev({
+                    "kind": "HOLD", "dir": side_dir, "grade": "A", "code": code, "name": name,
+                    "price": round(p, 2), "bar_idx": n - 1, "time": lbl,
+                    "summary_vi": f"Giữ vững {name} ({p:,.2f}) qua {len(touches)} lần test gần nhất (đóng nến bên {'trên' if side_dir == 'BULL' else 'dưới'}).",
+                })
+
+    events = sorted(best_per_key.values(), key=lambda e: (e["bar_idx"], prio[e["kind"]]), reverse=True)[:8]
+    latest = events[0] if events else None
+    if latest:
+        sym_map = {"SWEEP": "SWEEP ★", "BREAK": "BREAK ⚡", "HOLD": "HOLD ✓"}
+        active_state = f"{sym_map[latest['kind']]} tại {latest['code']} {latest['price']:,.2f}"
+    else:
+        nearest = min(walls, key=lambda w: abs(w["price"] - spot_disp))
+        if abs(nearest["dist_pct"]) <= 0.18:
+            active_state = f"TESTING {nearest['code']} {nearest['price']:,.2f}"
+        else:
+            active_state = f"THEO DÕI (gần {nearest['code']} {nearest['price']:,.2f})"
+    return {"events": events, "latest": latest, "active_state": active_state}
+
+
+def build_trade_planner(
+    sym: str,
+    spot: float,
+    net_total: float,
+    call_total: float,
+    put_total: float,
+    cw: float,
+    pw: float,
+    flip: float,
+    em: float,
+    iv_pct: float,
+    iv_source: str,
+    gex_levels: list[dict],
+    intraday_flow: dict,
+    auction: dict,
+    iv_bars: list[dict],
+    surface_levels: dict | None = None,
+    feed_label: str = "",
+    flip_exists: bool = True,
+) -> dict:
+    """TrueVision-style Vietnamese quantitative intraday plan + 4 Pure-Gamma setups."""
+    def _usd(v: float) -> str:
+        a = abs(v)
+        s = "-" if v < 0 else ""
+        if a >= 1e9:
+            return f"{s}${a / 1e9:.2f}B"
+        if a >= 1e6:
+            return f"{s}${a / 1e6:.2f}M"
+        if a >= 1e3:
+            return f"{s}${a / 1e3:.0f}K"
+        return f"{s}${a:.0f}"
+
+    def _px(v: float) -> str:
+        return f"{v:,.1f}" if abs(v) >= 1000 else f"{v:,.2f}"
+
+    lv_map = {x["code"]: x for x in gex_levels}
+    abs_lv = lv_map.get("ABS") or lv_map.get("CW") or {"price": cw, "net": 0.0, "name": "ABSORPTION PEAK"}
+    pin_lv = lv_map.get("PIN") or {"price": (cw + pw) * 0.5, "net": 0.0, "name": "GAMMA PIN"}
+    vt_lv = lv_map.get("VT") or {"price": flip - em * 0.2, "net": 0.0, "name": "VOLATILITY TRIGGER"}
+    cr1_lv = lv_map.get("CR1") or {"price": cw, "net": 0.0, "name": "+GEX RESIST 1"}
+    ps1_lv = lv_map.get("PS1") or {"price": pw, "net": 0.0, "name": "-GEX SUPPORT 1"}
+    dmax = spot + em
+    dmin = spot - em
+    hi05 = spot + 0.5 * em
+    lo05 = spot - 0.5 * em
+
+    is_neg = (net_total < 0) or (flip_exists and spot < flip)
+    regime_txt = "Negative Gamma (-GEX)" if is_neg else "Positive Gamma (+GEX)"
+    cp_ratio = call_total / max(abs(put_total), 1.0)
+    flip_dist = spot - flip
+    flip_pct = flip_dist / max(spot, 1e-6) * 100.0
+    corridor = abs(cw - pw)
+
+    bar_hi = max((float(b.get("high", b["spot"])) for b in iv_bars), default=spot)
+    bar_lo = min((float(b.get("low", b["spot"])) for b in iv_bars), default=spot)
+    rng_pos = (spot - bar_lo) / max(bar_hi - bar_lo, 1e-6) * 100.0
+
+    # Prose 1: Market Structure
+    structure_prose = (
+        f"{sym} đang vận động ở mức {_px(spot)} trong trạng thái {regime_txt} "
+        f"(Net GEX {_usd(net_total)} | Call {_usd(call_total)} vs Put {_usd(put_total)} | tỷ lệ Call/Put {cp_ratio:.2f}x). "
+        f"Spot đang nằm {'trên' if flip_dist >= 0 else 'dưới'} mốc Zero Gamma {_px(flip)} khoảng {abs(flip_dist):,.2f} điểm ({flip_pct:+.2f}%), "
+        f"cho thấy {'phe dealer có xu hướng bán cản nhịp tăng và hấp thụ nhịp giảm (biên dao động bị nén)' if not is_neg else 'dealer phải hedge thuận chiều nên biên độ dễ mở rộng mạnh khi phá mốc cản'}. "
+        f"Hành lang tường chính từ Put Wall {_px(pw)} tới Call Wall {_px(cw)} rộng {corridor:,.2f} điểm; "
+        f"so với biên độ nến M5 gần nhất ({_px(bar_lo)} – {_px(bar_hi)}), giá hiện nằm ở vùng {rng_pos:.0f}% từ đáy lên đỉnh."
+    )
+
+    # Detect real level confluences (within 0.20%)
+    confs = []
+    for i in range(len(gex_levels)):
+        for j in range(i + 1, len(gex_levels)):
+            a, b = gex_levels[i], gex_levels[j]
+            if a["price"] > 0 and abs(a["price"] - b["price"]) / a["price"] <= 0.002:
+                confs.append(f"{a['code']}+{b['code']} (~{_px((a['price'] + b['price']) * 0.5)})")
+    conf_txt = ", ".join(confs[:3]) if confs else "các tường phân bố tách biệt — ưu tiên đánh tại từng mốc Core riêng lẻ"
+
+    # Prose 2: Quantitative Estimation & Flow
+    top_f = (intraday_flow.get("top_strikes") or [None])[0]
+    top_f_txt = (
+        f"dòng tiền Volume tập trung mạnh nhất tại strike {_px(top_f['k'])} ({_usd(top_f['vol_net'])}, {top_f['tag']})"
+        if top_f
+        else "chưa có dòng Volume đột biến trong phiên"
+    )
+    quant_prose = (
+        f"Ước lượng biến động 1σ theo ATM IV {iv_pct:.2f}% ({iv_source}): Expected Move ±{_px(em)} "
+        f"(dải kỳ vọng 68% từ {_px(dmin)} đến {_px(dmax)}; vùng 0.5σ ở {_px(lo05)} – {_px(hi05)}). "
+        f"Đo lường Intraday ΔGEX Flow ({intraday_flow['total_vol']:,} hợp đồng) ghi nhận Net Flow {_usd(intraday_flow['net_flow'])} "
+        f"(Call {_usd(intraday_flow['call_flow'])} | Put {_usd(intraday_flow['put_flow'])}, trạng thái {intraday_flow['bias']}); {top_f_txt}. "
+        f"Hội tụ kỹ thuật thuần Gamma đáng chú ý: {conf_txt}."
+    )
+
+    # Prose 3: Live Auction Detector Reading
+    latest_ev = auction.get("latest")
+    if latest_ev:
+        auction_prose = (
+            f"Trạng thái đấu giá M5 mới nhất: {auction['active_state']}. "
+            f"{latest_ev['summary_vi']} "
+            f"Ưu tiên khớp lệnh khi nến M5 xác nhận đúng chiều sự kiện (SWEEP ★ hoặc HOLD ✓ cho điểm vào đảo chiều rủi ro thấp; "
+            f"BREAK ⚡ chỉ đi theo sóng phá vỡ và tránh bắt dao rơi)."
+        )
+    else:
+        near_wall = min(
+            [lv for lv in gex_levels if lv["code"] in ("CW", "PW", "ZG", "ABS", "PIN", "VT")],
+            key=lambda w: abs(w["price"] - spot),
+            default={"code": "ZG", "price": flip, "dist_pct": 0.0},
+        )
+        auction_prose = (
+            f"Chưa ghi nhận tín hiệu SWEEP/BREAK rõ ràng ở 14 nến M5 vừa qua ({auction['active_state']}). "
+            f"Tường gần Spot nhất lúc này là {near_wall['code']} {_px(near_wall['price'])} (cách {near_wall['dist_pct']:+.2f}%). "
+            f"Tuyệt đối không đặt limit mù giữa khoảng trống — chờ giá chạm tường và đóng nến M5 xác nhận rút râu hoặc giữ vùng."
+        )
+
+    step = max(em * 0.14, spot * 0.0018, 0.5)
+
+    def make_setup(
+        sid: int,
+        title: str,
+        direction: str,
+        grade: str,
+        e_lo: float,
+        e_hi: float,
+        sl: float,
+        tp1: float,
+        tp2: float,
+        trigger_vi: str,
+        reasoning_vi: str,
+        invalidation_vi: str,
+    ) -> dict:
+        lo_e, hi_e = min(e_lo, e_hi), max(e_lo, e_hi)
+        if direction == "LONG":
+            if sl >= lo_e:
+                sl = lo_e - step
+            if tp1 <= hi_e:
+                tp1 = hi_e + step * 1.4
+            if tp2 <= tp1:
+                tp2 = tp1 + step * 1.5
+            mid = (lo_e + hi_e) * 0.5
+            risk = max(mid - sl, spot * 0.0005)
+            rr1 = (tp1 - mid) / risk
+            rr2 = (tp2 - mid) / risk
+            invalidated = spot <= sl
+        else:
+            if sl <= hi_e:
+                sl = hi_e + step
+            if tp1 >= lo_e:
+                tp1 = lo_e - step * 1.4
+            if tp2 >= tp1:
+                tp2 = tp1 - step * 1.5
+            mid = (lo_e + hi_e) * 0.5
+            risk = max(sl - mid, spot * 0.0005)
+            rr1 = (mid - tp1) / risk
+            rr2 = (mid - tp2) / risk
+            invalidated = spot >= sl
+
+        active = (not invalidated) and (lo_e * 0.9985 <= spot <= hi_e * 1.0015)
+        status = "INVALIDATED" if invalidated else ("ACTIVE" if active else "STANDBY")
+        return {
+            "id": sid,
+            "title": title,
+            "direction": direction,
+            "grade": grade,
+            "status": status,
+            "entry_lo": round(lo_e, 2),
+            "entry_hi": round(hi_e, 2),
+            "sl": round(sl, 2),
+            "tp1": round(tp1, 2),
+            "tp2": round(tp2, 2),
+            "rr_tp1": f"1:{rr1:.1f}",
+            "rr_tp2": f"1:{rr2:.1f}",
+            "trigger_vi": trigger_vi,
+            "reasoning_vi": reasoning_vi,
+            "invalidation_vi": invalidation_vi,
+        }
+
+    if is_neg:
+        # Negative Gamma regime playbook
+        s1_e = min(cw, max(flip, spot + step * 0.4))
+        s1_tp1 = min(pin_lv["price"], vt_lv["price"]) if min(pin_lv["price"], vt_lv["price"]) < s1_e else s1_e - step * 1.6
+        setups = [
+            make_setup(
+                1,
+                "SHORT Thuận -GEX · Từ Chối Trần Kháng Cự",
+                "SHORT",
+                "A+",
+                s1_e - step * 0.3,
+                s1_e + step * 0.25,
+                s1_e + step * 1.1,
+                s1_tp1,
+                pw,
+                f"Nến M5 quét râu trên vùng {_px(s1_e)} rồi đóng ngược xuống (SWEEP ★) hoặc gãy dứt khoát dưới VT {_px(vt_lv['price'])}.",
+                f"Thị trường đang ở {regime_txt} (Net GEX {_usd(net_total)}), lực bán từ các vị thế Put ({_usd(put_total)}) chiếm ưu thế. "
+                f"Khi giá test vùng cản trên {_px(s1_e)} mà không vượt được, dealer buộc phải hedge bán thuận đà đẩy giá về nam châm Gamma Pin {_px(pin_lv['price'])} và sàn Put Wall {_px(pw)}. "
+                f"Dòng Intraday ΔGEX hiện là {intraday_flow['bias']} ({_usd(intraday_flow['net_flow'])}).",
+                f"Đóng cửa nến M5 dứt khoát trên {_px(s1_e + step * 1.1)} xác nhận lực mua hấp thụ hết tường bán.",
+            ),
+            make_setup(
+                2,
+                "LONG Bắt Đáy Phản Hồi tại Put Wall",
+                "LONG",
+                "A",
+                pw - step * 0.2,
+                pw + step * 0.35,
+                min(pw, dmin) - step * 0.9,
+                max(pin_lv["price"], pw + step * 1.5),
+                max(vt_lv["price"], flip, pw + step * 3.0),
+                f"Giá quét xuống dưới Put Wall {_px(pw)} (gần biên 1DMIN {_px(dmin)}) rồi nến M5 rút chân đóng ngược lên trên {_px(pw)} (SWEEP ★ / HOLD ✓).",
+                f"Put Wall {_px(pw)} ({_usd(lv_map.get('PW', {}).get('net', 0.0))}) là tường phòng thủ -GEX sâu nhất của ngày. "
+                f"Nếu xuất hiện pha quét thanh khoản nhanh và giữ được mốc này, áp lực chốt lời Put sẽ kích hoạt nhịp bật hồi kỹ thuật (short-covering bounce) hướng thẳng về Gamma Pin {_px(pin_lv['price'])} và Volatility Trigger {_px(vt_lv['price'])}.",
+                f"Nến M5 đóng cửa thủng sâu dưới {_px(min(pw, dmin) - step * 0.9)} mở ra pha xả mở biên — cắt lỗ ngay, không gồng.",
+            ),
+            make_setup(
+                3,
+                "SHORT Phá Vỡ Ngã Ba Zero Gamma / VT",
+                "SHORT",
+                "A",
+                vt_lv["price"] - step * 0.25,
+                vt_lv["price"] + step * 0.2,
+                vt_lv["price"] + step * 1.0,
+                ps1_lv["price"],
+                pw,
+                f"Giá hồi yếu quanh ngã ba ZG {_px(flip)} / ABS {_px(abs_lv['price'])} rồi đóng M5 thủng dưới VT {_px(vt_lv['price'])} (BREAK ⚡).",
+                f"Volatility Trigger {_px(vt_lv['price'])} ({_usd(vt_lv['net'])}) là chốt chặn biến động ngay sát Zero Gamma {_px(flip)}. "
+                f"Trong môi trường -GEX, mỗi lần mất mốc VT thường kích hoạt gia tốc trượt giá hướng về -GEX Support 1 ({_px(ps1_lv['price'])}) và kiểm tra lại đáy Put Wall {_px(pw)}.",
+                f"Giá lấy lại và đóng cửa M5 trên {_px(vt_lv['price'] + step * 1.0)} hủy kịch bản trượt giá.",
+            ),
+            make_setup(
+                4,
+                "LONG Đảo Chiều Khi Giành Lại Zero Gamma",
+                "LONG",
+                "A",
+                max(flip, abs_lv["price"]) - step * 0.25,
+                max(flip, abs_lv["price"]) + step * 0.35,
+                max(flip, abs_lv["price"]) - step * 1.05,
+                max(hi05, cr1_lv["price"]),
+                max(dmax, cw),
+                f"Nến M5 đóng vượt dứt khoát vùng ZG {_px(flip)} & ABS {_px(abs_lv['price'])}, sau đó retest giữ vững bên trên (BREAK ⚡ + HOLD ✓).",
+                f"Đây là kèo đảo chiều loại trừ Kèo 1 & Kèo 3. Nếu phe mua giành lại được vùng cân bằng Zero Gamma {_px(flip)} và đỉnh hấp thụ {_px(abs_lv['price'])} ({_usd(abs_lv['net'])}), "
+                f"trạng thái thị trường chuyển sang +GEX giúp đỡ giá đi lên vùng 0.5σ ({_px(hi05)}), kháng cự CR1 ({_px(cr1_lv['price'])}) và mục tiêu Call Wall {_px(cw)}.",
+                f"Giá tụt trở lại đóng nến M5 dưới {_px(max(flip, abs_lv['price']) - step * 1.05)} — quay về kịch bản giảm.",
+            ),
+        ]
+    else:
+        # Positive Gamma regime playbook
+        s1_lo = min(pin_lv["price"], flip) if abs(pin_lv["price"] - spot) <= em else spot - step * 0.6
+        s2_lo = cw - step * 0.3
+        s2_hi = min(max(cw, dmax) + step * 0.15, cw + step * 0.6)
+        setups = [
+            make_setup(
+                1,
+                "LONG Thuận +GEX · Hấp Thụ Nhịp Chỉnh",
+                "LONG",
+                "A+",
+                s1_lo - step * 0.25,
+                s1_lo + step * 0.35,
+                min(flip, s1_lo) - step * 0.9,
+                max(abs_lv["price"], s1_lo + step * 1.6),
+                cw,
+                f"Giá điều chỉnh về vùng {_px(s1_lo)} (quanh PIN {_px(pin_lv['price'])} / ZG {_px(flip)}) xuất hiện râu dưới rút chân (SWEEP ★ hoặc HOLD ✓).",
+                f"Thị trường đang ở {regime_txt} (Net GEX {_usd(net_total)}), dealer mua đỡ mỗi khi giá lùi sâu nên biên dao động ưu tiên phục hồi về trung tâm. "
+                f"Mua theo lực hấp thụ thuận chiều +GEX mang lại tỷ lệ R:R tối ưu lên đỉnh hấp thụ {_px(abs_lv['price'])} và trần Call Wall {_px(cw)}. "
+                f"Intraday ΔGEX Flow hiện: {intraday_flow['bias']} ({_usd(intraday_flow['net_flow'])}).",
+                f"Đóng cửa nến M5 thủng sâu xuống dưới {_px(min(flip, s1_lo) - step * 0.9)} làm mất nền +GEX.",
+            ),
+            make_setup(
+                2,
+                "SHORT Phản Kháng tại Trần Call Wall",
+                "SHORT",
+                "A+",
+                s2_lo,
+                s2_hi,
+                s2_hi + step * 0.85,
+                min(pin_lv["price"], s2_lo - step * 1.6),
+                max(flip, pw),
+                f"Giá rướn chạm Call Wall {_px(cw)} (gần biên 1DMAX {_px(dmax)}) rồi đóng M5 rút đầu giảm lại (SWEEP ★).",
+                f"Call Wall {_px(cw)} ({_usd(lv_map.get('CW', {}).get('net', 0.0))}) là tường chặn +GEX mạnh nhất ngày. "
+                f"Dealer chủ động bán phòng hộ khi giá tiến sát trần này, khiến các cú break giả dễ quay đầu hồi quy về Gamma Pin {_px(pin_lv['price'])} và Zero Gamma {_px(flip)}.",
+                f"Nến M5 đóng cửa và giữ vững trên {_px(s2_hi + step * 0.85)} — dừng lỗ, không chặn tàu tăng.",
+            ),
+            make_setup(
+                3,
+                "LONG Quét Đáy Phục Hồi tại Put Wall",
+                "LONG",
+                "A",
+                pw - step * 0.2,
+                pw + step * 0.35,
+                min(pw, dmin) - step * 0.9,
+                max(vt_lv["price"], pw + step * 1.6),
+                max(pin_lv["price"], flip),
+                f"Cú đạp nhanh quét râu dưới Put Wall {_px(pw)} rồi rút chân đóng trên (SWEEP ★).",
+                f"Trong ngày +GEX, các nhịp xuyên thủng xuống sát Put Wall {_px(pw)} ({_usd(lv_map.get('PW', {}).get('net', 0.0))}) và biên dưới 1DMIN {_px(dmin)} "
+                f"thường bị hấp thụ nhanh do dealer cân bằng lại vị thế, mở ra nhịp quay về cân bằng tại {_px(pin_lv['price'])}.",
+                f"Đóng cửa M5 dưới {_px(min(pw, dmin) - step * 0.9)} cho thấy lực bán vượt quá vùng phòng thủ.",
+            ),
+            make_setup(
+                4,
+                "SHORT Chuyển Regime Khi Thủng Zero Gamma",
+                "SHORT",
+                "A",
+                flip - step * 0.25,
+                flip + step * 0.2,
+                flip + step * 0.95,
+                min(ps1_lv["price"], vt_lv["price"]),
+                pw,
+                f"Nến M5 phá thủng dứt khoát Zero Gamma {_px(flip)} (BREAK ⚡) và không lấy lại được ở nhịp retest.",
+                f"Nếu giá đánh mất Zero Gamma {_px(flip)}, thị trường lập tức rời vùng ổn định +GEX sang vùng trượt giá -GEX. "
+                f"Khi đó lực hedge đảo chiều từ đỡ giá sang bán đuổi, kéo mục tiêu xuống hỗ trợ {_px(ps1_lv['price'])} và Put Wall {_px(pw)}.",
+                f"Giá đóng nến M5 ngược lên trên {_px(flip + step * 0.95)} xác nhận cú phá giả.",
+            ),
+        ]
+
+    # TrueVision-style session metadata, 6 KPI cards, 1. Snapshot & Tape, 2. Bản đồ level
+    now_vn = dt.datetime.now(dt.timezone(dt.timedelta(hours=7)))
+    now_utc = dt.datetime.now(dt.timezone.utc)
+    now_ny = _ny_dt(now_utc.timestamp())
+    wd_map = ["Thứ Hai", "Thứ Ba", "Thứ Tư", "Thứ Năm", "Thứ Sáu", "Thứ Bảy", "Chủ Nhật"]
+    wd_vn = wd_map[now_vn.weekday()]
+    mkt_open_pl, mkt_lbl_pl = _is_market_open_now(sym, now_utc.timestamp())
+    hol_pl = _us_market_holiday_name(now_ny.date())
+    hm_ny = now_ny.hour * 60 + now_ny.minute
+    if sym in ("BTC", "ETH"):
+        sess_name = "Crypto 24/7"
+        sess_desc = (
+            "Thị trường Crypto và quyền chọn Deribit chạy liên tục 24/7 với dòng lệnh trực tiếp. "
+            "Theo dõi độ sâu sổ lệnh và biến động OI/Volume quanh Zero Gamma, Call Wall và Put Wall."
+        )
+    elif not mkt_open_pl:
+        sess_name = f"Nghỉ lễ ({hol_pl})" if hol_pl else ("Cuối tuần (Thị trường đóng)" if now_ny.weekday() in (5, 6) else "Thị trường tạm nghỉ")
+        sess_desc = (
+            "Thị trường quyền chọn và futures hiện đang ĐÓNG CỬA. "
+            "Mọi mốc giá và GEX được giữ nguyên theo giá đóng cửa thực tế gần nhất; không tạo tín hiệu mới ngoài phiên."
+        )
+    elif 570 <= hm_ny < 960:
+        sess_name = "Phiên Mỹ (RTH)"
+        sess_desc = (
+            "Thị trường quyền chọn Mỹ đang mở cửa trực tiếp (09:30–16:00 ET) với thanh khoản cao nhất ngày. "
+            "Dòng hedging của market maker phản ứng sát từng nhịp giá quanh Zero Gamma, Call Wall và Put Wall."
+        )
+    elif 180 <= hm_ny < 570:
+        sess_name = "Phiên Âu / Pre-Market"
+        sess_desc = (
+            "Đang trong khung London trước giờ mở cửa Mỹ (09:30 ET). "
+            "Dòng lệnh futures dẫn dắt nhịp kiểm tra các tường GEX đầu ngày; chờ xác nhận M5 rõ ràng trước khi vào lệnh."
+        )
+    elif 960 <= hm_ny < 1020 or 1080 <= hm_ny < 1440:
+        sess_name = "Sau giờ Mỹ (Globex)"
+        sess_desc = (
+            "Thị trường quyền chọn đã khép phiên chính 16:00 ET; cấu trúc GEX neo theo vị thế OI/Volume mới nhất cuối phiên. "
+            "Theo dõi dao động futures/spot để canh nhịp test biên trước phiên kế tiếp."
+        )
+    else:
+        sess_name = "Phiên Á"
+        sess_desc = (
+            "Thanh khoản quyền chọn ETF/cổ phiếu Mỹ đang tạm đóng ngoài giờ RTH; "
+            "giá tham chiếu chạy theo futures/spot trực tiếp với độ sâu sổ lệnh mỏng hơn. "
+            "Các mốc GEX đóng vai trò vùng tham chiếu từ tính, tránh chase breakout giả ngoài phiên chính."
+        )
+
+    sf = surface_levels or {}
+    inter_put = float(sf.get("inter_put", pw))
+    inter_call = float(sf.get("inter_call", cw))
+    max_pain = float(sf.get("max_pain", flip))
+    all_net_gex = float(sf.get("all_net_gex", net_total))
+    eq_price = float(sf.get("eq_price", spot))
+    dmax_sf = float(sf.get("em_high", dmax))
+    dmin_sf = float(sf.get("em_low", dmin))
+    hi05_sf = float(sf.get("em_p05", hi05))
+    lo05_sf = float(sf.get("em_m05", lo05))
+
+    def _pct_vs(v: float) -> str:
+        return f"{((v - spot) / max(spot, 1e-6)) * 100.0:+.2f}% vs {_px(spot)}"
+
+    session_title = f"Kế hoạch phiên — {wd_vn}, {now_vn.strftime('%d/%m/%Y')} · {sym} ({sess_name})"
+    session_sub = f"Cập nhật {now_vn.strftime('%H:%M:%S')} (giờ VN) · Spot {_px(spot)} · GEX Levels + Charm/Vanna"
+
+    kpi_cards = [
+        {"label": "VOL TRIGGER", "price": round(flip, 2), "pct_vs_spot": _pct_vs(flip), "tone": "amber"},
+        {"label": "EM HIGH", "price": round(dmax_sf, 2), "pct_vs_spot": _pct_vs(dmax_sf), "tone": "green"},
+        {"label": "CALL WALL", "price": round(cw, 2), "pct_vs_spot": _pct_vs(cw), "tone": "green"},
+        {"label": "INTERMEDIATE PUT NODE", "price": round(inter_put, 2), "pct_vs_spot": _pct_vs(inter_put), "tone": "red"},
+        {"label": "EM -0.5", "price": round(lo05_sf, 2), "pct_vs_spot": _pct_vs(lo05_sf), "tone": "red"},
+        {"label": "PUT WALL", "price": round(pw, 2), "pct_vs_spot": _pct_vs(pw), "tone": "red"},
+    ]
+
+    snapshot_bullets = [
+        {"label": "Bối cảnh phiên", "text": sess_desc},
+        {
+            "label": "Giá Spot & biên M5",
+            "text": (
+                f"Spot live {_px(spot)} (EQ phiên {_px(eq_price)}). Biên độ M5 gần nhất {_px(bar_lo)} – {_px(bar_hi)} "
+                f"(giá đang ở {rng_pos:.0f}% biên độ từ đáy lên đỉnh)."
+            ),
+        },
+        {
+            "label": "Cấu trúc Pure GEX",
+            "text": (
+                f"Kỳ hạn hiện tại: Net GEX {_usd(net_total)} (Call {_usd(call_total)} | Put {_usd(put_total)} | C/P {cp_ratio:.2f}x). "
+                f"Tổng toàn bộ kỳ hạn (ALL): {_usd(all_net_gex)}. "
+                f"Intraday ΔGEX Flow ({intraday_flow['total_vol']:,} hợp đồng): {_usd(intraday_flow['net_flow'])} ({intraday_flow['bias']})."
+            ),
+        },
+        {
+            "label": "Trạng thái Vol Trigger",
+            "text": (
+                f"Vol Trigger (Zero Gamma) tại {_px(flip)}. Spot đang nằm {'TRÊN' if flip_dist >= 0 else 'DƯỚI'} mốc này "
+                f"{abs(flip_dist):,.2f} điểm ({flip_pct:+.2f}%) — chế độ {regime_txt} "
+                f"({'dealer mua đỡ khi giảm / bán cản khi tăng, ưu tiên hồi quy' if not is_neg else 'dealer hedge thuận đà, biến động dễ mở rộng mạnh khi phá mốc cản'})."
+            ),
+        },
+        {
+            "label": "Expected Move (EM)",
+            "text": (
+                f"Biên 1σ theo ATM IV {iv_pct:.2f}% ({iv_source}): ±{_px(em)} điểm "
+                f"(±{em / max(spot, 1e-6) * 100.0:.2f}%). "
+                f"Biên ±0.5σ: {_px(lo05_sf)} – {_px(hi05_sf)} | Biên ±1.0σ: {_px(dmin_sf)} – {_px(dmax_sf)}."
+            ),
+        },
+        {
+            "label": "Đấu giá M5 & Nguồn dữ liệu",
+            "text": (
+                f"{auction_prose} Nguồn giá: {feed_label or 'Live Feed'} · "
+                f"Hội tụ nổi bật: {conf_txt}."
+            ),
+        },
+    ]
+
+    raw_map = [
+        ("Vol Trigger", flip, "Ngưỡng đảo chiều giữa +GEX (nén biến động) và -GEX (mở rộng biến động).", "amber"),
+        ("EM High (+1σ)", dmax_sf, "Cận trên Expected Move 68% trong phiên dựa theo ATM IV hiện tại.", "green"),
+        ("Call Wall", cw, "Tường kháng cự +GEX mạnh nhất; dealer thường bán phòng hộ khi giá tiếp cận.", "green"),
+        ("Intermediate Call Node", inter_call, "Mốc cản +GEX trung gian nằm giữa Spot và Call Wall.", "green"),
+        ("Gamma Pin / King", pin_lv["price"], "Vùng hút giá cân bằng trung tâm (pinning magnet) khi biên độ hẹp.", "amber"),
+        ("EQ Session", eq_price, "Mốc cân bằng trung vị của khung nến M5 hiện tại trên Gamma Surface.", "amber"),
+        ("Intermediate Put Node", inter_put, "Chốt đỡ/nam châm -GEX trung gian giữa Spot và Put Wall.", "red"),
+        ("EM -0.5σ", lo05_sf, "Mốc dưới vùng dao động xác suất cao ±0.5σ intraday.", "red"),
+        ("Put Wall", pw, "Tường hỗ trợ/hút giá -GEX chính của kỳ hạn đang theo dõi.", "red"),
+        ("EM Low (-1σ)", dmin_sf, "Cận dưới Expected Move 68%; phá sâu mở ra nhịp mở rộng ngoài biên.", "red"),
+        ("Max Pain", max_pain, "Strike tối thiểu hóa tổng giá trị nội tại phải trả cho người mua options.", "red"),
+    ]
+    seen_lv: set[str] = set()
+    level_map_bullets = []
+    for name, price, desc_vi, tone in sorted(raw_map, key=lambda x: x[1], reverse=True):
+        sig_k = f"{name}:{round(price, 2)}"
+        if sig_k in seen_lv:
+            continue
+        seen_lv.add(sig_k)
+        level_map_bullets.append({
+            "name": name,
+            "price": round(price, 2),
+            "pct": _pct_vs(price),
+            "desc_vi": desc_vi,
+            "tone": tone,
+        })
+
+    return {
+        "regime": regime_txt,
+        "is_neg": is_neg,
+        "confluences": confs[:4],
+        "session_title": session_title,
+        "session_sub": session_sub,
+        "kpi_cards": kpi_cards,
+        "snapshot_bullets": snapshot_bullets,
+        "level_map_bullets": level_map_bullets,
+        "structure_prose": structure_prose,
+        "quant_prose": quant_prose,
+        "auction_prose": auction_prose,
+        "setups": setups,
+    }
+
+
+def update_radar_from_frame(frame: dict) -> None:
+    sym = frame.get("symbol")
+    if sym not in RADAR_SYMS:
+        return
+    lvs = frame.get("gex_levels") or []
+    walls = [x for x in lvs if x["code"] in ("CW", "PW", "ZG", "ABS", "PIN", "VT")]
+    nearest = min(walls, key=lambda w: abs(w["dist_pct"]), default=None)
+    auc = frame.get("auction") or {}
+    pl = frame.get("trade_planner") or {}
+    setups = pl.get("setups") or []
+    top_s = next((s for s in setups if s["status"] == "ACTIVE"), setups[0] if setups else None)
+    gx = frame.get("greeks_ext") or {}
+    with LOCK:
+        RADAR_CACHE[sym] = {
+            "symbol": sym,
+            "spot": frame["spot"],
+            "spot_dir": frame.get("spot_dir", "flat"),
+            "net_gex": frame["net_gex"],
+            "call_wall": frame["call_wall"],
+            "put_wall": frame["put_wall"],
+            "flip": frame["flip"],
+            "net_charm": gx.get("net_charm"),
+            "net_vanna": gx.get("net_vanna"),
+            "max_pain": gx.get("max_pain"),
+            "iv": frame.get("iv"),
+            "regime": ("+GEX" if (frame["net_gex"] >= 0 and (not frame.get("flip_exists", True) or frame["spot"] >= frame["flip"])) else "-GEX"),
+            "market_state": frame.get("market_state", ""),
+            "nearest_code": nearest["code"] if nearest else "—",
+            "nearest_price": nearest["price"] if nearest else frame["spot"],
+            "nearest_pct": nearest["dist_pct"] if nearest else 0.0,
+            "testing": bool(nearest and nearest.get("testing")),
+            "auction_state": auc.get("active_state", "THEO DÕI"),
+            "auction_kind": (auc.get("latest") or {}).get("kind", "NONE"),
+            "top_dir": top_s["direction"] if top_s else "—",
+            "top_grade": top_s["grade"] if top_s else "",
+            "top_status": top_s["status"] if top_s else "STANDBY",
+            "flow_bias": (frame.get("intraday_flow") or {}).get("bias", "BALANCED"),
+            "feed_label": frame.get("feed_label", ""),
+            "updated_ts": time.time(),
+        }
+
+
+def start_radar_thread() -> None:
+    global RADAR_STARTED
+    with LOCK:
+        if RADAR_STARTED:
+            return
+        RADAR_STARTED = True
+
+    def _radar_loop() -> None:
+        while True:
+            for sym in RADAR_SYMS:
+                try:
+                    with LOCK:
+                        cur = RADAR_CACHE.get(sym)
+                    if cur and time.time() - cur["updated_ts"] < 15.0:
+                        continue
+                    frame = compute(sym, "0dte", weight_mode="oi")
+                    ts_r = time.time()
+                    with LOCK:
+                        CACHE[f"{sym}|0dte"] = (ts_r, frame)
+                        CACHE[f"{sym}|0dte|oi"] = (ts_r, frame)
+                        global WS_WL_SEQ
+                        WS_WL_SEQ += 1
+                    update_radar_from_frame(frame)
+                    record_gex_snapshot(frame, force=False)
+                except Exception:
+                    pass
+                time.sleep(0.8)
+            time.sleep(10.0)
+
+    threading.Thread(target=_radar_loop, daemon=True, name="radar-gex-loop").start()
+
+
+# =====================================================================
+# Zero-Dependency RFC 6455 TLS WebSocket Hub (Binance + Deribit 100ms)
+# =====================================================================
+def _ws_connect(host: str, path: str, timeout: float = 8.0) -> tuple[ssl.SSLSocket, bytes]:
+    raw_sock = socket.create_connection((host, 443), timeout=timeout)
+    try:
+        ctx = ssl.create_default_context()
+        ssock = ctx.wrap_socket(raw_sock, server_hostname=host)
+    except Exception:
+        try:
+            raw_sock.close()
+        except Exception:
+            pass
+        raise
+    ssock.settimeout(timeout)
+    key = base64.b64encode(os.urandom(16)).decode("ascii")
+    req = (
+        f"GET {path} HTTP/1.1\r\n"
+        f"Host: {host}\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        f"Sec-WebSocket-Key: {key}\r\n"
+        "Sec-WebSocket-Version: 13\r\n"
+        "User-Agent: GEX-Terminal/2.0\r\n\r\n"
+    ).encode("ascii")
+    ssock.sendall(req)
+    buf = b""
+    while b"\r\n\r\n" not in buf:
+        chunk = ssock.recv(4096)
+        if not chunk:
+            ssock.close()
+            raise RuntimeError(f"WS handshake closed by {host}")
+        buf += chunk
+        if len(buf) > 16384:
+            ssock.close()
+            raise RuntimeError(f"WS header overflow from {host}")
+    hdr_end = buf.index(b"\r\n\r\n") + 4
+    status_line = buf[:buf.index(b"\r\n")]
+    if b" 101 " not in status_line and not status_line.endswith(b" 101"):
+        ssock.close()
+        raise RuntimeError(f"WS handshake rejected by {host}: {status_line!r}")
+    return ssock, buf[hdr_end:]
+
+
+def _ws_recv_exact(sock: ssl.SSLSocket, buf: bytearray, n: int) -> bytes:
+    while len(buf) < n:
+        chunk = sock.recv(16384)
+        if not chunk:
+            raise EOFError("WS connection closed")
+        buf.extend(chunk)
+    out = bytes(buf[:n])
+    del buf[:n]
+    return out
+
+
+def _ws_recv_frame(sock: ssl.SSLSocket, buf: bytearray) -> tuple[bool, int, bytes]:
+    h = _ws_recv_exact(sock, buf, 2)
+    fin = bool(h[0] & 0x80)
+    opcode = h[0] & 0x0F
+    masked = bool(h[1] & 0x80)
+    plen = h[1] & 0x7F
+    if plen == 126:
+        plen = struct.unpack("!H", _ws_recv_exact(sock, buf, 2))[0]
+    elif plen == 127:
+        plen = struct.unpack("!Q", _ws_recv_exact(sock, buf, 8))[0]
+    mask = _ws_recv_exact(sock, buf, 4) if masked else b""
+    payload = _ws_recv_exact(sock, buf, plen) if plen > 0 else b""
+    if masked and mask:
+        payload = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+    return fin, opcode, payload
+
+
+def _ws_send_frame(sock: ssl.SSLSocket, opcode: int, payload: bytes | str) -> None:
+    if isinstance(payload, str):
+        payload = payload.encode("utf-8")
+    mask = os.urandom(4)
+    hdr = bytearray([0x80 | (opcode & 0x0F)])
+    n = len(payload)
+    if n < 126:
+        hdr.append(0x80 | n)
+    elif n < 65536:
+        hdr.append(0x80 | 126)
+        hdr.extend(struct.pack("!H", n))
+    else:
+        hdr.append(0x80 | 127)
+        hdr.extend(struct.pack("!Q", n))
+    hdr.extend(mask)
+    hdr.extend(bytes(b ^ mask[i & 3] for i, b in enumerate(payload)))
+    sock.sendall(bytes(hdr))
+
+
+def _ws_seed_rest() -> None:
+    for sym_u in ("BTC", "ETH"):
+        try:
+            rows = eng.fetch_json(f"https://data-api.binance.vision/api/v3/aggTrades?symbol={sym_u}USDT&limit=300", timeout=8)
+            if rows:
+                with LOCK:
+                    dq = WS_TRADES[sym_u]
+                    if not dq:
+                        dq.extend(rows)
+                        WS_TAPE_SEQ[sym_u] += 1
+        except Exception:
+            pass
+        try:
+            raw = eng.fetch_json(f"https://data-api.binance.vision/api/v3/depth?symbol={sym_u}USDT&limit=100", timeout=8)
+            if raw.get("bids") and raw.get("asks"):
+                with LOCK:
+                    if sym_u not in WS_DEPTH_RAW:
+                        WS_DEPTH_RAW[sym_u] = {"bids": raw["bids"], "asks": raw["asks"], "ts": time.time()}
+                        WS_DEPTH_SEQ[sym_u] += 1
+        except Exception:
+            pass
+        try:
+            raw_o = eng.fetch_json(f"https://www.deribit.com/api/v2/public/get_last_trades_by_currency?currency={sym_u}&kind=option&count=40", timeout=8)
+            trs = (raw_o.get("result") or {}).get("trades") or []
+            if trs:
+                with LOCK:
+                    dq_o = WS_OPT_TRADES[sym_u]
+                    seen_o = WS_OPT_IDS[sym_u]
+                    if not dq_o:
+                        for t in trs:
+                            tid = str(t.get("trade_id") or "")
+                            if tid:
+                                seen_o.add(tid)
+                            dq_o.append(t)
+                        WS_OPT_SEQ[sym_u] += 1
+        except Exception:
+            pass
+
+
+def _parse_deribit_book_summary(sym_u: str, rows: list, now_t: float) -> tuple[float, list[dict]]:
+    """Two-pass parser converting Deribit WS public/get_book_summary_by_currency into real GEX contracts."""
+    if not rows:
+        return 0.0, []
+    idx_samples: list[float] = []
+    for r in rows:
+        up = float(r.get("underlying_price") or r.get("estimated_delivery_price") or 0.0)
+        if up > 0:
+            idx_samples.append(up)
+    if not idx_samples:
+        with LOCK:
+            tc = LIVE_TICK_CACHE.get(sym_u)
+            if tc and tc.get("tick"):
+                sp_fb = float(tc["tick"].get("spot") or 0.0)
+                if sp_fb > 0:
+                    idx_samples.append(sp_fb)
+    if not idx_samples:
+        return 0.0, []
+    idx_samples.sort()
+    index_spot = idx_samples[len(idx_samples) // 2]
+    contracts: list[dict] = []
+    for r in rows:
+        try:
+            nm = str(r.get("instrument_name") or "")
+            parts = nm.split("-")
+            if len(parts) < 4:
+                continue
+            exp_dt = dt.datetime.strptime(parts[1], "%d%b%y").replace(hour=8, minute=0, second=0, tzinfo=dt.timezone.utc)
+            exp_ts = int(exp_dt.timestamp())
+            if exp_ts < now_t - 600.0:
+                continue
+            strike = float(parts[2])
+            side = parts[3].upper()
+            if side not in ("C", "P") or strike <= 0:
+                continue
+            if strike < index_spot * 0.55 or strike > index_spot * 1.45:
+                continue
+            oi = float(r.get("open_interest") or 0.0)
+            vol = float(r.get("volume") or 0.0)
+            iv_pct = float(r.get("mark_iv") or 0.0)
+            iv = iv_pct / 100.0
+            if (oi <= 0.0 and vol <= 0.0) or iv <= 0.02 or iv > 4.5:
+                continue
+            up = float(r.get("underlying_price") or index_spot)
+            bid_p = float(r.get("bid_price") or 0.0) * up
+            ask_p = float(r.get("ask_price") or 0.0) * up
+            last_p = float(r.get("last") or 0.0) * up
+            mid_raw = float(r.get("mid_price") or 0.0)
+            mid_p = (mid_raw * up) if mid_raw > 0 else ((bid_p + ask_p) * 0.5 if (bid_p > 0 and ask_p > 0) else 0.0)
+            t_years = max((exp_ts - now_t) / (365.0 * 86400.0), 1.0 / (365.0 * 24.0))
+            dte_days = max((exp_ts - now_t) / 86400.0, 1.0 / 24.0)
+            contracts.append({
+                "strike": strike,
+                "side": side,
+                "sgn": 1.0 if side == "C" else -1.0,
+                "oi": oi,
+                "volume": vol,
+                "iv": iv,
+                "last": last_p,
+                "bid": bid_p,
+                "ask": ask_p,
+                "mid": mid_p,
+                "t_years": t_years,
+                "dte_days": dte_days,
+                "exp_ts": exp_ts,
+                "contract_mult": 1.0,
+                "is_yahoo": False,
+            })
+        except Exception:
+            continue
+    return index_spot, contracts
+
+
+def _binance_ws_loop() -> None:
+    global WS_WL_SEQ, _LAST_WL_BUMP
+    path = "/stream?streams=btcusdt@aggTrade/ethusdt@aggTrade/btcusdt@depth20@100ms/ethusdt@depth20@100ms"
+    backoff = 0.5
+    while True:
+        sock = None
+        try:
+            sock, leftover = _ws_connect("data-stream.binance.vision", path, timeout=10.0)
+            sock.settimeout(15.0)
+            buf = bytearray(leftover)
+            backoff = 0.5
+            with LOCK:
+                WS_STATUS["binance"] = True
+            frag_parts: list[bytes] = []
+            while True:
+                fin, op, pl = _ws_recv_frame(sock, buf)
+                if op == 9:  # PING
+                    _ws_send_frame(sock, 10, pl)
+                    continue
+                if op == 8:  # CLOSE
+                    break
+                if op == 10:  # PONG
+                    continue
+                if op in (1, 0):
+                    frag_parts.append(pl)
+                    if not fin:
+                        continue
+                    msg = json.loads(b"".join(frag_parts).decode("utf-8"))
+                    frag_parts.clear()
+                    stream_n = str(msg.get("stream") or "")
+                    d = msg.get("data") or {}
+                    now_t = time.time()
+                    if stream_n.startswith("btcusdt@"):
+                        sym_u = "BTC"
+                    elif stream_n.startswith("ethusdt@"):
+                        sym_u = "ETH"
+                    else:
+                        continue
+                    if "@aggTrade" in stream_n:
+                        px = float(d.get("p") or 0.0)
+                        if px > 0:
+                            _record_live_tape(sym_u, round(px, 2), now_t)
+                            with LOCK:
+                                WS_TRADES[sym_u].append({
+                                    "a": d.get("a"),
+                                    "p": d.get("p"),
+                                    "q": d.get("q"),
+                                    "T": d.get("T"),
+                                    "m": d.get("m"),
+                                })
+                                WS_TAPE_SEQ[sym_u] += 1
+                                WS_STATUS["binance_last"] = now_t
+                                prev_tc = LIVE_TICK_CACHE.get(sym_u)
+                                sc_prev = float((prev_tc or {}).get("tick", {}).get("scale") or 1.0)
+                                LIVE_TICK_CACHE[sym_u] = {
+                                    "tick": {
+                                        "spot": round(px, 2),
+                                        "spot_u": round(px / max(sc_prev, 1e-6), 6),
+                                        "scale": sc_prev,
+                                        "bid": (prev_tc or {}).get("tick", {}).get("bid"),
+                                        "ask": (prev_tc or {}).get("tick", {}).get("ask"),
+                                        "feed": f"Binance WS {sym_u}USDT (0.1s)",
+                                        "state": "OPEN",
+                                        "ts": now_t,
+                                    },
+                                    "ts": now_t,
+                                }
+                                rc = RADAR_CACHE.get(sym_u)
+                                if rc:
+                                    rc["spot"] = round(px, 2)
+                                if now_t - _LAST_WL_BUMP >= 0.5:
+                                    WS_WL_SEQ += 1
+                                    _LAST_WL_BUMP = now_t
+                    elif "@depth20" in stream_n:
+                        bids = d.get("bids") or []
+                        asks = d.get("asks") or []
+                        if bids and asks:
+                            best_bid = float(bids[0][0]) if bids[0] else 0.0
+                            best_ask = float(asks[0][0]) if asks[0] else 0.0
+                            with LOCK:
+                                WS_DEPTH_RAW[sym_u] = {"bids": bids, "asks": asks, "ts": now_t}
+                                WS_DEPTH_SEQ[sym_u] += 1
+                                WS_STATUS["binance_last"] = now_t
+                                prev_tc = LIVE_TICK_CACHE.get(sym_u)
+                                if prev_tc and prev_tc.get("tick") and best_bid > 0 and best_ask > 0:
+                                    prev_tc["tick"]["bid"] = round(best_bid, 2)
+                                    prev_tc["tick"]["ask"] = round(best_ask, 2)
+        except Exception:
+            pass
+        finally:
+            with LOCK:
+                WS_STATUS["binance"] = False
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+        time.sleep(backoff)
+        backoff = min(3.0, backoff * 1.5)
+
+
+def _deribit_ws_loop() -> None:
+    backoff = 0.8
+    while True:
+        sock = None
+        try:
+            sock, leftover = _ws_connect("www.deribit.com", "/ws/api/v2", timeout=10.0)
+            sock.settimeout(12.0)
+            buf = bytearray(leftover)
+            sub_msg = json.dumps({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "public/subscribe",
+                "params": {"channels": ["trades.option.BTC.100ms", "trades.option.ETH.100ms"]},
+            }).encode("utf-8")
+            _ws_send_frame(sock, 1, sub_msg)
+            def _req_chains():
+                _ws_send_frame(sock, 1, b'{"jsonrpc":"2.0","id":101,"method":"public/get_book_summary_by_currency","params":{"currency":"BTC","kind":"option"}}')
+                _ws_send_frame(sock, 1, b'{"jsonrpc":"2.0","id":102,"method":"public/get_book_summary_by_currency","params":{"currency":"ETH","kind":"option"}}')
+            _req_chains()
+            last_ping = time.time()
+            last_chain_req = time.time()
+            last_rx = time.time()
+            backoff = 0.8
+            with LOCK:
+                WS_STATUS["deribit"] = True
+            frag_parts: list[bytes] = []
+            while True:
+                now_t = time.time()
+                if now_t - last_rx > 35.0:
+                    raise TimeoutError("Deribit WS zombie timeout (>35s no frames)")
+                if now_t - last_ping >= 15.0:
+                    _ws_send_frame(sock, 1, b'{"jsonrpc":"2.0","id":2,"method":"public/test","params":{}}')
+                    last_ping = now_t
+                if now_t - last_chain_req >= 60.0:
+                    _req_chains()
+                    last_chain_req = now_t
+                if not buf and sock.pending() == 0:
+                    ready, _, _ = select.select([sock], [], [], 2.0)
+                    if not ready:
+                        continue
+                fin, op, pl = _ws_recv_frame(sock, buf)
+                last_rx = time.time()
+                if op == 9:
+                    _ws_send_frame(sock, 10, pl)
+                    continue
+                if op == 8:
+                    break
+                if op == 10:
+                    continue
+                if op in (1, 0):
+                    frag_parts.append(pl)
+                    if not fin:
+                        continue
+                    msg = json.loads(b"".join(frag_parts).decode("utf-8"))
+                    frag_parts.clear()
+                    req_id = msg.get("id")
+                    if req_id in (101, 102) and isinstance(msg.get("result"), list):
+                        c_sym = "BTC" if req_id == 101 else "ETH"
+                        idx_px, c_list = _parse_deribit_book_summary(c_sym, msg["result"], last_rx)
+                        if idx_px > 0 and len(c_list) >= 10:
+                            with LOCK:
+                                WS_DERIBIT_CHAIN[c_sym] = (last_rx, idx_px, c_list)
+                                WS_OPT_CHAIN_SEQ[c_sym] = WS_OPT_CHAIN_SEQ.get(c_sym, 0) + 1
+                                WS_STATUS["deribit_last"] = last_rx
+                                # Immediately evict any IBIT/ETHA proxy chain cache so BTC/ETH upgrade to real Deribit!
+                                for ck_e in [k for k, v in CHAIN_CACHE.items() if k.startswith(f"{c_sym}|") and v.get("under") != c_sym]:
+                                    CHAIN_CACHE.pop(ck_e, None)
+                                for ck_f in [k for k in list(CACHE.keys()) if k.startswith(f"{c_sym}|") and CACHE[k][1].get("underlying") != c_sym]:
+                                    CACHE.pop(ck_f, None)
+                        continue
+                    if msg.get("method") != "subscription":
+                        continue
+                    params = msg.get("params") or {}
+                    ch = str(params.get("channel") or "")
+                    sym_u = "BTC" if ".BTC." in ch else ("ETH" if ".ETH." in ch else "")
+                    if not sym_u:
+                        continue
+                    trs = params.get("data") or []
+                    if not trs:
+                        continue
+                    with LOCK:
+                        dq_o = WS_OPT_TRADES[sym_u]
+                        seen_o = WS_OPT_IDS[sym_u]
+                        added = False
+                        for t in trs:
+                            tid = str(t.get("trade_id") or "")
+                            if tid and tid in seen_o:
+                                continue
+                            if tid:
+                                seen_o.add(tid)
+                            dq_o.appendleft(t)
+                            added = True
+                        if len(seen_o) > 250:
+                            seen_o.clear()
+                            for x in dq_o:
+                                xt = str(x.get("trade_id") or "")
+                                if xt:
+                                    seen_o.add(xt)
+                        if added:
+                            WS_OPT_SEQ[sym_u] += 1
+                            WS_STATUS["deribit_last"] = last_rx
+        except Exception:
+            pass
+        finally:
+            with LOCK:
+                WS_STATUS["deribit"] = False
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+        time.sleep(backoff)
+        backoff = min(4.0, backoff * 1.5)
+
+
+def _radar_spot_feeder_loop() -> None:
+    """Batch-poll all non-crypto radar spots in ONE fast Yahoo call (~1.2s cadence) so Markets Overview stays live."""
+    global WS_WL_SEQ
+    q_map = [
+        ("USTEC", "NQ=F", True),
+        ("US500", "ES=F", True),
+        ("SPX", "^SPX", False),
+        ("XAUUSD", "GC=F", True),
+        ("NVDA", "NVDA", False),
+    ]
+    tickers = [t for _, t, _ in q_map]
+    while True:
+        try:
+            qs = fetch_yahoo_quotes(tickers)
+            now_t = time.time()
+            changed = False
+            with LOCK:
+                for sym_u, tk, is_fut in q_map:
+                    rc = RADAR_CACHE.get(sym_u)
+                    if not rc:
+                        continue
+                    mkt_o, mkt_st = _is_market_open_now(sym_u, now_t)
+                    if not mkt_o:
+                        if rc.get("market_state") != "CLOSED":
+                            rc["market_state"] = "CLOSED"
+                            changed = True
+                        continue
+                    q = qs.get(tk)
+                    px, _, st = _yahoo_eff_quote(q)
+                    if px <= 0:
+                        continue
+                    if is_fut:
+                        prev_b = RADAR_FUT_BASIS.get(sym_u)
+                        if prev_b is None:
+                            RADAR_FUT_BASIS[sym_u] = (px, float(rc.get("spot") or px))
+                            continue
+                        f0, c0 = prev_b
+                        sp_est = round(c0 + (px - f0), 2)
+                        if abs(sp_est - c0) / max(c0, 1e-6) > 0.04:
+                            RADAR_FUT_BASIS[sym_u] = (px, float(rc.get("spot") or px))
+                            continue
+                        # Re-anchor gently when full GEX frame just refreshed
+                        if now_t - float(rc.get("updated_ts") or 0.0) < 3.0:
+                            RADAR_FUT_BASIS[sym_u] = (px, float(rc.get("spot") or sp_est))
+                            sp_est = float(rc.get("spot") or sp_est)
+                    else:
+                        sp_est = round(px, 2)
+                    if abs(sp_est - float(rc.get("spot") or 0.0)) >= 0.001 or rc.get("market_state") != (st or mkt_st):
+                        rc["spot"] = sp_est
+                        rc["market_state"] = st or mkt_st
+                        changed = True
+                if changed:
+                    WS_WL_SEQ += 1
+                    WS_STATUS["spot_feeder_last"] = now_t
+        except Exception:
+            pass
+        time.sleep(1.2)
+
+
+def _tradfi_ws_loop() -> None:
+    """Persistent real-time Traditional-Market WebSocket (OANDA, Pepperstone, S&P/CBOE, NASDAQ, NYSE — zero crypto!)."""
+    global TRADFI_NEXT_TID
+    backoff = 0.8
+    while True:
+        sock = None
+        try:
+            sock, leftover = _tv_ws_connect(timeout=8.0)
+            sock.settimeout(25.0)
+            buf = bytearray(leftover)
+            backoff = 0.8
+            _ws_recv_frame(sock, buf)
+            _ws_send_frame(sock, 1, _tv_pack_msg({"m": "set_auth_token", "p": ["unauthorized_user_token"]}))
+            _ws_send_frame(sock, 1, _tv_pack_msg({"m": "quote_create_session", "p": ["qs_live"]}))
+            _ws_send_frame(sock, 1, _tv_pack_msg({
+                "m": "quote_set_fields",
+                "p": ["qs_live", "lp", "lp_time", "bid", "ask", "bid_size", "ask_size", "volume", "ch", "chp", "current_session"],
+            }))
+            _ws_send_frame(sock, 1, _tv_pack_msg({"m": "quote_add_symbols", "p": ["qs_live", *TV_LIVE_STREAMS]}))
+            with LOCK:
+                WS_STATUS["tradfi"] = True
+            frag_parts: list[bytes] = []
+            while True:
+                fin, op, pl = _ws_recv_frame(sock, buf)
+                if op == 9:
+                    _ws_send_frame(sock, 10, pl)
+                    continue
+                if op == 8:
+                    break
+                if op == 10:
+                    continue
+                if op in (1, 0):
+                    frag_parts.append(pl)
+                    if not fin:
+                        continue
+                    txt = b"".join(frag_parts).decode("utf-8", "ignore")
+                    frag_parts.clear()
+                else:
+                    continue
+                now_t = time.time()
+                for body in _tv_iter_packets(txt):
+                    if body.startswith("~h~"):
+                        _ws_send_frame(sock, 1, _tv_pack_msg(body))
+                        continue
+                    if not body.startswith("{"):
+                        continue
+                    try:
+                        msg = json.loads(body)
+                    except Exception:
+                        continue
+                    if msg.get("m") != "qsd":
+                        continue
+                    p = msg.get("p") or []
+                    if len(p) < 2 or not isinstance(p[1], dict):
+                        continue
+                    tv_sym = str(p[1].get("n") or "")
+                    v = p[1].get("v") or {}
+                    if not tv_sym or not isinstance(v, dict):
+                        continue
+                    with LOCK:
+                        prev = dict(TRADFI_QUOTES.get(tv_sym) or {})
+                        cur = dict(prev)
+                        for fk in ("lp", "bid", "ask", "bid_size", "ask_size", "volume", "lp_time", "ch", "chp"):
+                            if fk in v and v[fk] is not None:
+                                try:
+                                    cur[fk] = float(v[fk])
+                                except Exception:
+                                    pass
+                        if "current_session" in v and v["current_session"]:
+                            cur["current_session"] = str(v["current_session"])
+                        cur["ts"] = now_t
+                        TRADFI_QUOTES[tv_sym] = cur
+                        WS_STATUS["tradfi_last"] = now_t
+                        bbo_chg = any(cur.get(k) != prev.get(k) for k in ("bid", "ask", "bid_size", "ask_size"))
+                        if bbo_chg:
+                            TRADFI_DEPTH_SEQ[tv_sym] += 1
+                        lp = float(cur.get("lp") or 0.0)
+                        prev_lp = float(prev.get("lp") or 0.0)
+                        vol = float(cur.get("volume") or 0.0)
+                        prev_vol = float(prev.get("volume") or 0.0)
+                        d_vol = max(0.0, vol - prev_vol) if (prev_vol > 0 and vol >= prev_vol) else 0.0
+                        sess_st = str(cur.get("current_session") or "")
+                        if lp > 0 and sess_st == "market" and (d_vol > 0 or (prev_lp > 0 and lp != prev_lp)):
+                            bid_c = float(cur.get("bid") or 0.0)
+                            ask_c = float(cur.get("ask") or 0.0)
+                            if ask_c > 0 and lp >= ask_c:
+                                is_sell = False
+                            elif bid_c > 0 and lp <= bid_c:
+                                is_sell = True
+                            else:
+                                is_sell = (lp < prev_lp) if prev_lp > 0 else False
+                            tid = TRADFI_NEXT_TID
+                            TRADFI_NEXT_TID += 1
+                            TRADFI_TAPE[tv_sym].append({
+                                "id": tid,
+                                "ts_ms": int(now_t * 1000),
+                                "p": lp,
+                                "q": max(d_vol, 1.0),
+                                "m": is_sell,
+                                "real_vol": d_vol > 0,
+                            })
+                            TRADFI_TAPE_SEQ[tv_sym] += 1
+        except Exception:
+            pass
+        finally:
+            with LOCK:
+                WS_STATUS["tradfi"] = False
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+        time.sleep(backoff)
+        backoff = min(5.0, backoff * 1.5)
+
+
+def _biquote_ws_loop() -> None:
+    """Secondary real-time non-crypto SignalR WebSocket (biquote.io/hubs/tick: XAUUSD, USTEC, US500, US stocks)."""
+    global TRADFI_NEXT_TID
+    syms_sub = ["XAUUSD", "USTEC", "US500", "XAGUSD", "NVDA", "AAPL", "TSLA", "MSFT", "AMD", "GOOGL", "AMZN", "AVGO"]
+    bq_to_tv = {k: TRADFI_TV_SPEC[k][0] for k in syms_sub if k in TRADFI_TV_SPEC}
+    backoff = 1.5
+    while True:
+        sock = None
+        try:
+            neg_req = urllib.request.Request(
+                "https://biquote.io/hubs/tick/negotiate?negotiateVersion=1",
+                data=b"",
+                method="POST",
+                headers={"User-Agent": eng.UA},
+            )
+            with urllib.request.urlopen(neg_req, timeout=6.0) as r:
+                neg = json.loads(r.read().decode("utf-8"))
+            tok = neg.get("connectionToken")
+            if not tok:
+                raise RuntimeError("missing biquote token")
+            ctx = ssl.create_default_context()
+            raw = socket.create_connection(("biquote.io", 443), timeout=8.0)
+            sock = ctx.wrap_socket(raw, server_hostname="biquote.io")
+            sock.settimeout(30.0)
+            key = base64.b64encode(os.urandom(16)).decode("ascii")
+            path = f"/hubs/tick?id={urllib.parse.quote(str(tok))}"
+            sock.sendall((
+                f"GET {path} HTTP/1.1\r\n"
+                f"Host: biquote.io\r\n"
+                f"Upgrade: websocket\r\n"
+                f"Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {key}\r\n"
+                f"Sec-WebSocket-Version: 13\r\n"
+                f"User-Agent: {eng.UA}\r\n\r\n"
+            ).encode("ascii"))
+            head = b""
+            while b"\r\n\r\n" not in head:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    raise EOFError("biquote handshake EOF")
+                head += chunk
+            first_ln = head.split(b"\r\n", 1)[0]
+            if b"101" not in first_ln:
+                raise RuntimeError(f"biquote WS {first_ln!r}")
+            buf = bytearray(head.split(b"\r\n\r\n", 1)[1])
+            _ws_send_frame(sock, 1, '{"protocol":"json","version":1}\x1e')
+            _ws_send_frame(sock, 1, json.dumps({"type": 1, "invocationId": "1", "target": "Subscribe", "arguments": [syms_sub]}) + "\x1e")
+            with LOCK:
+                WS_STATUS["biquote"] = True
+            backoff = 1.5
+            frag_parts: list[bytes] = []
+            while True:
+                fin, op, pl = _ws_recv_frame(sock, buf)
+                if op == 9:
+                    _ws_send_frame(sock, 10, pl)
+                    continue
+                if op == 8:
+                    break
+                if op == 10:
+                    continue
+                if op in (1, 0):
+                    frag_parts.append(pl)
+                    if not fin:
+                        continue
+                    txt = b"".join(frag_parts).decode("utf-8", "ignore")
+                    frag_parts.clear()
+                else:
+                    continue
+                now_t = time.time()
+                for seg in txt.split("\x1e"):
+                    seg = seg.strip()
+                    if not seg or not seg.startswith("{"):
+                        continue
+                    try:
+                        msg = json.loads(seg)
+                    except Exception:
+                        continue
+                    if msg.get("type") == 6:
+                        _ws_send_frame(sock, 1, '{"type":6}\x1e')
+                        continue
+                    if msg.get("type") != 1 or msg.get("target") != "ReceiveTick":
+                        continue
+                    args = msg.get("arguments") or []
+                    if not args or not isinstance(args[0], dict):
+                        continue
+                    tk = args[0]
+                    sym_k = str(tk.get("symbol") or "").upper()
+                    bid_v = float(tk.get("bid") or 0.0)
+                    ask_v = float(tk.get("ask") or 0.0)
+                    if not sym_k or bid_v <= 0 or ask_v < bid_v:
+                        continue
+                    tv_k = bq_to_tv.get(sym_k, sym_k)
+                    mid_v = (bid_v + ask_v) * 0.5
+                    ts_tick = _parse_iso_ts(str(tk.get("timestamp") or "")) or now_t
+                    is_fresh = abs(now_t - ts_tick) < 120.0
+                    is_sell = str(tk.get("direction") or "").upper() == "DOWN"
+                    with LOCK:
+                        WS_STATUS["biquote_last"] = now_t
+                        if is_fresh:
+                            cur = dict(TRADFI_QUOTES.get(tv_k) or {})
+                            cur["bid"] = bid_v
+                            cur["ask"] = ask_v
+                            cur["lp"] = mid_v
+                            cur["ts"] = now_t
+                            cur["bq_src"] = str(tk.get("source") or "MT5")
+                            TRADFI_QUOTES[tv_k] = cur
+                            TRADFI_DEPTH_SEQ[tv_k] += 1
+                            tid = TRADFI_NEXT_TID
+                            TRADFI_NEXT_TID += 1
+                            TRADFI_TAPE[tv_k].append({
+                                "id": tid,
+                                "ts_ms": int(ts_tick * 1000),
+                                "p": mid_v,
+                                "q": max(float(tk.get("volume") or 0.0), 1.0),
+                                "m": is_sell,
+                                "real_vol": float(tk.get("volume") or 0.0) > 0,
+                            })
+                            TRADFI_TAPE_SEQ[tv_k] += 1
+        except Exception:
+            pass
+        finally:
+            with LOCK:
+                WS_STATUS["biquote"] = False
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+        time.sleep(backoff)
+        backoff = min(8.0, backoff * 1.5)
+
+
+def _hyperliquid_ws_loop() -> None:
+    """24/7 Keyless Real L2 Order Book WebSocket (wss://api.hyperliquid.xyz/ws — Crypto + HIP-3 TradFi perps)."""
+    coins = sorted(set(HL_L2_MAP.values()))
+    backoff = 1.0
+    while True:
+        sock = None
+        try:
+            ctx = ssl.create_default_context()
+            raw = socket.create_connection(("api.hyperliquid.xyz", 443), timeout=8.0)
+            sock = ctx.wrap_socket(raw, server_hostname="api.hyperliquid.xyz")
+            sock.settimeout(30.0)
+            key = base64.b64encode(os.urandom(16)).decode("ascii")
+            sock.sendall((
+                "GET /ws HTTP/1.1\r\n"
+                "Host: api.hyperliquid.xyz\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {key}\r\n"
+                "Sec-WebSocket-Version: 13\r\n"
+                "Origin: https://app.hyperliquid.xyz\r\n"
+                f"User-Agent: {eng.UA}\r\n\r\n"
+            ).encode("ascii"))
+            head = b""
+            while b"\r\n\r\n" not in head:
+                ch = sock.recv(4096)
+                if not ch:
+                    raise EOFError("hl ws EOF")
+                head += ch
+            if b"101" not in head.split(b"\r\n", 1)[0]:
+                raise RuntimeError("hl ws handshake failed")
+            buf = bytearray(head.split(b"\r\n\r\n", 1)[1])
+            for c in coins:
+                _ws_send_frame(sock, 1, json.dumps({"method": "subscribe", "subscription": {"type": "l2Book", "coin": c}}))
+            with LOCK:
+                WS_STATUS["hyperliquid"] = True
+            backoff = 1.0
+            last_ping = time.time()
+            frag_parts: list[bytes] = []
+            while True:
+                if (time.time() - last_ping) >= 25.0:
+                    _ws_send_frame(sock, 1, '{"method":"ping"}')
+                    last_ping = time.time()
+                fin, op, pl = _ws_recv_frame(sock, buf)
+                if op == 9:
+                    _ws_send_frame(sock, 10, pl)
+                    continue
+                if op == 8:
+                    break
+                if op == 10:
+                    continue
+                if op in (1, 0):
+                    frag_parts.append(pl)
+                    if not fin:
+                        continue
+                    txt = b"".join(frag_parts).decode("utf-8", "ignore")
+                    frag_parts.clear()
+                else:
+                    continue
+                try:
+                    msg = json.loads(txt)
+                except Exception:
+                    continue
+                if msg.get("channel") != "l2Book":
+                    continue
+                data = msg.get("data") or {}
+                c_name = str(data.get("coin") or "")
+                lv = data.get("levels") or [[], []]
+                if c_name and len(lv) >= 2 and lv[0] and lv[1]:
+                    now_t = time.time()
+                    with LOCK:
+                        HL_L2_BOOK[c_name] = {"coin": c_name, "bids": lv[0][:20], "asks": lv[1][:20], "ts": now_t, "ws": True}
+                        WS_STATUS["hyperliquid_last"] = now_t
+        except Exception as _hl_e:
+            print(f"[hl-ws] reconnect: {_hl_e}", flush=True)
+        finally:
+            with LOCK:
+                WS_STATUS["hyperliquid"] = False
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+        time.sleep(backoff)
+        backoff = min(8.0, backoff * 1.5)
+
+
+def _ctrader_ws_loop() -> None:
+    """cTrader Open API JSON WebSocket Level 2 DOM + Live Spot Ticks (auto-discovers Demo/Live accounts via 2149!)."""
+    global TRADFI_NEXT_TID
+    backoff = 2.0
+    while True:
+        cid = str(FEEDS.get("ctrader_client_id") or "").strip()
+        csec = str(FEEDS.get("ctrader_client_secret") or "").strip()
+        tok = str(FEEDS.get("ctrader_access_token") or "").strip()
+        acc_s = str(FEEDS.get("ctrader_account_id") or "").strip()
+        env = str(FEEDS.get("ctrader_env") or "demo").lower()
+        if not (cid and csec and tok):
+            time.sleep(3.0)
+            continue
+        acc_id = int(acc_s) if acc_s.isdigit() else 0
+        host = "live.ctraderapi.com" if env == "live" else "demo.ctraderapi.com"
+        sock = None
+        try:
+            ctx = ssl.create_default_context()
+            raw = socket.create_connection((host, 5036), timeout=10.0)
+            sock = ctx.wrap_socket(raw, server_hostname=host)
+            sock.settimeout(30.0)
+            key = base64.b64encode(os.urandom(16)).decode("ascii")
+            sock.sendall((
+                f"GET / HTTP/1.1\r\nHost: {host}:5036\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\nUser-Agent: {eng.UA}\r\n\r\n"
+            ).encode("ascii"))
+            head = b""
+            while b"\r\n\r\n" not in head:
+                ch = sock.recv(4096)
+                if not ch:
+                    raise EOFError("ctrader EOF")
+                head += ch
+            if b"101" not in head.split(b"\r\n", 1)[0]:
+                raise RuntimeError("ctrader WS failed")
+            buf = bytearray(head.split(b"\r\n\r\n", 1)[1])
+
+            def _ct_send(pt: int, payload: dict, mid: str = "1"):
+                _ws_send_frame(sock, 1, json.dumps({"clientMsgId": mid, "payloadType": pt, "payload": payload}))
+
+            _ct_send(2100, {"clientId": cid, "clientSecret": csec}, "app_auth")
+            id_to_syms: dict[int, tuple[str, list[str]]] = {}  # symbolId -> (broker_name, [gex_syms])
+            last_hb = time.time()
+            frag_parts: list[bytes] = []
+            while True:
+                if (time.time() - last_hb) >= 15.0:
+                    _ws_send_frame(sock, 1, '{"payloadType":51}')
+                    last_hb = time.time()
+                fin, op, pl = _ws_recv_frame(sock, buf)
+                if op == 9:
+                    _ws_send_frame(sock, 10, pl)
+                    continue
+                if op == 8:
+                    break
+                if op == 10:
+                    continue
+                if op in (1, 0):
+                    frag_parts.append(pl)
+                    if not fin:
+                        continue
+                    txt = b"".join(frag_parts).decode("utf-8", "ignore")
+                    frag_parts.clear()
+                else:
+                    continue
+                msg = json.loads(txt)
+                pt = int(msg.get("payloadType") or 0)
+                p = msg.get("payload") or {}
+                if pt == 2142:
+                    err_desc = f"{p.get('errorCode')}: {p.get('description')}"
+                    print(f"[ctrader-ws] OA error: {err_desc}", flush=True)
+                    with LOCK:
+                        CTRADER_META["error"] = err_desc
+                    if "INVALID_ACCESS_TOKEN" in err_desc or "CH_ACCESS_TOKEN_INVALID" in err_desc:
+                        break
+                elif pt == 2101:
+                    if acc_id > 0:
+                        _ct_send(2102, {"ctidTraderAccountId": acc_id, "accessToken": tok}, "acc_auth")
+                    else:
+                        _ct_send(2149, {"accessToken": tok}, "acc_list")
+                elif pt == 2150:
+                    accs = p.get("ctidTraderAccount") or []
+                    with LOCK:
+                        CTRADER_META["accounts"] = len(accs)
+                    if not accs:
+                        msg_e = "No cTrader trading account linked to cTID yet (create a free Demo account first)."
+                        print(f"[ctrader-ws] {msg_e}", flush=True)
+                        with LOCK:
+                            CTRADER_META["error"] = msg_e
+                        time.sleep(20.0)
+                        break
+                    # Prefer demo account for zero-risk market data; fallback to first available account
+                    chosen = next((a for a in accs if not a.get("isLive")), accs[0])
+                    acc_id = int(chosen.get("ctidTraderAccountId") or 0)
+                    want_env = "live" if chosen.get("isLive") else "demo"
+                    try:
+                        disk = json.loads(FEEDS_PATH.read_text(encoding="utf-8")) if FEEDS_PATH.exists() else {}
+                        disk["ctrader_account_id"] = str(acc_id)
+                        disk["ctrader_env"] = want_env
+                        FEEDS_PATH.write_text(json.dumps(disk, indent=2), encoding="utf-8")
+                        FEEDS["ctrader_account_id"] = str(acc_id)
+                        FEEDS["ctrader_env"] = want_env
+                    except Exception:
+                        pass
+                    if want_env != env:
+                        print(f"[ctrader-ws] Discovered account {acc_id} ({want_env}), switching host...", flush=True)
+                        break
+                    _ct_send(2102, {"ctidTraderAccountId": acc_id, "accessToken": tok}, "acc_auth")
+                elif pt == 2103:
+                    with LOCK:
+                        WS_STATUS["ctrader"] = True
+                        CTRADER_META["error"] = ""
+                    backoff = 2.0
+                    print(f"[ctrader-ws] Authenticated account {acc_id} on {host}", flush=True)
+                    _ct_send(2114, {"ctidTraderAccountId": acc_id}, "syms")
+                elif pt == 2115:
+                    sub_ids = []
+                    matched_names = []
+                    for s_obj in (p.get("symbol") or []):
+                        s_nm = str(s_obj.get("symbolName") or "").upper().strip()
+                        s_id = int(s_obj.get("symbolId") or 0)
+                        if s_id <= 0 or not s_nm:
+                            continue
+                        # Never touch crypto symbols on cTrader
+                        if any(k in s_nm for k in ("BTC", "ETH", "SOL", "XRP", "DOGE", "CRYPTO")):
+                            continue
+                        hits = [g_sym for g_sym, aliases in CTRADER_SYM_ALIASES.items() if s_nm in aliases]
+                        if hits:
+                            id_to_syms[s_id] = (s_nm, hits)
+                            sub_ids.append(s_id)
+                            matched_names.append(f"{s_nm}->{hits[0]}")
+                    with LOCK:
+                        CTRADER_META["symbols"] = sorted(set(matched_names))
+                    print(f"[ctrader-ws] Subscribing {len(sub_ids)} non-crypto symbols: {matched_names[:12]}", flush=True)
+                    if sub_ids:
+                        _ct_send(2155, {"ctidTraderAccountId": acc_id, "symbolId": sub_ids}, "depth_sub")
+                        _ct_send(2127, {"ctidTraderAccountId": acc_id, "symbolId": sub_ids, "subscribeToSpotTimestamp": True}, "spot_sub")
+                elif pt == 2131:
+                    s_id = int(p.get("symbolId") or 0)
+                    meta = id_to_syms.get(s_id)
+                    if not meta:
+                        continue
+                    b_nm, g_syms = meta
+                    bid_r = p.get("bid")
+                    ask_r = p.get("ask")
+                    now_t = time.time()
+                    bid_v = float(bid_r) / 100000.0 if bid_r is not None else 0.0
+                    ask_v = float(ask_r) / 100000.0 if ask_r is not None else 0.0
+                    with LOCK:
+                        WS_STATUS["ctrader_last"] = now_t
+                        for gs in g_syms:
+                            spec_c = TRADFI_TV_SPEC.get(gs)
+                            tv_k = spec_c[0] if spec_c else gs
+                            prev_q = dict(TRADFI_QUOTES.get(tv_k) or {})
+                            cur_q = dict(prev_q)
+                            if bid_v > 0:
+                                cur_q["bid"] = bid_v
+                            if ask_v > 0:
+                                cur_q["ask"] = ask_v
+                            b_eff = float(cur_q.get("bid") or 0.0)
+                            a_eff = float(cur_q.get("ask") or 0.0)
+                            if b_eff > 0 and a_eff >= b_eff:
+                                mid_v = (b_eff + a_eff) * 0.5
+                                prev_lp = float(prev_q.get("lp") or 0.0)
+                                cur_q["lp"] = mid_v
+                                cur_q["ts"] = now_t
+                                cur_q["ct_src"] = b_nm
+                                TRADFI_QUOTES[tv_k] = cur_q
+                                if prev_lp > 0 and mid_v != prev_lp:
+                                    tid = TRADFI_NEXT_TID
+                                    TRADFI_NEXT_TID += 1
+                                    TRADFI_TAPE[tv_k].append({
+                                        "id": tid,
+                                        "ts_ms": int(p.get("timestamp") or (now_t * 1000)),
+                                        "p": mid_v,
+                                        "q": 1.0,
+                                        "m": (mid_v < prev_lp),
+                                        "real_vol": False,
+                                    })
+                                    TRADFI_TAPE_SEQ[tv_k] += 1
+                elif pt == 2158:
+                    s_id = int(p.get("symbolId") or 0)
+                    meta = id_to_syms.get(s_id)
+                    if not meta:
+                        continue
+                    b_nm, g_syms = meta
+                    now_t = time.time()
+                    with LOCK:
+                        WS_STATUS["ctrader_last"] = now_t
+                        primary_gs = g_syms[0]
+                        bk = CTRADER_DEPTH_BOOK.setdefault(primary_gs, {"sym_name": b_nm, "bids": {}, "asks": {}, "ts": now_t})
+                        bk["ts"] = now_t
+                        for qid in (p.get("deletedQuotes") or []):
+                            bk["bids"].pop(qid, None)
+                            bk["asks"].pop(qid, None)
+                        for nq in (p.get("newQuotes") or []):
+                            qid = nq.get("id")
+                            raw_sz = float(nq.get("size") or 0.0) / 100.0
+                            if nq.get("bid") is not None:
+                                bk["bids"][qid] = {"price": float(nq["bid"]) / 100000.0, "size": raw_sz}
+                            elif nq.get("ask") is not None:
+                                bk["asks"][qid] = {"price": float(nq["ask"]) / 100000.0, "size": raw_sz}
+                        for gs in g_syms:
+                            CTRADER_DEPTH_BOOK[gs] = bk
+                            spec_c = TRADFI_TV_SPEC.get(gs)
+                            if spec_c:
+                                TRADFI_DEPTH_SEQ[spec_c[0]] += 1
+        except Exception as _ct_e:
+            print(f"[ctrader-ws] reconnect: {_ct_e}", flush=True)
+            with LOCK:
+                CTRADER_META["error"] = str(_ct_e)
+        finally:
+            with LOCK:
+                WS_STATUS["ctrader"] = False
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+        time.sleep(backoff)
+        backoff = min(15.0, backoff * 1.5)
+
+
+def start_realtime_ws_hub() -> None:
+    global WS_HUB_STARTED
+    with LOCK:
+        if WS_HUB_STARTED:
+            return
+        WS_HUB_STARTED = True
+    threading.Thread(target=_ws_seed_rest, daemon=True, name="ws-seed").start()
+    threading.Thread(target=_binance_ws_loop, daemon=True, name="binance-ws").start()
+    threading.Thread(target=_tradfi_ws_loop, daemon=True, name="tradfi-ws").start()
+    threading.Thread(target=_biquote_ws_loop, daemon=True, name="biquote-ws").start()
+    threading.Thread(target=_hyperliquid_ws_loop, daemon=True, name="hl-l2-ws").start()
+    threading.Thread(target=_ctrader_ws_loop, daemon=True, name="ctrader-ws").start()
+    threading.Thread(target=_deribit_ws_loop, daemon=True, name="deribit-ws").start()
+    threading.Thread(target=_radar_spot_feeder_loop, daemon=True, name="radar-spot-feeder").start()
+
+
+def compute_frame(
+    bundle: dict,
+    tick: dict,
+    dte_key: str,
+    weight_mode: str = "oi",
+    prev_hm: dict | None = None,
+    prev_hm_spot: float | None = None,
+    prev_hm_ts: float | None = None,
+    tick_seq: int = 1,
+    prev_spot: float | None = None,
+    include_heatmap: bool = True,
+) -> tuple[dict, dict | None, float | None, float | None]:
+    """Compute a complete Pure-Gamma frame in ~10-20ms from cached chain + live spot tick."""
+    sym = bundle["sym"]
+    under = bundle["under"]
+    contracts = bundle["contracts"]
+    rv_fallback = float(bundle.get("rv_fallback", 0.20))
+    if sym in ("BTC", "ETH"):
+        scale = float(bundle["base_scale"]) if float(bundle.get("base_scale") or 0.0) > 0 else 1.0
+        S = float(tick["spot"]) / scale
+    else:
+        S = float(tick["spot_u"])
+        scale = float(tick["scale"])
+
+    w_mode = "vol_oi" if str(weight_mode).lower() in ("vol_oi", "vol", "volume") else "oi"
+
+    def c_weight(c: dict) -> float:
+        oi_v = float(c.get("oi") or 0.0)
+        if w_mode == "vol_oi":
+            return oi_v + float(c.get("volume") or 0.0)
+        return oi_v
+
+    exps = sorted({c["exp_ts"] for c in contracts})
+    max_days = DTE_DAYS.get(dte_key, 0.0)
+    if max_days <= 0:
+        sel_exps = exps[:1]
+    else:
+        sel_exps = [e for e in exps if (e - exps[0]) / 86400.0 <= max_days] or exps[:1]
+    sel = [
+        c for c in contracts
+        if c["exp_ts"] in sel_exps and c_weight(c) > 0 and S * 0.85 <= c["strike"] <= S * 1.15
+    ]
+    if not sel:
+        raise RuntimeError("No contracts with open interest in window")
+
+    now = time.time()
+
+    def eff_exp(ts_raw: float) -> float:
+        e_adj = _us_exp_close_utc(ts_raw)
+        return max(e_adj, now + 1800.0)
+
+    def _c_broken_iv(c: dict) -> bool:
+        return is_broken_iv(c["iv"], c.get("bid"), c.get("ask"), c.get("is_yahoo", True))
+
+    iv_fallback_count = sum(1 for c in sel if _c_broken_iv(c))
+
+    def eff_iv(c: dict) -> float:
+        return rv_fallback if _c_broken_iv(c) else c["iv"]
+
+    def eff_t(c: dict, ref_ts: float = now) -> float:
+        return max((eff_exp(c["exp_ts"]) - ref_ts) / (365.0 * 86400.0), 1800.0 / (365.0 * 86400.0))
+
+    by_k: dict[float, dict] = {}
+    by_k_ext: dict[float, dict] = {}
+    cell: dict[tuple, dict] = {}
+    tot_charm = tot_vanna = tot_speed = tot_zomma = 0.0
+    for c in sel:
+        w_eff = c_weight(c) * c["contract_mult"]
+        g_u, v_u, ch_u, sp_u, zm_u = bs_greeks_ext(S, c["strike"], eff_t(c), eff_iv(c))
+        sgn = 1.0 if c["side"] == "C" else -1.0
+        g = g_u * w_eff * S * S * 0.01
+        vn = sgn * v_u * w_eff * S
+        ch = sgn * ch_u * w_eff * S
+        spd = sgn * sp_u * w_eff * S * S * 0.01
+        zm = sgn * zm_u * w_eff * S * S * 0.01
+        k = c["strike"]
+        d = by_k.setdefault(k, {"call": 0.0, "put": 0.0})
+        dx = by_k_ext.setdefault(k, {"charm": 0.0, "vanna": 0.0, "speed": 0.0, "zomma": 0.0})
+        e = cell.setdefault((k, c["exp_ts"]), {"call": 0.0, "put": 0.0})
+        if c["side"] == "C":
+            d["call"] += g
+            e["call"] += g
+        else:
+            d["put"] -= g
+            e["put"] -= g
+        dx["charm"] += ch
+        dx["vanna"] += vn
+        dx["speed"] += spd
+        dx["zomma"] += zm
+        tot_charm += ch
+        tot_vanna += vn
+        tot_speed += spd
+        tot_zomma += zm
+
+    strikes = sorted(by_k)
+    net = {k: by_k[k]["call"] + by_k[k]["put"] for k in strikes}
+    call_total = sum(v["call"] for v in by_k.values())
+    put_total = sum(v["put"] for v in by_k.values())
+    net_total = call_total + put_total
+    # Pick real liquid walls inside ±6% window (prevents -0.00M ghost Put Wall at 6,760 on SPX!)
+    wall_win = [k for k in strikes if S * 0.94 <= k <= S * 1.06] or strikes
+    call_cands = [k for k in wall_win if k >= S * 0.999] or wall_win
+    put_cands = [k for k in wall_win if k <= S * 1.001] or wall_win
+    pos_calls = [k for k in call_cands if net[k] > 0]
+    call_wall = max(pos_calls, key=lambda k: net[k]) if pos_calls else max(call_cands, key=lambda k: by_k[k]["call"])
+    neg_puts = [k for k in put_cands if net[k] < 0]
+    if neg_puts:
+        max_neg_mag = max(abs(net[k]) for k in neg_puts)
+        sig_neg = [k for k in neg_puts if abs(net[k]) >= 0.02 * max_neg_mag] or neg_puts
+        put_wall = min(sig_neg, key=lambda k: (net[k], by_k[k]["put"]))
+    else:
+        put_wall = max(put_cands, key=lambda k: abs(by_k[k]["put"]))
+    if put_wall == call_wall and len(wall_win) > 1:
+        alt_put = [k for k in put_cands if k != call_wall] or [k for k in wall_win if k != call_wall]
+        put_wall = max(alt_put, key=lambda k: abs(by_k[k]["put"]))
+
+    # Net GEX profile vs hypothetical spot -> Gamma Flip (±12% scan; nearest-zero inflection if one-sided)
+    lo, hi = S * 0.88, S * 1.12
+    prof = []
+    for i in range(81):
+        x = lo + (hi - lo) * i / 80
+        tot = 0.0
+        for c in sel:
+            g = gamma(x, c["strike"], eff_t(c), eff_iv(c)) * c_weight(c) * c["contract_mult"] * x * x * 0.01
+            tot += g if c["side"] == "C" else -g
+        prof.append((x, tot))
+    flip = None
+    for (x0, y0), (x1, y1) in zip(prof, prof[1:]):
+        if (y0 <= 0 < y1) or (y0 >= 0 > y1):
+            cx = x0 + (x1 - x0) * (abs(y0) / (abs(y0) + abs(y1) or 1))
+            if flip is None or abs(cx - S) < abs(flip - S):
+                flip = cx
+    flip_exists = flip is not None
+    if flip is None:
+        flip = min(prof, key=lambda pt: (abs(pt[1]), abs(pt[0] - S)))[0]
+
+    # Expected move from median REAL non-sentinel ATM IV of front expiry (avoids 4x rv_fallback spike from 1 sentinel!)
+    front = [c for c in sel if c["exp_ts"] == sel_exps[0]]
+    real_front_atm = sorted(
+        c["iv"] for c in front
+        if (not _c_broken_iv(c)) and 0.04 <= c["iv"] <= 2.5 and abs(c["strike"] / S - 1.0) <= 0.025
+    )
+    if not real_front_atm:
+        real_front_all = [c for c in front if (not _c_broken_iv(c)) and 0.04 <= c["iv"] <= 2.5]
+        if real_front_all:
+            real_front_atm = [min(real_front_all, key=lambda c: abs(c["strike"] - S))["iv"]]
+    atm = min(front, key=lambda c: abs(c["strike"] - S))
+    if real_front_atm:
+        nf = len(real_front_atm)
+        atm_iv = real_front_atm[nf // 2] if nf % 2 else 0.5 * (real_front_atm[nf // 2 - 1] + real_front_atm[nf // 2])
+    else:
+        atm_iv = eff_iv(atm)
+    t_front = max(eff_t(atm), 1800.0 / (365.0 * 86400.0))
+    em = S * atm_iv * math.sqrt(t_front)
+
+    sc = lambda v: round(v * scale, 2)
+
+    # TrueVision-Accurate Black-Scholes Time-Decay Surface 2.0 Grid (40 x 64)
+    raw_sf_bars = bundle.get("sf_bars") or bundle.get("iv_bars") or []
+    sf_price = [{"ts": float(b["ts"]), "p": float(b.get("close", b["spot"]))} for b in raw_sf_bars]
+    with LOCK:
+        _tape_sf = [dict(x) for x in LIVE_OHLC_TAPE.get(sym, [])]
+    if _tape_sf and sf_price:
+        _sf_last_ts = sf_price[-1]["ts"]
+        _sf_last_p = sf_price[-1]["p"]
+        for _tb in _tape_sf:
+            if _tb["c"] > 0 and abs(_tb["c"] - _sf_last_p) / max(_sf_last_p, 1e-6) < 0.03:
+                if _tb["ts"] > _sf_last_ts:
+                    sf_price.append({"ts": float(_tb["ts"]), "p": float(_tb["c"])})
+                    _sf_last_ts = float(_tb["ts"])
+                    _sf_last_p = float(_tb["c"])
+                elif _tb["ts"] == _sf_last_ts:
+                    sf_price[-1]["p"] = float(_tb["c"])
+        if len(sf_price) > 220:
+            sf_price = sf_price[-220:]
+    t_now = float(tick["ts"])
+    mkt_open_sf = _is_market_open_now(sym, t_now)[0]
+    if sf_price:
+        if mkt_open_sf and (t_now - sf_price[-1]["ts"]) <= 1800.0:
+            if t_now - sf_price[-1]["ts"] >= 60.0:
+                sf_price.append({"ts": t_now, "p": float(tick["spot"])})
+                sf_price = sf_price[-220:]
+            elif t_now >= sf_price[-1]["ts"]:
+                sf_price[-1]["ts"] = t_now
+                sf_price[-1]["p"] = float(tick["spot"])
+    else:
+        sf_price = [
+            {"ts": t_now - 3600.0, "p": float(tick["spot"])},
+            {"ts": t_now, "p": float(tick["spot"])},
+        ]
+    sf_t_end = float(sf_price[-1]["ts"]) if sf_price else t_now
+
+    hm_changed = False
+    hm_out = prev_hm
+    hm_spot_out = prev_hm_spot
+    hm_ts_out = prev_hm_ts
+    spot_moved = (
+        prev_hm_spot is None
+        or abs(S - prev_hm_spot) / max(prev_hm_spot, 1e-6) >= 0.0003
+    )
+    time_elapsed = prev_hm_ts is None or (now - prev_hm_ts) >= 2.5
+    if prev_hm is None or spot_moved or time_elapsed:
+        hm_changed = True
+        hm_spot_out = S
+        hm_ts_out = now
+        t_start = float(sf_price[0]["ts"])
+        if sf_t_end - t_start < 1800.0:
+            t_start = sf_t_end - 4.0 * 3600.0
+        hm_lo = max(S * 0.90, min(S * 0.965, S - 2.3 * em, put_wall - 0.5 * em))
+        hm_hi = min(S * 1.10, max(S * 1.035, S + 2.3 * em, call_wall + 0.5 * em))
+        if hm_hi <= hm_lo:
+            hm_lo, hm_hi = S * 0.965, S * 1.035
+        n_t, n_p = 40, 64
+        hm_prices = [hm_lo + (hm_hi - hm_lo) * j / (n_p - 1) for j in range(n_p)]
+        near = [c for c in sel if hm_lo * 0.96 <= c["strike"] <= hm_hi * 1.04] or sel
+        # Aggregate by (strike, side) so equal Call/Put OI across different expirations do NOT cancel!
+        agg_map: dict[tuple[float, str], list[float]] = {}
+        for c in near:
+            k_c = c["strike"]
+            w = c_weight(c) * c["contract_mult"] * 0.01
+            if w <= 0:
+                continue
+            slot = agg_map.setdefault((k_c, c["side"]), [0.0, 0.0])  # [w_abs, iv_w]
+            slot[0] += w
+            slot[1] += w * eff_iv(c)
+        agg_near = [
+            (k_c, slot[1] / slot[0], slot[0] if side == "C" else -slot[0])
+            for (k_c, side), slot in agg_map.items()
+            if slot[0] > 0
+        ]
+
+        # Strike-calibrated Black-Scholes tau decay from left (broad blend) to right (sharp pin hotspots)
+        near_ks = sorted(k for k in strikes if S * 0.97 <= k <= S * 1.03)
+        diffs = [round(near_ks[i + 1] - near_ks[i], 6) for i in range(len(near_ks) - 1) if near_ks[i + 1] > near_ks[i]]
+        if diffs:
+            diffs.sort()
+            dk = diffs[len(diffs) // 2]
+        else:
+            dk = max(S * 0.0025, 0.5)
+        sig_ref = max(atm_iv, 0.08)
+        tau_start = max(4.0 / (365.0 * 24.0), min(4.0 / 365.0, ((4.5 * dk) / max(S * sig_ref, 1e-6)) ** 2))
+        tau_end = max(0.04 / (365.0 * 24.0), min(0.35 / (365.0 * 24.0), ((0.48 * dk) / max(S * sig_ref, 1e-6)) ** 2))
+        if tau_start < tau_end * 12.0:
+            tau_start = tau_end * 12.0
+        tau_mid = math.sqrt(tau_start * tau_end)
+
+        hm_cols = []
+        hm_charm_cols = []
+        hm_vanna_cols = []
+        for ti in range(n_t):
+            u = ti / max(n_t - 1, 1)
+            ts = t_start + (sf_t_end - t_start) * u
+            tau_u = tau_start * ((tau_end / tau_start) ** (u ** 1.25))
+            amp = (tau_u / tau_mid) ** 0.42
+            col = []
+            col_ch = []
+            col_vn = []
+            for p in hm_prices:
+                p2 = p * p
+                tot = 0.0
+                t_ch = 0.0
+                t_vn = 0.0
+                for k_c, iv_avg, w_net in agg_near:
+                    g_u, v_u, ch_u, _, _ = bs_greeks_ext(p, k_c, tau_u, iv_avg)
+                    tot += g_u * w_net * p2
+                    t_ch += ch_u * w_net * p * 100.0
+                    t_vn += v_u * w_net * p * 100.0
+                col.append(tot * amp)
+                col_ch.append(t_ch * amp)
+                col_vn.append(t_vn * amp)
+            hm_cols.append({"ts": ts, "v": col})
+            hm_charm_cols.append({"ts": ts, "v": col_ch})
+            hm_vanna_cols.append({"ts": ts, "v": col_vn})
+        hm_out = {
+            "prices": [sc(p) for p in hm_prices],
+            "cols": hm_cols,
+            "charm_cols": hm_charm_cols,
+            "vanna_cols": hm_vanna_cols,
+            "t_start": t_start,
+            "t_end": sf_t_end,
+        }
+
+    win = [k for k in strikes if S * 0.97 <= k <= S * 1.03]
+    heavy = sorted(win, key=lambda k: abs(net[k]), reverse=True)[:4]
+
+    # Multi-expiration matrix & bubble map (up to 10 nearest expirations)
+    mx_exps = exps[:10]
+    mx_sel = [
+        c for c in contracts
+        if c["exp_ts"] in mx_exps and c_weight(c) > 0 and S * 0.90 <= c["strike"] <= S * 1.10
+    ]
+    mx_cell: dict[tuple, dict] = {}
+    mx_k_set: set[float] = set()
+    for c in mx_sel:
+        g = gamma(S, c["strike"], eff_t(c), eff_iv(c)) * c_weight(c) * c["contract_mult"] * S * S * 0.01
+        k = c["strike"]
+        mx_k_set.add(k)
+        e = mx_cell.setdefault((k, c["exp_ts"]), {"call": 0.0, "put": 0.0})
+        if c["side"] == "C":
+            e["call"] += g
+        else:
+            e["put"] -= g
+    matrix_strikes = [k for k in sorted(mx_k_set) if S * 0.95 <= k <= S * 1.05]
+    if len(matrix_strikes) > 60:
+        matrix_strikes = sorted(sorted(matrix_strikes, key=lambda k: abs(k - S))[:60])
+    matrix_strike_set = set(matrix_strikes)
+
+    # Pure GEX CSV for Charting.com indicator
+    top = sorted(win or strikes, key=lambda k: abs(net[k]), reverse=True)[:20]
+    mx = max(abs(net[k]) for k in top) or 1
+    csv = []
+    for k in sorted(top, reverse=True):
+        role = "CW" if k == call_wall else "PW" if k == put_wall else ("POS" if net[k] >= 0 else "NEG")
+        csv.append(f"{role}:{sc(k)}:{'+' if net[k] >= 0 else '-'}:{int(5 + 94 * abs(net[k]) / mx)}:{net[k] / 1e6:.2f}")
+    csv.insert(0, f"ZG:{sc(flip)}:0:90:0.0")
+
+    # Tightly-framed Gamma Cloud (90-row real BS gamma density)
+    anchors = [S, call_wall, put_wall, flip, S - 1.4 * em, S + 1.4 * em]
+    core_lo, core_hi = min(anchors), max(anchors)
+    core_span = max(core_hi - core_lo, em * 2.2, S * 0.008)
+    cloud_lo = core_lo - 0.28 * core_span
+    cloud_hi = core_hi + 0.28 * core_span
+    cloud_strikes = [
+        {"k": sc(k), "call": by_k[k]["call"], "put": by_k[k]["put"], "net": net[k]}
+        for k in strikes if cloud_lo <= k <= cloud_hi
+    ]
+    cloud_density = []
+    n_cd = 90
+    cd_contracts = [c for c in sel if cloud_lo - 0.04 * S <= c["strike"] <= cloud_hi + 0.04 * S] or sel
+    cd_agg_map: dict[tuple[float, str], list[float]] = {}
+    for c in cd_contracts:
+        w = c_weight(c) * c["contract_mult"] * 0.01
+        if w <= 0:
+            continue
+        key_cd = (c["strike"], c["side"])
+        slot = cd_agg_map.setdefault(key_cd, [0.0, 0.0, 0.0])  # [w_sum, iv_w, t_w]
+        slot[0] += w
+        slot[1] += w * eff_iv(c)
+        slot[2] += w * eff_t(c)
+    cd_agg = [
+        (k_c, slot[1] / slot[0], slot[2] / slot[0], slot[0] if side == "C" else -slot[0])
+        for (k_c, side), slot in cd_agg_map.items() if slot[0] > 0
+    ]
+    for j in range(n_cd):
+        p = cloud_lo + (cloud_hi - cloud_lo) * j / (n_cd - 1)
+        p2 = p * p
+        tot = 0.0
+        for k_c, iv_a, t_a, sw in cd_agg:
+            tot += gamma(p, k_c, t_a, iv_a) * sw * p2
+        cloud_density.append({"p": sc(p), "y": tot})
+
+    # Live Intraday Interval Map (GEX) — 1m columns + Black-Scholes Γ(S_t, K, τ_t) + live snapshot history!
+    iv_bars = [dict(b) for b in bundle["iv_bars"]]
+    if _tape_sf and iv_bars:
+        _t5 = _aggregate_ohlcv(_tape_sf, 300)
+        _iv_last_ts = float(iv_bars[-1]["ts"])
+        _iv_last_c = float(iv_bars[-1].get("close", iv_bars[-1]["spot"]))
+        for _tb in _t5:
+            if _tb["c"] > 0 and abs(_tb["c"] - _iv_last_c) / max(_iv_last_c, 1e-6) < 0.03:
+                if _tb["ts"] > _iv_last_ts:
+                    iv_bars.append({
+                        "ts": float(_tb["ts"]),
+                        "open": float(_tb["o"]),
+                        "high": float(_tb["h"]),
+                        "low": float(_tb["l"]),
+                        "close": float(_tb["c"]),
+                        "spot_u": float(_tb["c"]) / max(scale, 1e-6),
+                        "spot": float(_tb["c"]),
+                    })
+                    _iv_last_ts = float(_tb["ts"])
+                    _iv_last_c = float(_tb["c"])
+                elif _tb["ts"] == _iv_last_ts:
+                    _bl = iv_bars[-1]
+                    _bl["high"] = max(float(_bl.get("high", _tb["h"])), float(_tb["h"]))
+                    _bl["low"] = min(float(_bl.get("low", _tb["l"])), float(_tb["l"]))
+                    _bl["close"] = float(_tb["c"])
+                    _bl["spot"] = float(_tb["c"])
+                    _bl["spot_u"] = float(_tb["c"]) / max(scale, 1e-6)
+        iv_bars = iv_bars[-34:]
+    if iv_bars:
+        if tick["ts"] - iv_bars[-1]["ts"] >= 300.0:
+            iv_bars.append({
+                "ts": tick["ts"],
+                "open": tick["spot"],
+                "high": tick["spot"],
+                "low": tick["spot"],
+                "close": tick["spot"],
+                "spot_u": S,
+                "spot": tick["spot"],
+            })
+            iv_bars = iv_bars[-34:]
+        else:
+            b_last = iv_bars[-1]
+            b_last["spot_u"] = S
+            b_last["spot"] = tick["spot"]
+            b_last["close"] = tick["spot"]
+            b_last["high"] = max(float(b_last.get("high", tick["spot"])), tick["spot"])
+            b_last["low"] = min(float(b_last.get("low", tick["spot"])), tick["spot"])
+            b_last["ts"] = tick["ts"]
+    else:
+        iv_bars = [{
+            "ts": tick["ts"],
+            "open": tick["spot"],
+            "high": tick["spot"],
+            "low": tick["spot"],
+            "close": tick["spot"],
+            "spot_u": S,
+            "spot": tick["spot"],
+        }]
+
+    im_bars = [
+        {"ts": pt["ts"], "spot": round(pt["p"], 2), "spot_u": pt["p"] / max(scale, 1e-6)}
+        for pt in sf_price[-36:]
+    ]
+    if not im_bars:
+        im_bars = [{"ts": tick["ts"], "spot": tick["spot"], "spot_u": S}]
+
+    s_lo = min(b["spot_u"] for b in im_bars)
+    s_hi = max(b["spot_u"] for b in im_bars)
+    mid_s = (s_lo + s_hi) * 0.5
+
+    # Ensure 16-20 populated real strikes; supplement with nearest 2 expiries when 0DTE is thin
+    pop_sel = [k for k in strikes if abs(net.get(k, 0.0)) > 0 and S * 0.965 <= k <= S * 1.035]
+    im_contracts = sel
+    if len(pop_sel) < 16:
+        ex2 = set(exps[:2])
+        im_contracts = [c for c in contracts if c["exp_ts"] in ex2 and c_weight(c) > 0]
+        pop_map: dict[float, float] = {}
+        for c in im_contracts:
+            k_c = c["strike"]
+            if S * 0.955 <= k_c <= S * 1.045:
+                pop_map[k_c] = pop_map.get(k_c, 0.0) + c_weight(c)
+        pop_all = sorted(k for k, wv in pop_map.items() if wv > 0)
+    else:
+        pop_all = sorted(pop_sel)
+
+    if not pop_all:
+        pop_all = sorted(strikes, key=lambda k: abs(k - mid_s))[:20]
+    iv_k_cands = sorted(sorted(pop_all, key=lambda k: abs(k - mid_s))[:20])
+    iv_strikes_u = sorted(iv_k_cands, reverse=True)
+    iv_by_k: dict[float, list[dict]] = {k: [] for k in iv_strikes_u}
+    for c in im_contracts:
+        if c["strike"] in iv_by_k:
+            iv_by_k[c["strike"]].append(c)
+
+    eff_t_front = min((eff_t(c) for c in im_contracts), default=4.0 / (365.0 * 24.0))
+    if dte_key == "0dte":
+        tau_left = max(2.5 / (365.0 * 24.0), min(eff_t_front, 5.5 / (365.0 * 24.0)))
+        tau_right = max(tau_left * 0.55, 1.2 / (365.0 * 24.0))
+    else:
+        # Preserve real multi-day tau for 2d/3d/1w/1m instead of collapsing to intraday 3h!
+        tau_left = max(eff_t_front, 4.0 / (365.0 * 24.0))
+        tau_right = max(eff_t_front * 0.85, 2.0 / (365.0 * 24.0))
+    snap_key = f"{sym}|{dte_key}|{w_mode}"
+    cur_min = int(tick["ts"] // 60)
+
+    iv_times = []
+    iv_raw_pts = []
+    iv_max_abs = 1.0
+    cur_min_snap: dict[float, tuple[float, float]] = {}
+    with LOCK:
+        snap_hist = dict(IV_LIVE_SNAPSHOTS.setdefault(snap_key, {}))
+        im_cache = dict(bundle.get("_im_hist_cache") or {})
+
+    n_im = len(im_bars)
+    hist_key = (
+        dte_key, w_mode, n_im,
+        int(im_bars[0]["ts"]),
+        int(im_bars[-2]["ts"]) if n_im >= 2 else int(im_bars[0]["ts"]),
+        len(iv_strikes_u),
+    )
+    cached_hist = im_cache.get(hist_key)
+    if cached_hist is not None and n_im >= 2:
+        iv_times, iv_hist_pts, hist_max_abs = cached_hist
+        iv_times = list(iv_times)
+        iv_raw_pts = list(iv_hist_pts)
+        iv_max_abs = hist_max_abs
+    else:
+        iv_times = []
+        iv_hist_pts = []
+        hist_max_abs = 1.0
+        for ti in range(max(n_im - 1, 0)):
+            b = im_bars[ti]
+            ts_b = float(b["ts"])
+            sb = float(b["spot_u"])
+            min_b = int(ts_b // 60)
+            u = ti / max(n_im - 1, 1)
+            tau_sess = tau_left + (tau_right - tau_left) * u
+            recorded = snap_hist.get(min_b)
+            iv_times.append({
+                "ts": ts_b,
+                "label": dt.datetime.fromtimestamp(ts_b, dt.timezone.utc).strftime("%H:%M"),
+                "spot": float(b["spot"]),
+            })
+            for ki, k_u in enumerate(iv_strikes_u):
+                if recorded is not None and k_u in recorded:
+                    cg, pg = recorded[k_u]
+                else:
+                    cg = 0.0
+                    pg = 0.0
+                    for c in iv_by_k[k_u]:
+                        tau_c = min(eff_t(c, ts_b), tau_sess)
+                        gv = gamma(sb, k_u, tau_c, eff_iv(c)) * c_weight(c) * c["contract_mult"] * sb * sb * 0.01
+                        if c["side"] == "C":
+                            cg += gv
+                        else:
+                            pg -= gv
+                nt = cg + pg
+                if abs(nt) > hist_max_abs:
+                    hist_max_abs = abs(nt)
+                iv_hist_pts.append((ti, ki, cg, pg, nt))
+        with LOCK:
+            ic_live = bundle.setdefault("_im_hist_cache", {})
+            ic_live[hist_key] = (list(iv_times), list(iv_hist_pts), hist_max_abs)
+            if len(ic_live) > 6:
+                bundle["_im_hist_cache"] = {hist_key: ic_live[hist_key]}
+        iv_raw_pts = list(iv_hist_pts)
+        iv_max_abs = hist_max_abs
+
+    # Always recompute only the rightmost live 1m column (< 2ms!)
+    ti_last = n_im - 1
+    ts_last = float(im_bars[ti_last]["ts"])
+    sb_last = float(im_bars[ti_last]["spot_u"])
+    iv_times.append({
+        "ts": ts_last,
+        "label": dt.datetime.fromtimestamp(ts_last, dt.timezone.utc).strftime("%H:%M"),
+        "spot": tick["spot"],
+    })
+    for ki, k_u in enumerate(iv_strikes_u):
+        cg = 0.0
+        pg = 0.0
+        for c in iv_by_k[k_u]:
+            tau_c = min(eff_t(c, ts_last), tau_right)
+            gv = gamma(sb_last, k_u, tau_c, eff_iv(c)) * c_weight(c) * c["contract_mult"] * sb_last * sb_last * 0.01
+            if c["side"] == "C":
+                cg += gv
+            else:
+                pg -= gv
+        cur_min_snap[k_u] = (cg, pg)
+        nt = cg + pg
+        if abs(nt) > iv_max_abs:
+            iv_max_abs = abs(nt)
+        iv_raw_pts.append((ti_last, ki, cg, pg, nt))
+
+    with LOCK:
+        sh_live = IV_LIVE_SNAPSHOTS.setdefault(snap_key, {})
+        sh_live[cur_min] = cur_min_snap
+        if len(sh_live) > 90:
+            for old_m in sorted(sh_live.keys())[:-90]:
+                sh_live.pop(old_m, None)
+        live_mins_cnt = len(sh_live)
+
+    iv_points = [
+        {"ti": ti, "ki": ki, "call": cg, "put": pg, "net": nt}
+        for (ti, ki, cg, pg, nt) in iv_raw_pts if abs(nt) >= iv_max_abs * 0.002
+    ]
+
+    spot_dir = "flat"
+    if prev_spot is not None:
+        if tick["spot"] > prev_spot:
+            spot_dir = "up"
+        elif tick["spot"] < prev_spot:
+            spot_dir = "down"
+
+    # Max Pain (all 4 tiers cached per bundle under LOCK since OI is static between chain refreshes)
+    with LOCK:
+        mp_cache = dict(bundle.get("_max_pain_cache") or {})
+    if dte_key in mp_cache and "_tiers" in mp_cache:
+        max_pain_u = mp_cache[dte_key]
+        mp_0dte_u, mp_1w_u, mp_all_u = mp_cache["_tiers"]
+    else:
+        max_pain_u = mp_cache.get(dte_key) or calc_max_pain(sel, 1.0) or S
+        mp_0dte_u = calc_max_pain([c for c in contracts if c["exp_ts"] == exps[0]] if exps else [], 1.0)
+        mp_1w_u = calc_max_pain([c for c in contracts if exps and (c["exp_ts"] - exps[0]) / 86400.0 <= 7.0], 1.0)
+        mp_all_u = calc_max_pain(contracts, 1.0)
+        with LOCK:
+            mc_live = bundle.setdefault("_max_pain_cache", {})
+            mc_live[dte_key] = max_pain_u
+            mc_live["_tiers"] = (mp_0dte_u, mp_1w_u, mp_all_u)
+
+    all_net_gex = 0.0
+    for c in contracts:
+        cw_val = c_weight(c)
+        if cw_val <= 0:
+            continue
+        gv_all = gamma(S, c["strike"], eff_t(c), eff_iv(c)) * cw_val * c["contract_mult"] * S * S * 0.01
+        all_net_gex += gv_all if c["side"] == "C" else -gv_all
+
+    mid_puts = [k for k in strikes if put_wall < k < S and net[k] < 0]
+    inter_put_u = min(mid_puts, key=lambda k: net[k]) if mid_puts else put_wall
+    mid_calls = [k for k in strikes if S < k < call_wall and net[k] > 0]
+    inter_call_u = max(mid_calls, key=lambda k: net[k]) if mid_calls else call_wall
+
+    if iv_bars:
+        bar_hi_s = max(float(b.get("high", b["spot"])) for b in iv_bars)
+        bar_lo_s = min(float(b.get("low", b["spot"])) for b in iv_bars)
+        eq_price = (bar_hi_s + bar_lo_s) * 0.5
+    else:
+        eq_price = tick["spot"]
+
+    surface_levels = {
+        "vol_trigger": sc(flip),
+        "call_wall": sc(call_wall),
+        "put_wall": sc(put_wall),
+        "inter_put": sc(inter_put_u),
+        "inter_call": sc(inter_call_u),
+        "em": round(em * scale, 2),
+        "em_high": round(tick["spot"] + em * scale, 2),
+        "em_low": round(tick["spot"] - em * scale, 2),
+        "em_p05": round(tick["spot"] + 0.5 * em * scale, 2),
+        "em_m05": round(tick["spot"] - 0.5 * em * scale, 2),
+        "em_p2": round(tick["spot"] + 2.0 * em * scale, 2),
+        "em_m2": round(tick["spot"] - 2.0 * em * scale, 2),
+        "max_pain": sc(max_pain_u),
+        "eq_price": round(eq_price, 2),
+        "all_net_gex": all_net_gex,
+    }
+
+    gex_levels = build_gex_levels(
+        S, scale, tick["spot"], strikes, by_k, net,
+        call_wall, put_wall, flip, em, net_total,
+    )
+    max_abs_all = max((abs(net[x]) for x in strikes), default=1.0) or 1.0
+    spot_disp_now = max(float(tick["spot"]), 1e-6)
+    dup_eps = max(0.01, spot_disp_now * 0.00015)
+    near_pos_cands = [
+        k for k in strikes
+        if S * 0.975 <= k <= S * 1.025 and net[k] > 0
+    ]
+    max_pos_near = max((net[x] for x in near_pos_cands), default=1.0) or 1.0
+    lad_pos_k = sorted(
+        [k for k in near_pos_cands if net[k] >= 0.02 * max_pos_near],
+        key=lambda k: net[k],
+        reverse=True,
+    )[:5]
+    near_neg_cands = [
+        k for k in strikes
+        if S * 0.975 <= k <= S * 1.025 and net[k] < 0
+    ]
+    max_neg_near = max((abs(net[x]) for x in near_neg_cands), default=1.0) or 1.0
+    lad_neg_k = sorted(
+        [k for k in near_neg_cands if abs(net[k]) >= 0.02 * max_neg_near],
+        key=lambda k: net[k],
+    )[:5]
+    used_ladder_p: list[float] = [sc(call_wall), sc(put_wall)]
+    for lv_u in gex_levels:
+        if lv_u["code"] in ("ABS", "PIN") or (
+            lv_u["code"] == "VT"
+            and abs(lv_u["price"] - spot_disp_now) / spot_disp_now <= 0.035
+            and abs(lv_u["net"]) >= 0.01 * max_abs_all
+        ):
+            used_ladder_p.append(lv_u["price"])
+    used_ladder_p.extend(sc(k) for k in lad_pos_k)
+    used_ladder_p.extend(sc(k) for k in lad_neg_k)
+
+    def _is_dup_p(pv: float) -> bool:
+        return any(abs(pv - up) <= dup_eps for up in used_ladder_p)
+
+    extra_levels: list[dict] = []
+    for lv_e in gex_levels:
+        cd = lv_e["code"]
+        if not (cd.startswith("CR") or cd.startswith("PS")):
+            continue
+        pv = float(lv_e["price"])
+        if abs(pv - spot_disp_now) / spot_disp_now > 0.035:
+            continue
+        if abs(lv_e["net"]) < 0.01 * max_abs_all:
+            continue
+        if _is_dup_p(pv):
+            continue
+        extra_levels.append({
+            "code": cd,
+            "tier": lv_e["tier"],
+            "price": pv,
+            "net": lv_e["net"],
+            "call": lv_e["call"],
+            "put": lv_e["put"],
+        })
+        used_ladder_p.append(pv)
+
+    # Backfill additional meaningful real strikes within ±3.0% not yet shown
+    if len(extra_levels) < 10:
+        pos_next_r = len(lad_pos_k) + 1
+        neg_next_r = len(lad_neg_k) + 1
+        rem_strikes = sorted(
+            [
+                k for k in strikes
+                if S * 0.97 <= k <= S * 1.03 and abs(net[k]) >= 0.02 * max_abs_all
+            ],
+            key=lambda k: abs(net[k]),
+            reverse=True,
+        )
+        for k in rem_strikes:
+            if len(extra_levels) >= 10:
+                break
+            pv = sc(k)
+            if _is_dup_p(pv):
+                continue
+            if net[k] >= 0:
+                code_x = f"GEX +{pos_next_r}"
+                pos_next_r += 1
+            else:
+                code_x = f"GEX -{neg_next_r}"
+                neg_next_r += 1
+            extra_levels.append({
+                "code": code_x,
+                "tier": "MAJOR" if abs(net[k]) >= 0.25 * max_abs_all else "MINOR",
+                "price": pv,
+                "net": net[k],
+                "call": by_k[k]["call"],
+                "put": by_k[k]["put"],
+            })
+            used_ladder_p.append(pv)
+
+    hidden_puts_list = [
+        {
+            "rank": idx + 1,
+            "code": f"H-PUT {idx + 1}",
+            "price": sc(k),
+            "net": net[k],
+            "call": by_k[k]["call"],
+            "put": by_k[k]["put"],
+            "gross": abs(by_k[k]["call"]) + abs(by_k[k]["put"]),
+        }
+        for idx, k in enumerate(sorted(
+            [
+                k for k in strikes
+                if S * 0.985 <= k <= S * 1.015
+                and by_k[k]["put"] < 0 and net[k] >= 0
+                and abs(by_k[k]["put"]) >= 0.01 * max_abs_all
+            ],
+            key=lambda k: abs(by_k[k]["put"]),
+            reverse=True,
+        )[:3])
+    ]
+    hidden_calls_list = [
+        {
+            "rank": idx + 1,
+            "code": f"H-CALL {idx + 1}",
+            "price": sc(k),
+            "net": net[k],
+            "call": by_k[k]["call"],
+            "put": by_k[k]["put"],
+            "gross": abs(by_k[k]["call"]) + abs(by_k[k]["put"]),
+        }
+        for idx, k in enumerate(sorted(
+            [
+                k for k in strikes
+                if S * 0.985 <= k <= S * 1.015
+                and by_k[k]["call"] > 0 and net[k] <= 0
+                and by_k[k]["call"] >= 0.01 * max_abs_all
+            ],
+            key=lambda k: by_k[k]["call"],
+            reverse=True,
+        )[:3])
+    ]
+    # --- 6 Pure-Gamma Additions: MTF Walls (1W/ALL), Gross Gamma Peak (G-MAX), Pure C/P Peaks, Local Flips, Air Pockets ---
+    mtf_cache_key = (w_mode, dte_key, int(round(S / max(S * 0.002, 0.5))))
+    with LOCK:
+        mtf_cache = dict(bundle.get("_mtf_cache") or {})
+    if mtf_cache_key in mtf_cache:
+        mtf_walls = mtf_cache[mtf_cache_key]
+    else:
+        mtf_walls = []
+        tier_defs = [
+            ("1W", [e for e in exps if (e - exps[0]) / 86400.0 <= 7.0]),
+            ("ALL", exps),
+        ]
+        seen_exp_cnt = {len(sel_exps)}
+        for t_lbl, t_exps in tier_defs:
+            if not t_exps or len(t_exps) in seen_exp_cnt or len(t_exps) <= len(sel_exps):
+                continue
+            seen_exp_cnt.add(len(t_exps))
+            t_set = set(t_exps)
+            by_km: dict[float, dict] = {}
+            agg_m: dict[tuple[float, str], list[float]] = {}
+            for c in contracts:
+                if c["exp_ts"] not in t_set:
+                    continue
+                wv = c_weight(c)
+                if wv <= 0 or not (S * 0.90 <= c["strike"] <= S * 1.10):
+                    continue
+                t_c = eff_t(c)
+                iv_c = eff_iv(c)
+                gm = gamma(S, c["strike"], t_c, iv_c) * wv * c["contract_mult"] * S * S * 0.01
+                km = c["strike"]
+                sl_m = by_km.setdefault(km, {"call": 0.0, "put": 0.0})
+                w_mult = wv * c["contract_mult"] * 0.01
+                am = agg_m.setdefault((km, c["side"]), [0.0, 0.0, 0.0])  # [w_abs, iv_w, t_w]
+                if c["side"] == "C":
+                    sl_m["call"] += gm
+                else:
+                    sl_m["put"] -= gm
+                am[0] += w_mult
+                am[1] += w_mult * iv_c
+                am[2] += w_mult * t_c
+            if not by_km:
+                continue
+            ks_m = sorted(by_km)
+            net_m = {k: by_km[k]["call"] + by_km[k]["put"] for k in ks_m}
+            tot_m = sum(net_m.values())
+            ww_m = [k for k in ks_m if S * 0.94 <= k <= S * 1.06] or ks_m
+            cc_m = [k for k in ww_m if k >= S * 0.999] or ww_m
+            pc_m = [k for k in ww_m if k <= S * 1.001] or ww_m
+            pos_cm = [k for k in cc_m if net_m[k] > 0]
+            cw_m = max(pos_cm, key=lambda k: net_m[k]) if pos_cm else max(cc_m, key=lambda k: by_km[k]["call"])
+            neg_pm = [k for k in pc_m if net_m[k] < 0]
+            if neg_pm:
+                mx_nm = max(abs(net_m[k]) for k in neg_pm)
+                sig_nm = [k for k in neg_pm if abs(net_m[k]) >= 0.02 * mx_nm] or neg_pm
+                pw_m = min(sig_nm, key=lambda k: (net_m[k], by_km[k]["put"]))
+            else:
+                pw_m = max(pc_m, key=lambda k: abs(by_km[k]["put"]))
+            if pw_m == cw_m and len(ww_m) > 1:
+                alt_pm = [k for k in pc_m if k != cw_m] or [k for k in ww_m if k != cw_m]
+                pw_m = max(alt_pm, key=lambda k: abs(by_km[k]["put"]))
+            # Fast 25-pt spot-gamma flip on (strike, side)-separated nodes so equal Call/Put OI never cancels!
+            ag_nodes = [
+                (km, v[1] / v[0], v[2] / v[0], v[0] if side == "C" else -v[0])
+                for (km, side), v in agg_m.items() if v[0] > 0
+            ]
+            prof_m = []
+            for gi in range(25):
+                px = S * 0.94 + (S * 0.12) * gi / 24.0
+                px2 = px * px
+                gv_m = 0.0
+                for km, iv_a, t_a, wn in ag_nodes:
+                    gv_m += gamma(px, km, t_a, iv_a) * wn * px2
+                prof_m.append((px, gv_m))
+            flip_m = None
+            for (x0, y0), (x1, y1) in zip(prof_m, prof_m[1:]):
+                if (y0 <= 0 < y1) or (y0 >= 0 > y1):
+                    cx = x0 + (x1 - x0) * (abs(y0) / (abs(y0) + abs(y1) or 1.0))
+                    if flip_m is None or abs(cx - S) < abs(flip_m - S):
+                        flip_m = cx
+            mtf_walls.append({
+                "tier": t_lbl,
+                "n_exps": len(t_exps),
+                "call_wall": sc(cw_m),
+                "call_net": net_m[cw_m],
+                "put_wall": sc(pw_m),
+                "put_net": net_m[pw_m],
+                "flip": sc(flip_m) if flip_m is not None else None,
+                "net_gex": tot_m,
+            })
+        with LOCK:
+            mc_m = bundle.setdefault("_mtf_cache", {})
+            mc_m[mtf_cache_key] = mtf_walls
+            if len(mc_m) > 8:
+                bundle["_mtf_cache"] = {mtf_cache_key: mc_m[mtf_cache_key]}
+
+    # Gross Gamma Peaks (G-MAX), Pure Call Peak, Pure Put Peak
+    near_35 = [k for k in strikes if S * 0.965 <= k <= S * 1.035]
+    near_40 = [k for k in strikes if S * 0.96 <= k <= S * 1.04] or near_35
+    gross_sorted = sorted(
+        near_35,
+        key=lambda k: abs(by_k[k]["call"]) + abs(by_k[k]["put"]),
+        reverse=True,
+    )
+    gross_max = [
+        {
+            "rank": idx + 1,
+            "price": sc(k),
+            "gross": abs(by_k[k]["call"]) + abs(by_k[k]["put"]),
+            "net": net[k],
+            "call": by_k[k]["call"],
+            "put": by_k[k]["put"],
+        }
+        for idx, k in enumerate(gross_sorted[:2])
+        if (abs(by_k[k]["call"]) + abs(by_k[k]["put"])) > 0
+    ]
+    pure_call_k = max(near_40, key=lambda k: by_k[k]["call"]) if near_40 else None
+    pure_put_k = min(near_40, key=lambda k: by_k[k]["put"]) if near_40 else None
+    pure_call_peak = (
+        {"price": sc(pure_call_k), "call": by_k[pure_call_k]["call"], "net": net[pure_call_k]}
+        if pure_call_k is not None and by_k[pure_call_k]["call"] > 0 else None
+    )
+    pure_put_peak = (
+        {"price": sc(pure_put_k), "put": by_k[pure_put_k]["put"], "net": net[pure_put_k]}
+        if pure_put_k is not None and by_k[pure_put_k]["put"] < 0 else None
+    )
+
+    # Local Zero Gamma Flips (strike-to-strike sign crossings inside ±3.5% distinct from main Zero Gamma)
+    flip_disp = sc(flip)
+    local_flips = []
+    for k0, k1 in zip(near_35, near_35[1:]):
+        n0, n1 = net[k0], net[k1]
+        if (n0 < 0 < n1) or (n0 > 0 > n1):
+            frac = abs(n0) / (abs(n0) + abs(n1) or 1.0)
+            p_cross = sc(k0 + (k1 - k0) * frac)
+            if abs(p_cross - flip_disp) <= max(0.01, spot_disp_now * 0.0012):
+                continue
+            local_flips.append({
+                "price": p_cross,
+                "dir": "neg_to_pos" if n0 < 0 else "pos_to_neg",
+            })
+    local_flips = sorted(local_flips, key=lambda x: abs(x["price"] - spot_disp_now))[:4]
+
+    # Gamma Vacuum / Air Pockets (weak-gamma corridors inside ±3.0% where price slips quickly)
+    near_30 = [k for k in strikes if S * 0.97 <= k <= S * 1.03]
+    mx_n30 = max((abs(net[k]) for k in near_30), default=1.0) or 1.0
+    air_pockets = []
+    for k0, k1 in zip(near_30, near_30[1:]):
+        width_pct = (k1 - k0) / max(S, 1e-6)
+        if width_pct < 0.0018:
+            continue
+        edge_max = max(abs(net[k0]), abs(net[k1]))
+        if edge_max <= 0.14 * mx_n30:
+            air_pockets.append({
+                "lo": sc(k0),
+                "hi": sc(k1),
+                "mid": sc((k0 + k1) * 0.5),
+                "strength_pct": round(edge_max / mx_n30 * 100.0, 1),
+            })
+    air_pockets = sorted(air_pockets, key=lambda x: abs(x["mid"] - spot_disp_now))[:3]
+
+    gex_analytics = {
+        "mtf_walls": mtf_walls,
+        "gross_max": gross_max,
+        "pure_call_peak": pure_call_peak,
+        "pure_put_peak": pure_put_peak,
+        "local_flips": local_flips,
+        "air_pockets": air_pockets,
+    }
+
+    iv_real_cnt = len(sel) - iv_fallback_count
+    iv_source_lbl = (
+        "Live Chain IV"
+        if iv_fallback_count == 0
+        else f"Live IV ({iv_real_cnt}/{len(sel)} real, {iv_fallback_count} RV20-fill)"
+    )
+    intraday_flow = compute_intraday_flow(sel, S, scale, eff_t, eff_iv, by_k)
+    auction = detect_auction_events(iv_bars, gex_levels, tick["spot"])
+    trade_planner = build_trade_planner(
+        sym, tick["spot"], net_total, call_total, put_total,
+        sc(call_wall), sc(put_wall), sc(flip), round(em * scale, 2),
+        round(atm_iv * 100, 2), iv_source_lbl, gex_levels, intraday_flow, auction, iv_bars,
+        surface_levels=surface_levels,
+        feed_label=tick["feed"],
+        flip_exists=flip_exists,
+    )
+
+    frame = {
+        "symbol": sym,
+        "underlying": under,
+        "scale": round(scale, 6),
+        "weight_mode": w_mode,
+        "spot": tick["spot"],
+        "spot_underlying": round(S, 4),
+        "spot_dir": spot_dir,
+        "bid": tick["bid"],
+        "ask": tick["ask"],
+        "feed_label": tick["feed"],
+        "market_state": tick["state"],
+        "tick_seq": tick_seq,
+        "chain_age_sec": round(time.time() - bundle["fetched_at"], 1),
+        "heatmap_changed": hm_changed,
+        "hm_ts": hm_ts_out,
+        "net_gex": net_total,
+        "call_gex": call_total,
+        "put_gex": put_total,
+        "call_wall": sc(call_wall),
+        "put_wall": sc(put_wall),
+        "flip": sc(flip),
+        "flip_exists": flip_exists,
+        "em": round(em * scale, 2),
+        "iv": round(atm_iv * 100, 2),
+        "iv_source": iv_source_lbl,
+        "front_exp": dt.datetime.fromtimestamp(sel_exps[0], dt.timezone.utc).strftime("%Y-%m-%d"),
+        "last_exp": dt.datetime.fromtimestamp(sel_exps[-1], dt.timezone.utc).strftime("%b %d").upper(),
+        "contracts": len(sel),
+        "n_strikes": len(strikes),
+        "n_exps": len(sel_exps),
+        "heavy": [sc(k) for k in heavy],
+        "cloud": {"lo": sc(cloud_lo), "hi": sc(cloud_hi), "strikes": cloud_strikes, "density": cloud_density},
+        "interval_map": {
+            "times": iv_times,
+            "strikes": [sc(k) for k in iv_strikes_u],
+            "points": iv_points,
+            "max_abs": iv_max_abs,
+            "weight_mode": w_mode,
+            "source_bars": f"{live_mins_cnt}m recorded + BS model (current OI)",
+            "live_mins": live_mins_cnt,
+        },
+        "strikes": [
+            {"k": sc(k), "call": by_k[k]["call"], "put": by_k[k]["put"], "net": net[k]}
+            for k in strikes if S * 0.94 <= k <= S * 1.06
+        ],
+        "profile": [{"x": sc(x), "y": y} for x, y in prof],
+        "exps": [
+            {
+                "ts": e,
+                "label": dt.datetime.fromtimestamp(e, dt.timezone.utc).strftime("%Y-%m-%d"),
+                "short": dt.datetime.fromtimestamp(e, dt.timezone.utc).strftime("%b %d").upper(),
+                "net": sum(v["call"] + v["put"] for (k, ee), v in cell.items() if ee == e),
+            }
+            for e in sel_exps
+        ],
+        "matrix_exps": [
+            {"ts": e, "label": dt.datetime.fromtimestamp(e, dt.timezone.utc).strftime("%b %d").upper()}
+            for e in mx_exps
+        ],
+        "cells": [
+            {"k": sc(k), "e": e, "call": v["call"], "put": v["put"]}
+            for (k, e), v in mx_cell.items() if k in matrix_strike_set
+        ],
+        "matrix_strikes": [sc(k) for k in sorted(matrix_strikes, reverse=True)],
+        "gex_levels": gex_levels,
+        "gex_ladder": {
+            "pos": [
+                {"rank": idx + 1, "code": f"GEX +{idx + 1}", "price": sc(k), "net": net[k], "call": by_k[k]["call"], "put": by_k[k]["put"]}
+                for idx, k in enumerate(lad_pos_k)
+            ],
+            "neg": [
+                {"rank": idx + 1, "code": f"GEX -{idx + 1}", "price": sc(k), "net": net[k], "call": by_k[k]["call"], "put": by_k[k]["put"]}
+                for idx, k in enumerate(lad_neg_k)
+            ],
+            "extra_levels": extra_levels,
+            "hidden_puts": hidden_puts_list,
+            "hidden_calls": hidden_calls_list,
+        },
+        "surface_levels": surface_levels,
+        "surface_price": sf_price,
+        "intraday_flow": intraday_flow,
+        "gex_analytics": gex_analytics,
+        "greeks_ext": {
+            "net_charm": round(tot_charm, 0),
+            "net_vanna": round(tot_vanna, 0),
+            "net_speed": round(tot_speed, 0),
+            "net_zomma": round(tot_zomma, 0),
+            "max_pain": sc(max_pain_u),
+            "max_pain_0dte": sc(mp_0dte_u) if mp_0dte_u is not None else None,
+            "max_pain_1w": sc(mp_1w_u) if mp_1w_u is not None else None,
+            "max_pain_all": sc(mp_all_u) if mp_all_u is not None else None,
+            "cw_speed": round(by_k_ext.get(call_wall, {}).get("speed", 0.0), 0),
+            "pw_speed": round(by_k_ext.get(put_wall, {}).get("speed", 0.0), 0),
+            "strikes": [
+                {
+                    "k": sc(k),
+                    "charm": round(by_k_ext[k]["charm"], 0),
+                    "vanna": round(by_k_ext[k]["vanna"], 0),
+                    "speed": round(by_k_ext[k]["speed"], 0),
+                    "zomma": round(by_k_ext[k]["zomma"], 0),
+                }
+                for k in strikes
+                if S * 0.93 <= k <= S * 1.07
+            ],
+            "note": "Exact Black-Scholes (r=0) on real OI/IV · standard dealer sign (Call=+/Put=-)",
+        },
+        "auction": auction,
+        "trade_planner": trade_planner,
+        "csv": ",".join(csv),
+        "generated": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+    }
+    if include_heatmap or hm_changed:
+        frame["heatmap"] = hm_out
+    return frame, hm_out, hm_spot_out, hm_ts_out
+
+
+def ensure_frame_builder(sym_u: str, dte: str, weight: str) -> None:
+    fk = f"{sym_u}|{dte}|{weight}"
+    with LOCK:
+        if fk in LIVE_FRAME_BUILDERS:
+            return
+        LIVE_FRAME_BUILDERS.add(fk)
+
+    def _builder() -> None:
+        prev_hm = None
+        prev_hm_spot = None
+        prev_hm_ts = None
+        prev_spot = None
+        last_build_ts = 0.0
+        last_chain_ts = 0.0
+        ver = 0
+        hm_ver = 0
+        bundle_key = f"{sym_u}|{dte}"
+        try:
+            while True:
+                t0 = time.time()
+                with LOCK:
+                    last_seen = LIVE_FRAME_LAST_SEEN.get(fk, 0.0)
+                if t0 - last_seen > 45.0:
+                    return
+                try:
+                    with LOCK:
+                        bundle = CHAIN_CACHE.get(bundle_key)
+                    if bundle is None:
+                        bundle = load_chain_bundle(sym_u, dte, force=False)
+                    elif t0 - bundle["fetched_at"] >= CHAIN_TTL:
+                        trigger_chain_refresh_async(sym_u, dte)
+
+                    tick = get_fast_live_tick(
+                        bundle["sym"], bundle["under"], bundle["ref"],
+                        bundle["base_spot_u"], bundle["base_scale"],
+                    )
+                    need_build = (
+                        ver == 0
+                        or prev_spot is None
+                        or tick["spot"] != prev_spot
+                        or bundle["fetched_at"] != last_chain_ts
+                        or (t0 - last_build_ts) >= 0.6
+                    )
+                    if need_build:
+                        ver += 1
+                        frame, prev_hm, prev_hm_spot, prev_hm_ts = compute_frame(
+                            bundle,
+                            tick,
+                            dte,
+                            weight_mode=weight,
+                            prev_hm=prev_hm,
+                            prev_hm_spot=prev_hm_spot,
+                            prev_hm_ts=prev_hm_ts,
+                            tick_seq=ver,
+                            prev_spot=prev_spot,
+                            include_heatmap=(ver == 1),
+                        )
+                        prev_spot = frame["spot"]
+                        last_build_ts = time.time()
+                        last_chain_ts = bundle["fetched_at"]
+                        update_radar_from_frame(frame)
+                        if dte == "0dte" and weight in ("oi", ""):
+                            record_gex_snapshot(frame, force=False)
+                        if frame.get("heatmap_changed") or hm_ver == 0:
+                            hm_ver += 1
+                        # Always attach latest heatmap inside shared CACHE & bytes_full; keep bytes_slim lightweight for steady ticks
+                        if "heatmap" not in frame and prev_hm is not None:
+                            frame_full = {**frame, "heatmap": prev_hm}
+                            f_bytes_full = json.dumps(frame_full, separators=(",", ":")).encode("utf-8")
+                            f_bytes_slim = json.dumps(frame, separators=(",", ":")).encode("utf-8")
+                        else:
+                            frame_full = frame
+                            f_bytes_full = json.dumps(frame, separators=(",", ":")).encode("utf-8")
+                            f_bytes_slim = f_bytes_full
+                        with LOCK:
+                            CACHE[f"{sym_u}|{dte}|{weight}"] = (last_build_ts, frame_full)
+                            if weight in ("oi", ""):
+                                CACHE[f"{sym_u}|{dte}"] = (last_build_ts, frame_full)
+                            LIVE_FRAME_CACHE[fk] = {
+                                "ver": ver,
+                                "hm_ver": hm_ver,
+                                "bytes": f_bytes_full,
+                                "bytes_slim": f_bytes_slim,
+                                "spot": frame["spot"],
+                                "bid": frame.get("bid"),
+                                "ask": frame.get("ask"),
+                                "feed_label": frame["feed_label"],
+                                "contracts": frame["contracts"],
+                                "chain_age_sec": frame["chain_age_sec"],
+                                "ts": last_build_ts,
+                            }
+                except Exception:
+                    time.sleep(0.5)
+                    continue
+                elapsed = time.time() - t0
+                time.sleep(max(0.05, STREAM_INTERVAL_SEC - elapsed))
+        finally:
+            with LOCK:
+                LIVE_FRAME_BUILDERS.discard(fk)
+                if time.time() - LIVE_FRAME_LAST_SEEN.get(fk, 0.0) > 40.0:
+                    LIVE_FRAME_CACHE.pop(fk, None)
+
+    threading.Thread(target=_builder, daemon=True).start()
+
+
+def _aggregate_ohlcv(bars: list[dict], bucket_sec: int) -> list[dict]:
+    if not bars:
+        return []
+    b_sec = max(60, int(bucket_sec or 60))
+    buckets: dict[int, dict] = {}
+    for b in sorted(bars, key=lambda x: float(x.get("ts") or 0.0)):
+        ts_raw = float(b.get("ts") or 0.0)
+        cl = float(b.get("c") or 0.0)
+        if ts_raw <= 0 or cl <= 0:
+            continue
+        op = float(b.get("o") or cl)
+        hi = max(float(b.get("h") or max(op, cl)), op, cl)
+        lo = min(float(b.get("l") or min(op, cl)), op, cl)
+        is_t = bool(b.get("is_tape", False))
+        vl = 0.0 if is_t else max(0.0, float(b.get("v") or 0.0))
+        bk = int(ts_raw // b_sec) * b_sec
+        cur = buckets.get(bk)
+        if cur is None:
+            buckets[bk] = {
+                "ts": float(bk),
+                "o": op,
+                "h": hi,
+                "l": lo,
+                "c": cl,
+                "v": vl,
+                "is_tape": is_t,
+            }
+        else:
+            if cur["is_tape"] and not is_t:
+                cur["o"] = op
+                cur["h"] = hi
+                cur["l"] = lo
+                cur["c"] = cl
+                cur["v"] = vl
+                cur["is_tape"] = False
+            elif not is_t or cur["is_tape"]:
+                if hi > cur["h"]:
+                    cur["h"] = hi
+                if lo < cur["l"]:
+                    cur["l"] = lo
+                cur["c"] = cl
+                if not is_t:
+                    cur["v"] += vl
+                cur["is_tape"] = bool(cur["is_tape"] and is_t)
+    return [buckets[k] for k in sorted(buckets.keys())]
+
+
+def _fetch_yahoo_hist_prefix(sym_u: str, tf_l: str, tf_sec: int, yh_iv: str) -> tuple[list[dict], str]:
+    """Fetch deep multi-year historical OHLCV prefix (cached 30m) from Yahoo Finance."""
+    hk = f"{sym_u}|{tf_l}"
+    now_t = time.time()
+    with LOCK:
+        hit = HIST_CACHE.get(hk)
+    if hit and (now_t - hit[0]) < HIST_CACHE_TTL:
+        return hit[1], hit[2]
+
+    under, _ = ALIASES.get(sym_u, (sym_u, None))
+    if tf_l == "d1":
+        if sym_u in ("USTEC", "NQ", "NAS100"):
+            yh_sym = "^NDX"
+        elif sym_u in ("US500", "ES", "SPX", "SPXW"):
+            yh_sym = "^GSPC"
+        elif sym_u in ("XAUUSD", "XAU", "GOLD", "GC"):
+            yh_sym = "GC=F"
+        else:
+            yh_sym = under
+    else:
+        if sym_u in ("USTEC", "NQ", "NAS100"):
+            yh_sym = "NQ=F"
+        elif sym_u in ("US500", "ES", "SPX", "SPXW"):
+            yh_sym = "ES=F"
+        elif sym_u in ("XAUUSD", "XAU", "GOLD", "GC"):
+            yh_sym = "GC=F"
+        else:
+            yh_sym = under
+
+    if tf_l == "d1":
+        p1 = int(dt.datetime(2006, 1, 1, tzinfo=dt.timezone.utc).timestamp())
+        p2 = int(now_t)
+        q_str = f"interval=1d&period1={p1}&period2={p2}"
+    elif tf_l in ("h4", "h1"):
+        q_str = "interval=60m&range=730d"
+    elif tf_l in ("m30", "m15", "m5"):
+        q_str = f"interval={yh_iv}&range=60d"
+    else:
+        q_str = "interval=1m&range=7d"
+
+    tmp: list[dict] = []
+    try:
+        cookie_hdr, _ = get_yahoo_session()
+        enc = urllib.parse.quote(yh_sym, safe="")
+        url = f"https://query2.finance.yahoo.com/v8/finance/chart/{enc}?{q_str}"
+        data = _yahoo_get_json(url, cookie_hdr, timeout=10)
+        res = data["chart"]["result"][0]
+        ts_list = res.get("timestamp") or []
+        q0 = (res.get("indicators") or {}).get("quote", [{}])[0]
+        opens = q0.get("open") or []
+        highs = q0.get("high") or []
+        lows = q0.get("low") or []
+        closes = q0.get("close") or []
+        vols = q0.get("volume") or []
+        for idx, (t, op, hi, lo, cl) in enumerate(zip(ts_list, opens, highs, lows, closes)):
+            if cl is None or float(cl) <= 0:
+                continue
+            cl_f = float(cl)
+            op_f = float(op) if op is not None and float(op) > 0 else cl_f
+            hi_f = float(hi) if hi is not None and float(hi) > 0 else max(op_f, cl_f)
+            lo_f = float(lo) if lo is not None and float(lo) > 0 else min(op_f, cl_f)
+            hi_f = max(hi_f, op_f, cl_f)
+            lo_f = min(lo_f, op_f, cl_f)
+            vl_f = float(vols[idx]) if idx < len(vols) and vols[idx] is not None and float(vols[idx]) > 0 else 0.0
+            ts_f = float(int(float(t) // 86400) * 86400) if tf_l == "d1" else float(t)
+            tmp.append({"ts": ts_f, "o": op_f, "h": hi_f, "l": lo_f, "c": cl_f, "v": vl_f})
+        if tf_l in ("m3", "h4") and tmp:
+            tmp = _aggregate_ohlcv(tmp, tf_sec)
+        tmp = _sanitize_bars(tmp, tf_sec, tf_l)
+        # Keep payloads snappy while preserving full multi-year D1 & 2Y H4/H1 lookback!
+        cap = {"d1": 6000, "h4": 4500, "h1": 5500, "m30": 2600, "m15": 4600, "m5": 4500, "m3": 3000, "m1": 3600}.get(tf_l, 4500)
+        if len(tmp) > cap:
+            tmp = tmp[-cap:]
+    except Exception:
+        # Preserve previous good history cache on transient Yahoo timeout instead of poisoning with []!
+        if hit and hit[1]:
+            return hit[1], hit[2]
+        tmp = []
+
+    if tmp:
+        with LOCK:
+            HIST_CACHE[hk] = (now_t, tmp, yh_sym)
+            if len(HIST_CACHE) > 24:
+                for ok in sorted(HIST_CACHE, key=lambda k: HIST_CACHE[k][0])[:-24]:
+                    HIST_CACHE.pop(ok, None)
+    elif hit and hit[1]:
+        return hit[1], hit[2]
+    return tmp, yh_sym
+
+
+def _median_ratio(pairs: list[tuple[float, float]]) -> float:
+    rats = [a / b for (a, b) in pairs if a > 0 and b > 0]
+    if not rats:
+        return 1.0
+    rats.sort()
+    return rats[len(rats) // 2]
+
+
+def _extract_yh_sub_bars(data: dict | None) -> list[tuple[int, float, float, float, float, float]]:
+    if not data:
+        return []
+    try:
+        res = data["chart"]["result"][0]
+        ts_l = res.get("timestamp") or []
+        q0 = (res.get("indicators") or {}).get("quote", [{}])[0]
+        opens = q0.get("open") or []
+        highs = q0.get("high") or []
+        lows = q0.get("low") or []
+        closes = q0.get("close") or []
+        vols = q0.get("volume") or []
+        out: list[tuple[int, float, float, float, float, float]] = []
+        for idx, (t, op, hi, lo, cl) in enumerate(zip(ts_l, opens, highs, lows, closes)):
+            if cl is None or float(cl) <= 0:
+                continue
+            cf = float(cl)
+            of = float(op) if op is not None and float(op) > 0 else cf
+            hf = max(float(hi) if hi is not None and float(hi) > 0 else cf, of, cf)
+            lf = min(float(lo) if lo is not None and float(lo) > 0 else cf, of, cf)
+            vf = float(vols[idx]) if idx < len(vols) and vols[idx] is not None and float(vols[idx]) > 0 else 0.0
+            out.append((int(float(t)), of, hf, lf, cf, vf))
+        return out
+    except Exception:
+        return []
+
+
+def _enrich_bars_with_tradfi_subbars(sym_u: str, tf_l: str, tf_sec: int, bars: list[dict], tail_only: bool) -> tuple[list[dict], str]:
+    """Attach 100% pure traditional-market real volume & sub-bar VWAP/buy-sell orderflow onto EVERY candle (zero crypto!)."""
+    if not bars or sym_u in ("BTC", "ETH"):
+        return bars, ""
+    b_sec = 86400 if tf_l == "d1" else max(60, tf_sec)
+    spec = TRADFI_TV_SPEC.get(sym_u)
+    tv_sym, ext_sess, _, unit_lbl = spec if spec else (f"NASDAQ:{sym_u}", True, sym_u, "shares")
+    tv_iv = TF_TO_TV_IV.get(tf_l, "5")
+    ttl_main = 3.0 if tail_only else (15.0 if tf_l in ("m1", "m3", "m5") else 45.0)
+    ttl_1m = 4.0 if tail_only else 25.0
+
+    # Primary CME/COMEX/CBOE/SIP Yahoo ticker for authoritative exchange volume
+    if sym_u in ("USTEC", "NAS100", "NQ"):
+        yh_vol_sym = "NQ=F"
+        of_sym_lbl = "CME:NQ=F"
+    elif sym_u in ("US500", "ES"):
+        yh_vol_sym = "ES=F"
+        of_sym_lbl = "CME:ES=F"
+    elif sym_u in ("GOLD", "GC"):
+        yh_vol_sym = "GC=F"
+        of_sym_lbl = "COMEX:GC=F"
+    elif sym_u in ("SPX", "SPXW"):
+        yh_vol_sym = "^SPX"
+        of_sym_lbl = "CBOE:SPX"
+    elif sym_u in ("XAUUSD", "XAU", "XAGUSD", "XAG"):
+        yh_vol_sym = ""
+        of_sym_lbl = tv_sym
+    else:
+        yh_vol_sym, _ = ALIASES.get(sym_u, (sym_u, None))
+        of_sym_lbl = tv_sym
+
+    # Batch TradingView real institutional main + 1m series onto ONE WebSocket connection
+    tv_reqs: list[tuple[str, str, int, bool, float]] = []
+    if spec:
+        n_main = 120 if tail_only else (2000 if tf_l in ("m5", "d1") else 1200)
+        tv_reqs.append((tv_sym, tv_iv, n_main, ext_sess, ttl_main))
+        if tf_l in ("m3", "m5", "m15", "m30", "h1"):
+            tv_reqs.append((tv_sym, "1", 120 if tail_only else 1200, ext_sess, ttl_1m))
+    tv_data = _fetch_tv_bars_batch(tv_reqs, timeout_s=4.5) if tv_reqs else {}
+    tv_main = tv_data.get((tv_sym, tv_iv, ext_sess)) or []
+    tv_1m = tv_data.get((tv_sym, "1", ext_sess)) or []
+
+    # Fetch Yahoo exchange sub-bars (real CME NQ=F/ES=F/GC=F contracts or consolidated SIP shares)
+    yh_main: list[tuple[int, float, float, float, float, float]] = []
+    yh_sub: list[tuple[int, float, float, float, float, float]] = []
+    if yh_vol_sym:
+        try:
+            cookie_hdr, _ = get_yahoo_session()
+            if tf_l in ("m1", "m3", "m5"):
+                q_sub = "interval=1m&range=1d&includePrePost=true" if tail_only else "interval=1m&range=5d&includePrePost=true"
+                yh_sub = _extract_yh_sub_bars(_yh_fetch_sub(yh_vol_sym, q_sub, cookie_hdr, 8.0 if tail_only else 35.0, 8.0))
+                if tf_l == "m1":
+                    yh_main = yh_sub
+            elif tf_l in ("m15", "m30", "h1"):
+                q_sub = "interval=5m&range=5d&includePrePost=true" if tail_only else "interval=1m&range=5d&includePrePost=true"
+                yh_sub = _extract_yh_sub_bars(_yh_fetch_sub(yh_vol_sym, q_sub, cookie_hdr, 20.0 if tail_only else 45.0, 8.0))
+                if not tail_only:
+                    yh_main = _extract_yh_sub_bars(_yh_fetch_sub(yh_vol_sym, "interval=15m&range=60d&includePrePost=true", cookie_hdr, 300.0, 9.0))
+            elif tf_l == "h4":
+                yh_sub = _extract_yh_sub_bars(_yh_fetch_sub(yh_vol_sym, "interval=1h&range=730d&includePrePost=true", cookie_hdr, 900.0, 12.0))
+            else:
+                yh_sub = _extract_yh_sub_bars(_yh_fetch_sub(yh_vol_sym, "interval=1h&range=730d&includePrePost=true", cookie_hdr, 900.0, 12.0))
+        except Exception:
+            pass
+
+    # Build volume-by-bucket dictionaries and compute CME-vs-OANDA scaling ratio when bridging 10m CME delay
+    def _bucket_rows(rows_in: list[tuple[int, float, float, float, float, float]]) -> dict[int, list[tuple[int, float, float, float, float, float]]]:
+        mp: dict[int, list[tuple[int, float, float, float, float, float]]] = {}
+        for r in rows_in:
+            if r[5] > 0:
+                mp.setdefault((r[0] // b_sec) * b_sec, []).append(r)
+        return mp
+
+    tv_main_bk: dict[int, tuple[int, float, float, float, float, float]] = {}
+    for r in tv_main:
+        if r[5] > 0:
+            tv_main_bk[(r[0] // b_sec) * b_sec] = r
+    yh_main_bk: dict[int, tuple[int, float, float, float, float, float]] = {}
+    for r in yh_main:
+        if r[5] > 0:
+            yh_main_bk[(r[0] // b_sec) * b_sec] = r
+
+    tv_1m_by_bk = _bucket_rows(tv_1m)
+    yh_sub_by_bk = _bucket_rows(yh_sub)
+
+    # Scale OANDA bridge ticks to real CME contracts on overlapping buckets for NQ=F / ES=F / GC=F
+    bridge_scale = 1.0
+    if sym_u in ("USTEC", "NAS100", "NQ", "US500", "ES", "GOLD", "GC"):
+        ov_pairs: list[tuple[float, float]] = []
+        all_bks = sorted(set(yh_sub_by_bk) & set(tv_main_bk))[-30:]
+        for bk in all_bks:
+            yv = sum(x[5] for x in yh_sub_by_bk[bk])
+            ov = tv_main_bk[bk][5]
+            if yv > 0 and ov > 0:
+                ov_pairs.append((yv, ov))
+        if not ov_pairs:
+            for bk in sorted(set(yh_sub_by_bk) & set(tv_1m_by_bk))[-30:]:
+                yv = sum(x[5] for x in yh_sub_by_bk[bk])
+                ov = sum(x[5] for x in tv_1m_by_bk[bk])
+                if yv > 0 and ov > 0:
+                    ov_pairs.append((yv, ov))
+        if ov_pairs:
+            bridge_scale = _median_ratio(ov_pairs)
+
+    prev_c = 0.0
+    enriched = 0
+    for b in bars:
+        bk = (int(float(b.get("ts") or 0.0)) // b_sec) * b_sec
+        bh = float(b.get("h") or 0.0)
+        bl = float(b.get("l") or 0.0)
+        bo = float(b.get("o") or 0.0)
+        bc = float(b.get("c") or 0.0)
+        b_rng = bh - bl
+
+        # Priority 1: Real exchange sub-bars (CME 1m / SIP 1m / OANDA 1m)
+        sub_list = yh_sub_by_bk.get(bk)
+        sub_scale = 1.0
+        used_tv_sub = False
+        if not sub_list and tv_1m_by_bk.get(bk):
+            sub_list = tv_1m_by_bk[bk]
+            sub_scale = bridge_scale if sym_u in ("USTEC", "NAS100", "NQ", "US500", "ES", "GOLD", "GC") else 1.0
+            used_tv_sub = True
+
+        # Ensure candle volume b["v"] is real non-zero whenever CME / OANDA / Cboe BZX has real volume
+        cur_v = 0.0 if b.get("is_tape") else max(0.0, float(b.get("v") or 0.0))
+        if cur_v <= 0:
+            if sub_list:
+                cur_v = sum(x[5] for x in sub_list) * sub_scale
+            elif bk in tv_main_bk:
+                tv_sc = bridge_scale if sym_u in ("USTEC", "NAS100", "NQ", "US500", "ES", "GOLD", "GC") else 1.0
+                cur_v = tv_main_bk[bk][5] * tv_sc
+            elif bk in yh_main_bk:
+                cur_v = yh_main_bk[bk][5]
+            if cur_v > 0:
+                b.pop("is_tape", None)
+                b["v"] = round(cur_v, 2)
+        elif sym_u in ("USTEC", "NAS100", "NQ", "US500", "ES", "GOLD", "GC") and sub_list and not used_tv_sub:
+            # Prefer real CME traded contract count over broker tickVolume for index/gold futures display
+            cme_v = sum(x[5] for x in sub_list)
+            if cme_v > 0:
+                cur_v = cme_v
+
+        if sub_list:
+            tot_v = 0.0
+            buy_v = 0.0
+            pv_sum = 0.0
+            s_lo = min(x[3] for x in sub_list)
+            s_hi = max(x[2] for x in sub_list)
+            p_c = 0.0
+            for _, so, sh, sl, sc, sv in sub_list:
+                if sv <= 0:
+                    continue
+                sv_s = sv * sub_scale
+                bf = _ohlc_tick_path_buy_frac(so, sh, sl, sc, p_c)
+                p_c = sc
+                tot_v += sv_s
+                buy_v += sv_s * bf
+                pv_sum += sv_s * ((sh + sl + sc) / 3.0)
+            if tot_v > 0:
+                sub_vwap = pv_sum / tot_v
+                if (s_hi - s_lo) > 1e-9 and b_rng > 1e-9:
+                    frac = max(0.0, min(1.0, (sub_vwap - s_lo) / (s_hi - s_lo)))
+                    vw_px = bl + frac * b_rng
+                else:
+                    vw_px = (bh + bl + bc) / 3.0
+                b["of_v"] = round(tot_v, 2)
+                b["of_tbv"] = round(min(tot_v, max(0.0, buy_v)), 2)
+                b["of_vwap"] = round(max(bl, min(bh, vw_px)), 4)
+                b["of_sym"] = tv_sym if used_tv_sub else of_sym_lbl
+                b["of_unit"] = unit_lbl
+                enriched += 1
+                prev_c = bc
+                continue
+
+        # Priority 2: TV main bar (OANDA:XAUUSD, Cboe BZX extended hours, SP:SPX) or bar's own real volume
+        eff_v = cur_v
+        src_row = tv_main_bk.get(bk) if (eff_v <= 0 or sym_u in ("XAUUSD", "XAU", "XAGUSD", "XAG")) else None
+        if src_row and src_row[5] > 0:
+            _, so, sh, sl, sc, sv = src_row
+            tv_sc = bridge_scale if sym_u in ("USTEC", "NAS100", "NQ", "US500", "ES", "GOLD", "GC") else 1.0
+            eff_v = sv * tv_sc
+            bf = _ohlc_tick_path_buy_frac(so, sh, sl, sc, prev_c)
+            if b.get("is_tape"):
+                b.pop("is_tape", None)
+                b["v"] = round(eff_v, 2)
+            vw_px = ((bh + bl + bc) / 3.0)
+            b["of_v"] = round(eff_v, 2)
+            b["of_tbv"] = round(min(eff_v, max(0.0, eff_v * bf)), 2)
+            b["of_vwap"] = round(max(bl, min(bh, vw_px)), 4)
+            b["of_sym"] = tv_sym
+            b["of_unit"] = unit_lbl
+            enriched += 1
+        elif eff_v > 0:
+            bf = _ohlc_tick_path_buy_frac(bo, bh, bl, bc, prev_c)
+            vw_px = (bh + bl + bc) / 3.0
+            b["of_v"] = round(eff_v, 2)
+            b["of_tbv"] = round(min(eff_v, max(0.0, eff_v * bf)), 2)
+            b["of_vwap"] = round(max(bl, min(bh, vw_px)), 4)
+            b["of_sym"] = of_sym_lbl
+            b["of_unit"] = unit_lbl
+            enriched += 1
+        prev_c = bc
+
+    # Priority 0 (HIGHEST PRECISION): Overlay real millisecond Dukascopy Jetta ECN Bid/Ask ticks onto recent candles!
+    duka_sym_used = ""
+    if sym_u in DUKA_JETTA_MAP and tf_l in ("m1", "m3", "m5", "m15", "m30", "h1"):
+        last_bar_ts = int(float(bars[-1].get("ts") or 0.0)) if bars else None
+        n_hr = 2 if tail_only else (4 if tf_l in ("m1", "m3", "m5") else 6)
+        duka_sym_used, duka_ticks = _fetch_duka_jetta_recent_ticks(sym_u, ref_end_ts=last_bar_ts, n_hours=n_hr, max_probe_back=12)
+        if duka_ticks:
+            d_aggs, d_fp = _aggregate_duka_ticks(duka_ticks, b_sec)
+            tick_ov = 0
+            for b in bars:
+                bk = (int(float(b.get("ts") or 0.0)) // b_sec) * b_sec
+                sl = d_aggs.get(bk)
+                if not sl or sl["ticks"] < 2:
+                    continue
+                bh = float(b.get("h") or 0.0)
+                bl = float(b.get("l") or 0.0)
+                b_rng = bh - bl
+                buy_frac = max(0.02, min(0.98, sl["buy"] / max(sl["tot"], 1e-9)))
+                # Keep real exchange volume (CME contracts / SIP shares / broker ticks) while replacing buy/sell ratio & VWAP with TRUE ECN ticks!
+                base_v = float(b.get("of_v") or 0.0)
+                if base_v <= 0:
+                    base_v = 0.0 if b.get("is_tape") else float(b.get("v") or 0.0)
+                if base_v <= 0:
+                    base_v = float(sl["ticks"])
+                    b.pop("is_tape", None)
+                    b["v"] = round(base_v, 2)
+                s_lo = sl["lo"]
+                s_hi = sl["hi"]
+                t_vwap = sl["pv"] / max(sl["tot"], 1e-9)
+                if (s_hi - s_lo) > 1e-9 and b_rng > 1e-9:
+                    frac = max(0.0, min(1.0, (t_vwap - s_lo) / (s_hi - s_lo)))
+                    vw_px = bl + frac * b_rng
+                else:
+                    vw_px = (bh + bl + float(b.get("c") or 0.0)) / 3.0
+                b["of_v"] = round(base_v, 2)
+                b["of_tbv"] = round(min(base_v, max(0.0, base_v * buy_frac)), 2)
+                b["of_vwap"] = round(max(bl, min(bh, vw_px)), 4)
+                b["of_sym"] = f"ECN:{duka_sym_used}"
+                b["of_unit"] = unit_lbl
+                b["of_ticks"] = int(sl["ticks"])
+                tick_ov += 1
+            if tick_ov > 0:
+                enriched += tick_ov
+
+    if enriched > 0:
+        sfx = f" · ECN:{duka_sym_used}" if duka_sym_used else ""
+        return bars, f" · OF:{of_sym_lbl}{sfx}"
+    return bars, ""
+
+
+def fetch_superchart_candles(symbol: str, tf: str = "m5", tail_only: bool = False) -> dict:
+    """Fetch multi-year historical OHLCV + 0s-lag live tail for GEX SuperChart (all assets)."""
+    sym_u = symbol.upper().replace("/", "").strip()
+    tf_l = tf.lower().strip()
+    if tf_l not in TF_SPEC:
+        tf_l = "m5"
+    tf_sec, bn_iv, yh_iv, yh_rng, ttl = TF_SPEC[tf_l]
+    ck = f"{sym_u}|{tf_l}|{'tail' if tail_only else 'full'}"
+    now_t = time.time()
+    with LOCK:
+        hit = CANDLE_CACHE.get(ck)
+    if hit and (now_t - hit[0]) < ttl:
+        return hit[1]
+
+    bars: list[dict] = []
+    src_lbl = ""
+    feed_id = ""
+
+    # Determine live Spot reference for basis-aligned aliases (XAUUSD, SPX intraday)
+    live_spot = 0.0
+    with LOCK:
+        tc = LIVE_TICK_CACHE.get(sym_u)
+        if tc and tc.get("tick"):
+            live_spot = float(tc["tick"].get("spot") or 0.0)
+        if live_spot <= 0:
+            rc = RADAR_CACHE.get(sym_u)
+            if rc:
+                live_spot = float(rc.get("spot") or 0.0)
+
+    if sym_u in ("BTC", "ETH"):
+        if tail_only:
+            try:
+                raw = eng.fetch_json(f"https://data-api.binance.vision/api/v3/klines?symbol={sym_u}USDT&interval={bn_iv}&limit=30", timeout=8)
+            except Exception:
+                if hit and hit[1]:
+                    return {**hit[1], "stale": True}
+                raise
+            for row in raw:
+                cl = float(row[4])
+                if cl > 0:
+                    bars.append({
+                        "ts": float(row[0]) / 1000.0,
+                        "o": round(float(row[1]), 2), "h": round(float(row[2]), 2), "l": round(float(row[3]), 2), "c": round(cl, 2),
+                        "v": round(float(row[5]), 4),
+                        "tbv": round(float(row[9]), 4) if len(row) > 9 else 0.0,
+                        "qv": round(float(row[7]), 2) if len(row) > 7 else 0.0,
+                        "tbqv": round(float(row[10]), 2) if len(row) > 10 else 0.0,
+                        "tr": int(row[8]) if len(row) > 8 else 0,
+                    })
+            src_lbl = f"Binance Vision {sym_u}USDT ({tf_l.upper()}, live tail)"
+            feed_id = f"binance:{sym_u}USDT"
+        else:
+            # Paginate backwards on D1/H4/H1 for multi-year real crypto OHLCV history (back to ~2018-2020!)
+            pages = 3 if tf_l == "d1" else (2 if tf_l in ("h4", "h1") else 1)
+            all_rows: dict[float, dict] = {}
+            end_ms: int | None = None
+            for _ in range(pages):
+                u = f"https://data-api.binance.vision/api/v3/klines?symbol={sym_u}USDT&interval={bn_iv}&limit=1000"
+                if end_ms is not None:
+                    u += f"&endTime={end_ms}"
+                try:
+                    raw = eng.fetch_json(u, timeout=10)
+                except Exception:
+                    break
+                if not raw:
+                    break
+                for row in raw:
+                    ts = float(row[0]) / 1000.0
+                    cl = float(row[4])
+                    if cl > 0:
+                        all_rows[ts] = {
+                            "ts": ts,
+                            "o": round(float(row[1]), 2), "h": round(float(row[2]), 2), "l": round(float(row[3]), 2), "c": round(cl, 2),
+                            "v": round(float(row[5]), 4),
+                            "tbv": round(float(row[9]), 4) if len(row) > 9 else 0.0,
+                            "qv": round(float(row[7]), 2) if len(row) > 7 else 0.0,
+                            "tbqv": round(float(row[10]), 2) if len(row) > 10 else 0.0,
+                            "tr": int(row[8]) if len(row) > 8 else 0,
+                        }
+                first_ms = int(raw[0][0])
+                if len(raw) < 1000:
+                    break
+                end_ms = first_ms - 1
+            bars = [all_rows[k] for k in sorted(all_rows.keys())]
+            y0 = dt.datetime.fromtimestamp(bars[0]["ts"], dt.timezone.utc).year if bars else ""
+            y1 = dt.datetime.fromtimestamp(bars[-1]["ts"], dt.timezone.utc).year if bars else dt.datetime.now(dt.timezone.utc).year
+            src_lbl = f"Binance Vision {sym_u}USDT ({tf_l.upper()}, {y0}-{y1} real OHLCV)"
+            feed_id = f"binance:{sym_u}USDT"
+    elif sym_u in BIQUOTE_MAP or sym_u in ("SPX", "SPXW"):
+        # Direct OANDA v20 candles upgrade when OANDA_API_KEY is configured!
+        oa_inst = OANDA_MAP.get("US500" if sym_u in ("SPX", "SPXW") else sym_u)
+        if oa_inst and FEEDS.get("oanda_api_key"):
+            oa_bars = fetch_oanda_candles(oa_inst, tf_l, count=40 if tail_only else 1000)
+            if len(oa_bars) >= 5:
+                basis = 0.0
+                b_tag = ""
+                if sym_u in ("SPX", "SPXW"):
+                    if live_spot <= 0:
+                        qs_s = fetch_yahoo_quotes(["^SPX"])
+                        live_spot = float((qs_s.get("^SPX") or {}).get("regularMarketPrice") or 0.0)
+                    if live_spot > 0 and oa_bars[-1]["c"] > 0 and abs(live_spot - oa_bars[-1]["c"]) / oa_bars[-1]["c"] < 0.04:
+                        basis = live_spot - oa_bars[-1]["c"]
+                        b_tag = " (basis->^SPX)"
+                norm_oa = [
+                    {
+                        "ts": float(int((b["ts"] + 14400) // 86400) * 86400) if tf_l == "d1" else float(b["ts"]),
+                        "o": round(b["o"] + basis, 4),
+                        "h": round(b["h"] + basis, 4),
+                        "l": round(b["l"] + basis, 4),
+                        "c": round(b["c"] + basis, 4),
+                        "v": b["v"],
+                    }
+                    for b in oa_bars
+                ]
+                norm_oa = _sanitize_bars(norm_oa, tf_sec, tf_l)
+                norm_oa, of_tag_oa = _enrich_bars_with_tradfi_subbars(sym_u, tf_l, tf_sec, norm_oa, tail_only=tail_only)
+                out = {
+                    "symbol": sym_u,
+                    "tf": tf_l,
+                    "tf_sec": tf_sec,
+                    "source": f"OANDA v20 {oa_inst}{b_tag} ({tf_l.upper()}, direct {FEEDS.get('oanda_env', 'practice')}){of_tag_oa}",
+                    "feed_id": f"oanda:{oa_inst}",
+                    "bars": norm_oa,
+                    "updated": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+                }
+                with LOCK:
+                    CANDLE_CACHE[ck] = (now_t, out)
+                return out
+        bq_sym = "US500" if sym_u in ("SPX", "SPXW") else BIQUOTE_MAP[sym_u]
+        if tail_only:
+            bq_bars = fetch_biquote_bars(bq_sym, iv=tf_l, limit=40)
+            hist_bars, yh_sym = [], ""
+        else:
+            # Fetch live Biquote window and multi-year Yahoo history concurrently!
+            with ThreadPoolExecutor(max_workers=2) as ex_c:
+                f_bq = ex_c.submit(fetch_biquote_bars, bq_sym, tf_l, 500)
+                f_yh = ex_c.submit(_fetch_yahoo_hist_prefix, sym_u, tf_l, tf_sec, yh_iv)
+                bq_bars = f_bq.result()
+                hist_bars, yh_sym = f_yh.result()
+        # Skip stale Biquote stock bars (e.g., NVDA frozen before close) when Yahoo history is >900s fresher!
+        bq_is_stale_stock = (
+            len(bq_bars) >= 5
+            and (not tail_only)
+            and sym_u not in ("USTEC", "NQ", "NAS100", "US500", "ES", "SPX", "SPXW", "XAUUSD", "XAU")
+            and bool(hist_bars)
+            and float(hist_bars[-1]["ts"]) > float(bq_bars[-1]["ts"]) + 900.0
+        )
+        if len(bq_bars) >= 5 and not bq_is_stale_stock:
+            basis = 0.0
+            basis_tag = ""
+            if sym_u in ("SPX", "SPXW"):
+                with LOCK:
+                    bc = _SPX_BASIS_CACHE.get(sym_u)
+                if tail_only and bc and (now_t - bc[0]) < 120.0:
+                    basis = bc[1]
+                    basis_tag = " (basis->^SPX)"
+                else:
+                    if live_spot <= 0:
+                        qs_s = fetch_yahoo_quotes(["^SPX"])
+                        live_spot = float((qs_s.get("^SPX") or {}).get("regularMarketPrice") or 0.0)
+                    if live_spot > 0 and bq_bars[-1]["c"] > 0 and abs(live_spot - bq_bars[-1]["c"]) / bq_bars[-1]["c"] < 0.04:
+                        basis = live_spot - bq_bars[-1]["c"]
+                        basis_tag = " (basis->^SPX)"
+                        with LOCK:
+                            _SPX_BASIS_CACHE[sym_u] = (now_t, basis)
+            bq_norm = [
+                {
+                    "ts": float(int((b["ts"] + 14400) // 86400) * 86400) if tf_l == "d1" else float(b["ts"]),
+                    "o": b["o"] + basis,
+                    "h": b["h"] + basis,
+                    "l": b["l"] + basis,
+                    "c": b["c"] + basis,
+                    "v": b["v"],
+                }
+                for b in bq_bars
+            ]
+            if tail_only:
+                bars = _sanitize_bars(bq_norm, tf_sec, tf_l, tail_limit=30)
+                last_str = dt.datetime.fromtimestamp(bars[-1]["ts"], dt.timezone.utc).strftime("%H:%M UTC")
+                src_lbl = f"Biquote {bq_sym}{basis_tag} ({tf_l.upper()}, live · {last_str})"
+                feed_id = f"biquote:{bq_sym}"
+            else:
+                # Stitch multi-year Yahoo historical prefix seamlessly behind live Biquote window!
+                prefix: list[dict] = []
+                if hist_bars:
+                    cut_ts = bq_norm[0]["ts"]
+                    older = [b for b in hist_bars if b["ts"] < cut_ts]
+                    if older:
+                        ov = min(hist_bars, key=lambda b: abs(b["ts"] - cut_ts))
+                        h_rat = 1.0
+                        if abs(ov["ts"] - cut_ts) <= max(tf_sec * 12, 172800) and ov["c"] > 0:
+                            r_cand = bq_norm[0]["c"] / ov["c"]
+                            if 0.96 <= r_cand <= 1.04:
+                                h_rat = r_cand
+                        prefix = [
+                            {"ts": b["ts"], "o": b["o"] * h_rat, "h": b["h"] * h_rat, "l": b["l"] * h_rat, "c": b["c"] * h_rat, "v": b["v"]}
+                            for b in older
+                        ]
+                combined = prefix + bq_norm
+                bars = _sanitize_bars(combined, tf_sec, tf_l)
+                first_d = dt.datetime.fromtimestamp(bars[0]["ts"], dt.timezone.utc).strftime("%Y-%m")
+                last_str = dt.datetime.fromtimestamp(bars[-1]["ts"], dt.timezone.utc).strftime("%H:%M UTC")
+                hist_tag = f"Yahoo {yh_sym} ({first_d}→) + " if prefix else ""
+                src_lbl = f"{hist_tag}Biquote {bq_sym}{basis_tag} ({tf_l.upper()}, 0s-lag · {last_str})"
+                feed_id = f"biquote:{bq_sym}"
+    if not bars and sym_u not in ("BTC", "ETH"):
+        under, ref = ALIASES.get(sym_u, (sym_u, None))
+        candidates: list[tuple[str, bool]] = []
+        if sym_u in ("USTEC", "NQ", "NAS100"):
+            candidates.append(("NQ=F", False))
+        elif sym_u in ("US500", "ES"):
+            candidates.append(("ES=F", False))
+        elif sym_u in ("XAUUSD", "XAU"):
+            candidates.append(("GC=F", True))
+        elif sym_u in ("GOLD", "GC"):
+            candidates.append(("GC=F", False))
+        elif sym_u in ("SPX", "SPXW"):
+            if tf_l == "d1":
+                candidates.append(("^GSPC", False))
+            else:
+                candidates.append(("ES=F", True))
+                candidates.append(("^GSPC", False))
+        else:
+            candidates.append((under, False))
+
+        cookie_hdr, _ = get_yahoo_session()
+        for yh_sym, need_basis in candidates:
+            enc = urllib.parse.quote(yh_sym, safe="")
+            try:
+                url = f"https://query2.finance.yahoo.com/v8/finance/chart/{enc}?interval={yh_iv}&range={yh_rng}&includePrePost=true"
+                data = _yahoo_get_json(url, cookie_hdr, timeout=12)
+                res = data["chart"]["result"][0]
+                ts_list = res.get("timestamp") or []
+                q0 = (res.get("indicators") or {}).get("quote", [{}])[0]
+                opens = q0.get("open") or []
+                highs = q0.get("high") or []
+                lows = q0.get("low") or []
+                closes = q0.get("close") or []
+                vols = q0.get("volume") or []
+                tmp: list[dict] = []
+                for idx, (t, op, hi, lo, cl) in enumerate(zip(ts_list, opens, highs, lows, closes)):
+                    if cl is None or float(cl) <= 0:
+                        continue
+                    cl_f = float(cl)
+                    op_f = float(op) if op is not None and float(op) > 0 else cl_f
+                    hi_f = float(hi) if hi is not None and float(hi) > 0 else max(op_f, cl_f)
+                    lo_f = float(lo) if lo is not None and float(lo) > 0 else min(op_f, cl_f)
+                    vl_f = float(vols[idx]) if idx < len(vols) and vols[idx] is not None and float(vols[idx]) > 0 else 0.0
+                    tmp.append({
+                        "ts": float(t),
+                        "o": op_f,
+                        "h": hi_f,
+                        "l": lo_f,
+                        "c": cl_f,
+                        "v": vl_f,
+                    })
+                if len(tmp) < 10:
+                    continue
+                if tf_l in ("m3", "h4"):
+                    tmp = _aggregate_ohlcv(tmp, tf_sec)
+                if need_basis:
+                    if sym_u in ("XAUUSD", "XAU"):
+                        sq = fetch_oanda_spot("XAU_USD") or fetch_swissquote_xau() or fetch_gold_api_xau()
+                        if sq and sq[0] > 0:
+                            live_spot = float(sq[0])
+                    elif live_spot <= 0 and sym_u in ("SPX", "SPXW"):
+                        qs_s = fetch_yahoo_quotes(["^SPX"])
+                        live_spot = float((qs_s.get("^SPX") or {}).get("regularMarketPrice") or 0.0)
+                    if live_spot > 0 and tmp[-1]["c"] > 0:
+                        last_c = tmp[-1]["c"]
+                        diff_pct = abs(live_spot - last_c) / last_c
+                        if diff_pct < 0.04:
+                            basis = live_spot - last_c
+                            for b in tmp:
+                                b["o"] += basis
+                                b["h"] += basis
+                                b["l"] += basis
+                                b["c"] += basis
+                        elif 0.70 <= (live_spot / last_c) <= 1.30:
+                            rat = live_spot / last_c
+                            for b in tmp:
+                                b["o"] *= rat
+                                b["h"] *= rat
+                                b["l"] *= rat
+                                b["c"] *= rat
+                # Stitch real-time ETF bars (QQQ/SPY/GLD) to close 10-min free CME delay when fresher
+                rt_proxy = {"USTEC": "QQQ", "NQ": "QQQ", "NAS100": "QQQ", "US500": "SPY", "ES": "SPY", "SPX": "SPY", "SPXW": "SPY", "XAUUSD": "GLD", "XAU": "GLD"}.get(sym_u)
+                stitched_tag = ""
+                if rt_proxy and tf_l in ("m1", "m3", "m5", "m15", "m30") and tmp:
+                    try:
+                        p_iv = "1m" if tf_l in ("m1", "m3") else ("5m" if tf_l == "m5" else yh_iv)
+                        p_url = f"https://query2.finance.yahoo.com/v8/finance/chart/{rt_proxy}?interval={p_iv}&range=1d&includePrePost=true"
+                        p_data = _yahoo_get_json(p_url, cookie_hdr, timeout=6)
+                        p_res = p_data["chart"]["result"][0]
+                        p_ts = p_res.get("timestamp") or []
+                        p_q0 = (p_res.get("indicators") or {}).get("quote", [{}])[0]
+                        p_bars = []
+                        for idx_p, (tp, op, hi, lo, cl) in enumerate(zip(p_ts, p_q0.get("open") or [], p_q0.get("high") or [], p_q0.get("low") or [], p_q0.get("close") or [])):
+                            if cl is None or float(cl) <= 0:
+                                continue
+                            clf = float(cl)
+                            opf = float(op) if op is not None and float(op) > 0 else clf
+                            hif = float(hi) if hi is not None and float(hi) > 0 else max(opf, clf)
+                            lof = float(lo) if lo is not None and float(lo) > 0 else min(opf, clf)
+                            vlf = float((p_q0.get("volume") or [])[idx_p] or 0.0) if idx_p < len(p_q0.get("volume") or []) else 0.0
+                            p_bars.append({"ts": float(tp), "o": opf, "h": hif, "l": lof, "c": clf, "v": vlf})
+                        if p_bars and p_bars[-1]["ts"] > tmp[-1]["ts"] + 90:
+                            if tf_l in ("m3", "h4"):
+                                p_bars = _aggregate_ohlcv(p_bars, tf_sec)
+                            last_fut_ts = tmp[-1]["ts"]
+                            ov = min(p_bars, key=lambda b: abs(b["ts"] - last_fut_ts))
+                            if abs(ov["ts"] - last_fut_ts) <= max(tf_sec * 3, 900) and ov["c"] > 0:
+                                ratio = tmp[-1]["c"] / ov["c"]
+                                v_rat = (tmp[-1]["v"] / ov["v"]) if (tmp[-1]["v"] > 0 and ov["v"] > 0) else 1.0
+                                with LOCK:
+                                    LIVE_RT_RATIO[sym_u] = (ratio, time.time())
+                                fresher = [b for b in p_bars if b["ts"] > last_fut_ts]
+                                for b in fresher:
+                                    sv = round(b["v"] * v_rat, 2) if b["v"] > 0 else 0.0
+                                    row_f = {
+                                        "ts": b["ts"],
+                                        "o": b["o"] * ratio,
+                                        "h": b["h"] * ratio,
+                                        "l": b["l"] * ratio,
+                                        "c": b["c"] * ratio,
+                                        "v": sv,
+                                    }
+                                    if sv <= 0:
+                                        row_f["is_tape"] = True
+                                    tmp.append(row_f)
+                                if fresher:
+                                    stitched_tag = f" + {rt_proxy} RT"
+                    except Exception:
+                        pass
+
+                last_exch_ts = tmp[-1]["ts"] if tmp else 0.0
+                # Append or merge recorded 0s-delay quote-only live tape bars (flagged is_tape=True, v=0.0!)
+                with LOCK:
+                    tape_raw = [dict(x) for x in LIVE_OHLC_TAPE.get(sym_u, [])]
+                if tape_raw and tmp:
+                    tape_agg = _aggregate_ohlcv(tape_raw, tf_sec) if tf_sec > 60 else tape_raw
+                    ref_last_ts = tmp[-1]["ts"]
+                    ref_last_c = tmp[-1]["c"]
+                    merged_tape = False
+                    for b in tape_agg:
+                        if not (b["c"] > 0) or abs(b["c"] - ref_last_c) / max(ref_last_c, 1e-6) >= 0.03:
+                            continue
+                        if b["ts"] == ref_last_ts:
+                            tmp[-1]["h"] = max(tmp[-1]["h"], b["h"])
+                            tmp[-1]["l"] = min(tmp[-1]["l"], b["l"])
+                            tmp[-1]["c"] = b["c"]
+                            ref_last_c = b["c"]
+                            merged_tape = True
+                        elif b["ts"] > ref_last_ts:
+                            tmp.append({
+                                "ts": b["ts"],
+                                "o": b["o"],
+                                "h": b["h"],
+                                "l": b["l"],
+                                "c": b["c"],
+                                "v": 0.0,
+                                "is_tape": True,
+                            })
+                            ref_last_ts = b["ts"]
+                            ref_last_c = b["c"]
+                            merged_tape = True
+                    if merged_tape and not stitched_tag:
+                        stitched_tag = " + Quote Tape"
+
+                bars = [
+                    {
+                        "ts": b["ts"],
+                        "o": round(b["o"], 2),
+                        "h": round(b["h"], 2),
+                        "l": round(b["l"], 2),
+                        "c": round(b["c"], 2),
+                        "v": round(b["v"], 2),
+                        **({"is_tape": True} if b.get("is_tape") else {}),
+                    }
+                    for b in tmp[-1200:]
+                ]
+                cut_str = dt.datetime.fromtimestamp(last_exch_ts, dt.timezone.utc).strftime("%H:%M UTC") if last_exch_ts > 0 else ""
+                gap_warn = ""
+                if last_exch_ts > 0 and bars and bars[-1]["ts"] - last_exch_ts > max(tf_sec * 3, 900):
+                    gap_h = (bars[-1]["ts"] - last_exch_ts) / 3600.0
+                    gap_warn = f" · last exchange bar {cut_str} (gap {gap_h:.1f}h)"
+                elif cut_str:
+                    gap_warn = f" · last bar {cut_str}"
+                src_lbl = f"Yahoo {yh_sym}{stitched_tag}{' (basis->spot)' if need_basis else ''} ({tf_l.upper()}){gap_warn}"
+                feed_id = f"yahoo:{yh_sym}"
+                break
+            except Exception:
+                continue
+
+    if not bars:
+        if hit and hit[1]:
+            return {**hit[1], "stale": True}
+        raise RuntimeError(f"No historical OHLCV bars for {sym_u} ({tf_l})")
+
+    # Final canonical sanitization & strict tail_only limit so ALL paths guarantee zero badOHLC/misalign/dup/oversized tail!
+    bars = _sanitize_bars(bars, tf_sec, tf_l, tail_limit=30 if tail_only else 0)
+    if sym_u not in ("BTC", "ETH"):
+        bars, of_tag = _enrich_bars_with_tradfi_subbars(sym_u, tf_l, tf_sec, bars, tail_only=tail_only)
+        if of_tag:
+            src_lbl = f"{src_lbl}{of_tag}"
+    out = {
+        "symbol": sym_u,
+        "tf": tf_l,
+        "tf_sec": tf_sec,
+        "source": src_lbl,
+        "feed_id": feed_id,
+        "bars": bars,
+        "updated": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+    }
+    with LOCK:
+        CANDLE_CACHE[ck] = (now_t, out)
+        if len(CANDLE_CACHE) > 64:
+            for ok in sorted(CANDLE_CACHE, key=lambda k: CANDLE_CACHE[k][0])[:-64]:
+                CANDLE_CACHE.pop(ok, None)
+    return out
+
+
+def _bn_fetch_pages(sym_u: str, sub_iv: str, sub_sec: int, pages: int, ttl_s: float = 0.0, timeout_s: float = 9.0) -> list:
+    """Fetch paginated Binance klines with 5-bar overlap to prevent boundary gaps; cache coarse intervals by >= pages."""
+    ck = (f"BN:{sym_u}", sub_iv)
+    now_t = time.time()
+    if ttl_s > 0:
+        with LOCK:
+            hit = CVD_SUB_CACHE.get(ck)
+        if hit and (now_t - hit[0]) < ttl_s:
+            cached_pgs, cached_rows = hit[1]  # type: ignore[misc]
+            if cached_pgs >= pages:
+                return cached_rows
+    now_ms = int(now_t * 1000)
+    stride = 995 * sub_sec * 1000
+
+    def _one(p: int):
+        if p == 0:
+            return eng.fetch_json(f"https://data-api.binance.vision/api/v3/klines?symbol={sym_u}USDT&interval={sub_iv}&limit=1000", timeout=timeout_s)
+        end_ms = now_ms - p * stride
+        return eng.fetch_json(f"https://data-api.binance.vision/api/v3/klines?symbol={sym_u}USDT&interval={sub_iv}&limit=1000&endTime={end_ms}", timeout=timeout_s)
+
+    rows: list = []
+    if pages == 1:
+        try:
+            rows.extend(_one(0) or [])
+        except Exception:
+            pass
+    else:
+        with ThreadPoolExecutor(max_workers=min(6, pages)) as ex:
+            futs = [ex.submit(_one, p) for p in range(pages)]
+            for f in futs:
+                try:
+                    rows.extend(f.result() or [])
+                except Exception:
+                    pass
+    if rows and ttl_s > 0:
+        with LOCK:
+            CVD_SUB_CACHE[ck] = (now_t, (pages, rows))
+            if len(CVD_SUB_CACHE) > 32:
+                for ok in sorted(CVD_SUB_CACHE, key=lambda k: CVD_SUB_CACHE[k][0])[:-32]:
+                    CVD_SUB_CACHE.pop(ok, None)
+    return rows
+
+
+def _bn_accum_sub(rows: list, b_sec: int, keep_fp: bool = False) -> tuple[dict[int, list[float]], dict[int, list[float]]]:
+    """Accumulate real Binance sub-bars into exact [first_ts, run, hi, lo] excursions per bucket."""
+    seen: dict[int, list] = {}
+    for r in rows:
+        seen[int(r[0])] = r
+    sub_agg: dict[int, list[float]] = {}
+    fp_sub: dict[int, list[float]] = {}
+    for t_ms in sorted(seen):
+        r = seen[t_ms]
+        t_sec = int(t_ms // 1000)
+        bk_i = (t_sec // b_sec) * b_sec
+        v1 = float(r[5] or 0.0)
+        tbv1 = float(r[9] or 0.0) if len(r) > 9 else 0.0
+        d1 = 2.0 * tbv1 - v1
+        slot = sub_agg.get(bk_i)
+        if slot is None:
+            sub_agg[bk_i] = [float(t_sec), d1, max(0.0, d1), min(0.0, d1)]
+        else:
+            run = slot[1] + d1
+            slot[1] = run
+            if run > slot[2]:
+                slot[2] = run
+            if run < slot[3]:
+                slot[3] = run
+        if keep_fp and v1 > 0 and len(r) > 10:
+            hi1, lo1, cl1 = float(r[2] or 0.0), float(r[3] or 0.0), float(r[4] or 0.0)
+            qv1 = float(r[7] or 0.0)
+            tbqv1 = float(r[10] or 0.0)
+            tsqv1 = max(0.0, qv1 - tbqv1)
+            p1 = max(lo1, min(hi1, qv1 / v1)) if (lo1 > 0 and hi1 >= lo1 and qv1 > 0) else (hi1 + lo1 + cl1) / 3.0
+            abs1 = 2.0 * min(tbqv1, tsqv1)
+            fslot = fp_sub.get(bk_i)
+            if fslot is None:
+                fp_sub[bk_i] = [p1, abs1, p1, qv1, tbqv1, tsqv1]
+            else:
+                if abs1 > fslot[1]:
+                    fslot[0] = p1
+                    fslot[1] = abs1
+                if qv1 > fslot[3]:
+                    fslot[2] = p1
+                    fslot[3] = qv1
+                fslot[4] += tbqv1
+                fslot[5] += tsqv1
+    return sub_agg, fp_sub
+
+
+def _yh_fetch_sub(yh_sym: str, q_str: str, cookie_hdr: str, ttl_s: float = 0.0, timeout_s: float = 12.0) -> dict:
+    """Fetch Yahoo futures sub-bar chart JSON with optional caching for coarse multi-month ranges."""
+    ck = (f"YH:{yh_sym}", q_str)
+    now_t = time.time()
+    if ttl_s > 0:
+        with LOCK:
+            hit = CVD_SUB_CACHE.get(ck)
+        if hit and (now_t - hit[0]) < ttl_s:
+            return hit[1]  # type: ignore[return-value]
+    enc = urllib.parse.quote(yh_sym, safe="")
+    data = _yahoo_get_json(f"https://query2.finance.yahoo.com/v8/finance/chart/{enc}?{q_str}", cookie_hdr, timeout=timeout_s)
+    if data and ttl_s > 0:
+        with LOCK:
+            CVD_SUB_CACHE[ck] = (now_t, data)
+            if len(CVD_SUB_CACHE) > 32:
+                for ok in sorted(CVD_SUB_CACHE, key=lambda k: CVD_SUB_CACHE[k][0])[:-32]:
+                    CVD_SUB_CACHE.pop(ok, None)
+    return data
+
+
+def fetch_cvd_series(symbol: str, tf: str = "m5") -> dict:
+    """Multi-asset CVD delta series closest to real CBOE/CME/Exchange orderflow."""
+    sym_u = symbol.upper().replace("/", "").strip()
+    tf_l = tf.lower().strip()
+    if tf_l not in TF_SPEC:
+        tf_l = "m5"
+    tf_sec, bn_iv, _, _, _ = TF_SPEC[tf_l]
+    ck = (sym_u, tf_l)
+    now_t = time.time()
+    ttl = 10.0 if sym_u in ("BTC", "ETH") else 20.0
+    with LOCK:
+        hit = CVD_CACHE.get(ck)
+    if hit and (now_t - hit[0]) < ttl:
+        return hit[1]
+
+    deltas: dict[str, float] = {}
+    ohlc_off: dict[str, list[float]] = {}
+    fp_map: dict[str, list[float]] = {}
+    source_tag = ""
+    kind = "est"
+    paxg_info: dict | None = None
+
+    try:
+        if sym_u in ("BTC", "ETH"):
+            b_sec = 86400 if tf_l == "d1" else tf_sec
+            lim = 1000
+
+            # Layer real Binance sub-bars coarsest -> finest covering ALL 1000 candles on EVERY timeframe!
+            bn_layers_map: dict[str, list[tuple[str, int, int, float]]] = {
+                "m1":  [("1s", 1, 6, 0.0)],
+                "m3":  [("1m", 60, 3, 0.0), ("1s", 1, 3, 0.0)],
+                "m5":  [("1m", 60, 5, 0.0), ("1s", 1, 3, 0.0)],
+                "m15": [("5m", 300, 3, 180.0), ("1m", 60, 3, 0.0)],
+                "m30": [("15m", 900, 2, 300.0), ("5m", 300, 2, 180.0), ("1m", 60, 2, 0.0)],
+                "h1":  [("15m", 900, 4, 300.0), ("1m", 60, 2, 0.0)],
+                "h4":  [("1h", 3600, 4, 600.0), ("15m", 900, 1, 300.0), ("1m", 60, 1, 0.0)],
+                "d1":  [("4h", 14400, 6, 900.0), ("1h", 3600, 2, 300.0)],
+            }
+            sub_specs = bn_layers_map.get(tf_l, [("1m", 60, 5, 0.0)])
+
+            def _fetch_bn_main():
+                return eng.fetch_json(f"https://data-api.binance.vision/api/v3/klines?symbol={sym_u}USDT&interval={bn_iv}&limit={lim}", timeout=9)
+
+            def _fetch_bn_agg():
+                # Genuine tick-by-tick buyer/seller-initiated trades (isBuyerMaker) for real intra-second wicks & bin anchors!
+                return eng.fetch_json(f"https://data-api.binance.vision/api/v3/aggTrades?symbol={sym_u}USDT&limit=1000", timeout=6)
+
+            with ThreadPoolExecutor(max_workers=6) as ex:
+                f_main = ex.submit(_fetch_bn_main)
+                f_layers = [
+                    (iv, s_sec, ex.submit(_bn_fetch_pages, sym_u, iv, s_sec, pgs, ttl_l, 9.0))
+                    for (iv, s_sec, pgs, ttl_l) in sub_specs
+                ]
+                f_agg = ex.submit(_fetch_bn_agg) if tf_l in ("m1", "m3", "m5", "m15") else None
+                raw = f_main.result()
+                layer_rows: list[tuple[str, int, list]] = []
+                for iv, s_sec, fl in f_layers:
+                    try:
+                        layer_rows.append((iv, s_sec, fl.result() or []))
+                    except Exception:
+                        layer_rows.append((iv, s_sec, []))
+                agg_trades = []
+                if f_agg is not None:
+                    try:
+                        agg_trades = f_agg.result() or []
+                    except Exception:
+                        pass
+
+            for row in raw:
+                ts_f = float(row[0]) / 1000.0
+                bk = str(int(ts_f // b_sec) * b_sec)
+                v = float(row[5] or 0.0)
+                tbv = float(row[9] or 0.0) if len(row) > 9 else 0.0
+                dv = round(2.0 * tbv - v, 4)
+                deltas[bk] = dv
+                ohlc_off[bk] = [dv, round(max(0.0, dv), 4), round(min(0.0, dv), 4)]
+                # Baseline real exchange VWAP execution price & two-sided absorption from Binance quote USDT
+                if v > 0 and len(row) > 10:
+                    hi_b, lo_b = float(row[2] or 0.0), float(row[3] or 0.0)
+                    qv_b = float(row[7] or 0.0)
+                    tbqv_b = float(row[10] or 0.0)
+                    tsqv_b = max(0.0, qv_b - tbqv_b)
+                    vwap_b = max(lo_b, min(hi_b, qv_b / v)) if (lo_b > 0 and hi_b >= lo_b and qv_b > 0) else (hi_b + lo_b + float(row[4] or 0.0)) / 3.0
+                    abs_b = 2.0 * min(tbqv_b, tsqv_b)
+                    fp_map[bk] = [round(vwap_b, 2), round(abs_b, 2), round(vwap_b, 2), round(qv_b, 2), round(tbqv_b, 2), round(tsqv_b, 2), 1]
+
+            # Apply cached real 1s excursions first on m1/m3/m5 (both RAM live & disk-persisted exact 1m summaries!)
+            complete_sub_bks: set[int] = set()
+            if tf_l in ("m1", "m3", "m5"):
+                n_mins = b_sec // 60
+                with LOCK:
+                    min_snap = {ts_i: val for (s_k, ts_i), val in CVD_1S_MIN.items() if s_k == sym_u}
+                    hist_snap = {bk_i: val for (s_k, bs_k, bk_i), val in CVD_1S_HIST.items() if s_k == sym_u and bs_k == b_sec}
+                for bk_s in deltas:
+                    bk_i = int(bk_s)
+                    ed = deltas[bk_s]
+                    if n_mins == 1:
+                        mv = min_snap.get(bk_i)
+                        if mv is not None:
+                            ohlc_off[bk_s] = [ed, round(max(mv[0], 0.0, ed), 4), round(min(mv[1], 0.0, ed), 4)]
+                            complete_sub_bks.add(bk_i)
+                            continue
+                    elif n_mins in (3, 5):
+                        parts = [min_snap.get(bk_i + m * 60) for m in range(n_mins)]
+                        if all(p is not None for p in parts):
+                            run = 0.0
+                            hi_r = 0.0
+                            lo_r = 0.0
+                            for p in parts:
+                                if run + p[0] > hi_r:  # type: ignore[index]
+                                    hi_r = run + p[0]  # type: ignore[index]
+                                if run + p[1] < lo_r:  # type: ignore[index]
+                                    lo_r = run + p[1]  # type: ignore[index]
+                                run += p[2]  # type: ignore[index]
+                            ohlc_off[bk_s] = [ed, round(max(hi_r, 0.0, ed), 4), round(min(lo_r, 0.0, ed), 4)]
+                            complete_sub_bks.add(bk_i)
+                            continue
+                    hv = hist_snap.get(bk_i)
+                    if hv is not None:
+                        ohlc_off[bk_s] = [ed, round(max(hv[0], 0.0, ed), 4), round(min(hv[1], 0.0, ed), 4)]
+                        complete_sub_bks.add(bk_i)
+
+            # Apply sub-bar layers coarsest -> finest (never let coarser 1m overwrite exact 1s-reconstructed buckets!)
+            cached_1s_bks = set(complete_sub_bks)
+            covered_sub_tags: list[str] = []
+            for iv, s_sec, rows_l in layer_rows:
+                if not rows_l:
+                    continue
+                if iv == "1s":
+                    if _record_1s_minutes(sym_u, rows_l) > 0:
+                        _save_1s_cache()
+                covered_sub_tags.append(iv)
+                sub_agg, fp_sub = _bn_accum_sub(rows_l, b_sec, keep_fp=(iv == "1m"))
+                if not sub_agg:
+                    continue
+                min_bk = min(sub_agg)
+                new_1s_hist: list[tuple[int, float, float]] = []
+                for bk_i, slot in sub_agg.items():
+                    if iv != "1s" and bk_i in cached_1s_bks:
+                        continue
+                    bks = str(bk_i)
+                    if bks not in deltas:
+                        continue
+                    first_ts, _, hi_s, lo_s = slot
+                    is_complete = (int(first_ts) == bk_i)
+                    # Skip partial left-edge bucket so coarser complete layer isn't corrupted (on m1 allow max/min merge!)
+                    if not is_complete and bk_i == min_bk and iv != "1s":
+                        continue
+                    end_d = deltas[bks]
+                    if is_complete:
+                        ohlc_off[bks] = [end_d, round(max(hi_s, 0.0, end_d), 4), round(min(lo_s, 0.0, end_d), 4)]
+                        if iv == "1s":
+                            new_1s_hist.append((bk_i, max(hi_s, 0.0, end_d), min(lo_s, 0.0, end_d)))
+                            complete_sub_bks.add(bk_i)
+                        elif iv == "1m" and b_sec > 60:
+                            complete_sub_bks.add(bk_i)
+                    else:
+                        _, cur_hi, cur_lo = ohlc_off[bks]
+                        ohlc_off[bks] = [end_d, round(max(cur_hi, hi_s, 0.0, end_d), 4), round(min(cur_lo, lo_s, 0.0, end_d), 4)]
+                if new_1s_hist:
+                    with LOCK:
+                        cutoff_1s = int(time.time()) - b_sec * 1050
+                        for sk in [k for k in CVD_1S_HIST if k[0] == sym_u and k[1] == b_sec and k[2] < cutoff_1s]:
+                            CVD_1S_HIST.pop(sk, None)
+                        for bk_i, h1s, l1s in new_1s_hist:
+                            CVD_1S_HIST[(sym_u, b_sec, bk_i)] = [h1s, l1s]
+                if fp_sub:
+                    for bk_i, fslot in fp_sub.items():
+                        # Skip leftmost partial bucket so partial 1m sub-sum never overwrites a full coarser bar (e.g., h4/h1)
+                        if bk_i == min_bk and bk_i in sub_agg and int(sub_agg[bk_i][0]) != bk_i:
+                            continue
+                        bks = str(bk_i)
+                        if bks in deltas:
+                            fp_map[bks] = [
+                                round(fslot[0], 2), round(fslot[1], 2),
+                                round(fslot[2], 2), round(fslot[3], 2),
+                                round(fslot[4], 2), round(fslot[5], 2),
+                                1,
+                            ]
+
+            # Record & cumulatively merge genuine tick-by-tick aggTrades CVD excursions AND exact price-level absorption peak!
+            if agg_trades:
+                p_step = 10.0 if sym_u == "BTC" else 1.0
+                first_agg_ts = float(agg_trades[0].get("T") or 0.0) / 1000.0
+                tk_agg: dict[int, list[float]] = {}
+                for tr in agg_trades:
+                    t_sec = float(tr.get("T") or 0.0) / 1000.0
+                    bk_i = int(t_sec // b_sec) * b_sec
+                    # Skip partial leading bucket whose start precedes aggTrades window (prevents phantom 0-origin wicks!)
+                    if first_agg_ts > bk_i + 5.0:
+                        continue
+                    q_tr = float(tr.get("q") or 0.0)
+                    is_sell = bool(tr.get("m"))
+                    d_tr = -q_tr if is_sell else q_tr
+                    slot = tk_agg.get(bk_i)
+                    if slot is None:
+                        tk_agg[bk_i] = [d_tr, max(0.0, d_tr), min(0.0, d_tr)]
+                    else:
+                        run = slot[0] + d_tr
+                        slot[0] = run
+                        if run > slot[1]:
+                            slot[1] = run
+                        if run < slot[2]:
+                            slot[2] = run
+                with LOCK:
+                    # Prune entries older than 120 buckets
+                    cutoff = int(time.time()) - b_sec * 120
+                    stale_ks = [k for k in CVD_TICK_EX if k[0] == sym_u and k[1] == b_sec and k[2] < cutoff]
+                    for sk in stale_ks:
+                        CVD_TICK_EX.pop(sk, None)
+                    stale_fp = [k for k in CVD_FP_TICK if k[0] == sym_u and k[1] == b_sec and k[2] < cutoff]
+                    for sk in stale_fp:
+                        CVD_FP_TICK.pop(sk, None)
+                    for bk_i, slot in tk_agg.items():
+                        ck_t = (sym_u, b_sec, bk_i)
+                        prev_t = CVD_TICK_EX.get(ck_t)
+                        if prev_t is None:
+                            CVD_TICK_EX[ck_t] = [slot[1], slot[2]]
+                        else:
+                            if slot[1] > prev_t[0]:
+                                prev_t[0] = slot[1]
+                            if slot[2] < prev_t[1]:
+                                prev_t[1] = slot[2]
+                    # Deduplicate aggTrades by monotonic trade ID ("a") per bucket so sliding 1000-trade windows never drop or double-count trades
+                    touched_bks: set[int] = set()
+                    for tr in agg_trades:
+                        aid = int(tr.get("a") or 0)
+                        t_sec = float(tr.get("T") or 0.0) / 1000.0
+                        bk_i = int(t_sec // b_sec) * b_sec
+                        p_tr = float(tr.get("p") or 0.0)
+                        q_tr = float(tr.get("q") or 0.0)
+                        if not (p_tr > 0 and q_tr > 0):
+                            continue
+                        ck_t = (sym_u, b_sec, bk_i)
+                        state = CVD_FP_TICK.get(ck_t)
+                        if state is None:
+                            state = {"last_aid": -1, "bins": {}, "fp": None}
+                            CVD_FP_TICK[ck_t] = state
+                        if aid > 0 and aid <= state["last_aid"]:
+                            continue
+                        if aid > state["last_aid"]:
+                            state["last_aid"] = aid
+                        pb = round(round(p_tr / p_step) * p_step, 2)
+                        usd_tr = p_tr * q_tr
+                        bm = state["bins"]
+                        bs = bm.get(pb)
+                        is_sell = bool(tr.get("m"))
+                        if bs is None:
+                            bm[pb] = [0.0 if is_sell else usd_tr, usd_tr if is_sell else 0.0]
+                        else:
+                            if is_sell:
+                                bs[1] += usd_tr
+                            else:
+                                bs[0] += usd_tr
+                        touched_bks.add(bk_i)
+                    for bk_i in touched_bks:
+                        state = CVD_FP_TICK.get((sym_u, b_sec, bk_i))
+                        if not state or not state["bins"]:
+                            continue
+                        bm = state["bins"]
+                        b_buy = sum(v[0] for v in bm.values())
+                        b_sell = sum(v[1] for v in bm.values())
+                        p_abs, (ab_b, ab_s) = max(bm.items(), key=lambda kv: (2.0 * min(kv[1][0], kv[1][1]), kv[1][0] + kv[1][1]))
+                        abs_peak = 2.0 * min(ab_b, ab_s)
+                        p_vol, (vl_b, vl_s) = max(bm.items(), key=lambda kv: kv[1][0] + kv[1][1])
+                        vol_peak = vl_b + vl_s
+                        state["fp"] = [round(p_abs, 2), round(abs_peak, 2), round(p_vol, 2), round(vol_peak, 2), round(b_buy, 2), round(b_sell, 2), 2]
+            with LOCK:
+                for (s_k, bs_k, bk_i), (t_hi, t_lo) in CVD_TICK_EX.items():
+                    if s_k != sym_u or bs_k != b_sec or bk_i in complete_sub_bks:
+                        continue
+                    bks = str(bk_i)
+                    if bks in ohlc_off:
+                        ed, hi0, lo0 = ohlc_off[bks]
+                        ohlc_off[bks] = [ed, round(max(hi0, t_hi, ed, 0.0), 4), round(min(lo0, t_lo, ed, 0.0), 4)]
+                for (s_k, bs_k, bk_i), st_fp in CVD_FP_TICK.items():
+                    if s_k != sym_u or bs_k != b_sec:
+                        continue
+                    fp_tk = st_fp.get("fp")
+                    if not fp_tk:
+                        continue
+                    bks = str(bk_i)
+                    if bks in deltas and fp_tk[3] > 0:
+                        # Prefer true tick-level price bin where real matched Buy+Sell absorption occurred (mode=2),
+                        # while preserving full-candle buy/sell USD sums when aggTrades' 1000-trade window missed earlier trades!
+                        prev_m = fp_map.get(bks)
+                        if prev_m is None or fp_tk[1] > 0 or (fp_tk[4] + fp_tk[5]) >= (prev_m[4] + prev_m[5]) * 0.3:
+                            out_fp = list(fp_tk)
+                            if prev_m is not None and (prev_m[4] + prev_m[5]) > (out_fp[4] + out_fp[5]):
+                                out_fp[4] = prev_m[4]
+                                out_fp[5] = prev_m[5]
+                            fp_map[bks] = out_fp
+
+            res_lbl = "+".join(reversed(covered_sub_tags))
+            if agg_trades:
+                res_lbl = f"{res_lbl}+tick" if res_lbl else "tick"
+            if tf_l in ("m1", "m3", "m5"):
+                _maybe_start_1s_backfill(sym_u)
+            cov_1s = _count_1s_cov(sym_u, 1000) if tf_l in ("m1", "m3", "m5") else 0
+            source_tag = f"Binance {sym_u}USDT Real Taker Δ ({res_lbl or bn_iv})"
+            kind = "real"
+        else:
+            # Pure Traditional-Market Real Sub-Bar CVD (CME/COMEX/CBOE/OANDA/NASDAQ/NYSE — ZERO crypto exchanges!)
+            b_sec = 86400 if tf_l == "d1" else max(60, tf_sec)
+            spec = TRADFI_TV_SPEC.get(sym_u)
+            tv_sym, ext_sess, _, unit_lbl = spec if spec else (f"NASDAQ:{sym_u}", True, sym_u, "shares")
+            tv_iv = TF_TO_TV_IV.get(tf_l, "5")
+
+            if sym_u in ("USTEC", "NQ", "NAS100"):
+                yh_sym = "NQ=F"
+                src_short = "CME NQ=F"
+            elif sym_u in ("US500", "ES"):
+                yh_sym = "ES=F"
+                src_short = "CME ES=F"
+            elif sym_u in ("SPX", "SPXW"):
+                yh_sym = "^SPX"
+                src_short = "CBOE ^SPX"
+            elif sym_u in ("GOLD", "GC"):
+                yh_sym = "GC=F"
+                src_short = "COMEX GC=F"
+            elif sym_u in ("XAUUSD", "XAU", "XAGUSD", "XAG"):
+                yh_sym = ""
+                src_short = tv_sym
+            else:
+                yh_sym, _ = ALIASES.get(sym_u, (sym_u, None))
+                src_short = f"{tv_sym}"
+
+            yh_layers_map: dict[str, list[tuple[str, str, float, float]]] = {
+                "m1":  [("1m", "interval=1m&range=5d&includePrePost=true", 15.0, 10.0)],
+                "m3":  [("1m", "interval=1m&range=5d&includePrePost=true", 20.0, 10.0)],
+                "m5":  [("1m", "interval=1m&range=5d&includePrePost=true", 20.0, 10.0)],
+                "m15": [("5m", "interval=5m&range=60d&includePrePost=true", 300.0, 12.0), ("1m", "interval=1m&range=5d&includePrePost=true", 20.0, 10.0)],
+                "m30": [("5m", "interval=5m&range=60d&includePrePost=true", 300.0, 12.0), ("1m", "interval=1m&range=5d&includePrePost=true", 20.0, 10.0)],
+                "h1":  [("15m", "interval=15m&range=60d&includePrePost=true", 300.0, 12.0), ("1m", "interval=1m&range=5d&includePrePost=true", 20.0, 10.0)],
+                "h4":  [("1h", "interval=1h&range=730d&includePrePost=true", 900.0, 18.0), ("15m", "interval=15m&range=60d&includePrePost=true", 300.0, 12.0), ("1m", "interval=1m&range=5d&includePrePost=true", 25.0, 10.0)],
+                "d1":  [("1h", "interval=1h&range=730d&includePrePost=true", 900.0, 18.0)],
+            }
+            yh_layers = yh_layers_map.get(tf_l, yh_layers_map["m5"])
+
+            # Fetch TradingView real institutional main + 1m series concurrently with Yahoo exchange sub-bars
+            tv_reqs: list[tuple[str, str, int, bool, float]] = []
+            if spec:
+                tv_reqs.append((tv_sym, tv_iv, 1500, ext_sess, 25.0))
+                if tf_l in ("m3", "m5", "m15", "m30", "h1"):
+                    tv_reqs.append((tv_sym, "1", 1200, ext_sess, 25.0))
+
+            yh_fetched: list[tuple[str, dict | None]] = []
+            tv_data: dict[tuple[str, str, bool], list[tuple[int, float, float, float, float, float]]] = {}
+            with ThreadPoolExecutor(max_workers=max(2, len(yh_layers) + 1)) as ex:
+                f_tv = ex.submit(_fetch_tv_bars_batch, tv_reqs, 4.5) if tv_reqs else None
+                cookie_hdr, _ = get_yahoo_session() if yh_sym else ("", "")
+                f_yh = [
+                    (iv_lbl, ex.submit(_yh_fetch_sub, yh_sym, q_str, cookie_hdr, ttl_l, tmo_l))
+                    for (iv_lbl, q_str, ttl_l, tmo_l) in yh_layers
+                ] if yh_sym else []
+                for iv_lbl, fu in f_yh:
+                    try:
+                        yh_fetched.append((iv_lbl, fu.result()))
+                    except Exception:
+                        yh_fetched.append((iv_lbl, None))
+                if f_tv is not None:
+                    try:
+                        tv_data = f_tv.result() or {}
+                    except Exception:
+                        tv_data = {}
+
+            res_tags: list[str] = []
+
+            def _accum_sub_rows(sub_rows: list[tuple[int, float, float, float, float, float]], v_scale: float = 1.0, overwrite_existing: bool = True):
+                if not sub_rows:
+                    return 0
+                prev_c = 0.0
+                agg: dict[int, list[float]] = {}
+                fp_acc: dict[int, list[float]] = {}
+                for ts_i, of, hf, lf, cf, vf in sub_rows:
+                    if vf <= 0:
+                        prev_c = cf
+                        continue
+                    vf_s = vf * v_scale
+                    bf = _ohlc_tick_path_buy_frac(of, hf, lf, cf, prev_c)
+                    prev_c = cf
+                    d_bar = vf_s * (2.0 * bf - 1.0)
+                    buy_e = vf_s * bf
+                    sell_e = max(0.0, vf_s - buy_e)
+                    abs_e = 2.0 * min(buy_e, sell_e)
+                    p_mid = (hf + lf + cf) / 3.0
+                    bk = (ts_i // b_sec) * b_sec
+                    slot = agg.get(bk)
+                    if slot is None:
+                        agg[bk] = [d_bar, max(0.0, d_bar), min(0.0, d_bar)]
+                    else:
+                        run = slot[0] + d_bar
+                        slot[0] = run
+                        if run > slot[1]:
+                            slot[1] = run
+                        if run < slot[2]:
+                            slot[2] = run
+                    cfp = fp_acc.get(bk)
+                    if cfp is None:
+                        fp_acc[bk] = [lf, hf, p_mid, abs_e, p_mid, vf_s, buy_e, sell_e]
+                    else:
+                        if lf < cfp[0]:
+                            cfp[0] = lf
+                        if hf > cfp[1]:
+                            cfp[1] = hf
+                        if abs_e > cfp[3]:
+                            cfp[2] = p_mid
+                            cfp[3] = abs_e
+                        if vf_s > cfp[5]:
+                            cfp[4] = p_mid
+                            cfp[5] = vf_s
+                        cfp[6] += buy_e
+                        cfp[7] += sell_e
+                if not agg:
+                    return 0
+                min_bk = min(agg)
+                written = 0
+                for bk_i, v in agg.items():
+                    bks = str(bk_i)
+                    if (not overwrite_existing) and (bks in deltas):
+                        continue
+                    if overwrite_existing and bk_i == min_bk and (bks in deltas):
+                        continue
+                    deltas[bks] = round(v[0], 2)
+                    ohlc_off[bks] = [round(v[0], 2), round(max(v[1], 0.0, v[0]), 2), round(min(v[2], 0.0, v[0]), 2)]
+                    written += 1
+                for bk_i, cfp in fp_acc.items():
+                    bks = str(bk_i)
+                    if (not overwrite_existing) and (bks in fp_map):
+                        continue
+                    if overwrite_existing and bk_i == min_bk and (bks in fp_map):
+                        continue
+                    span_b = max(cfp[1] - cfp[0], 1e-9)
+                    f_abs = max(0.0, min(1.0, (cfp[2] - cfp[0]) / span_b)) if (cfp[1] - cfp[0]) > 1e-9 else 0.5
+                    f_vol = max(0.0, min(1.0, (cfp[4] - cfp[0]) / span_b)) if (cfp[1] - cfp[0]) > 1e-9 else 0.5
+                    # mode=5: Pure TradFi real exchange 1m/sub-bar VWAP normalized fraction
+                    fp_map[bks] = [round(f_abs, 4), round(cfp[3], 2), round(f_vol, 4), round(cfp[5], 2), round(cfp[6], 2), round(cfp[7], 2), 5]
+                return written
+
+            # 1) Primary Yahoo CME/COMEX/CBOE/SIP multi-res layers (coarsest -> finest)
+            yh_1m_rows: list[tuple[int, float, float, float, float, float]] = []
+            for li, (iv_lbl, data) in enumerate(yh_fetched):
+                rows_y = _extract_yh_sub_bars(data)
+                if not rows_y:
+                    continue
+                if iv_lbl == "1m":
+                    yh_1m_rows = rows_y
+                if _accum_sub_rows(rows_y, 1.0, overwrite_existing=(li > 0 or not deltas)):
+                    res_tags.append(iv_lbl)
+
+            # 2) TradingView real institutional main + 1m sub-bars (OANDA:XAUUSD primary, Cboe BZX extended hours, trailing CME bridge)
+            tv_main_rows = tv_data.get((tv_sym, tv_iv, ext_sess)) or []
+            tv_1m_rows = tv_data.get((tv_sym, "1", ext_sess)) or []
+            bridge_sc = 1.0
+            if sym_u in ("USTEC", "NAS100", "NQ", "US500", "ES", "GOLD", "GC") and yh_1m_rows and (tv_1m_rows or tv_main_rows):
+                yh_b: dict[int, float] = {}
+                for r in yh_1m_rows:
+                    if r[5] > 0:
+                        k = (r[0] // b_sec) * b_sec
+                        yh_b[k] = yh_b.get(k, 0.0) + r[5]
+                tv_b: dict[int, float] = {}
+                for r in (tv_1m_rows or tv_main_rows):
+                    if r[5] > 0:
+                        k = (r[0] // b_sec) * b_sec
+                        tv_b[k] = tv_b.get(k, 0.0) + r[5]
+                pairs = [(yh_b[k], tv_b[k]) for k in sorted(set(yh_b) & set(tv_b))[-30:]]
+                if pairs:
+                    bridge_sc = _median_ratio(pairs)
+
+            is_tv_primary = sym_u in ("XAUUSD", "XAU", "XAGUSD", "XAG")
+            if tv_main_rows:
+                w_m = _accum_sub_rows(tv_main_rows, bridge_sc if not is_tv_primary else 1.0, overwrite_existing=is_tv_primary)
+                if w_m and (is_tv_primary or not res_tags):
+                    res_tags.append(tv_iv)
+            if tv_1m_rows:
+                w_1 = _accum_sub_rows(tv_1m_rows, bridge_sc if not is_tv_primary else 1.0, overwrite_existing=is_tv_primary)
+                if w_1 and ("1m" not in res_tags):
+                    res_tags.append("1m")
+
+            # 3) HIGHEST RESOLUTION: Dukascopy Jetta real millisecond Bid/Ask ECN ticks (exact tick-level CVD wicks + fp mode=6!)
+            duka_tick_bks = 0
+            duka_sym_cvd = ""
+            if sym_u in DUKA_JETTA_MAP and tf_l in ("m1", "m3", "m5", "m15", "m30", "h1"):
+                # Use latest timestamp across Yahoo/TV rows as anchor (handles weekends/holidays automatically!)
+                ref_ts_c = 0
+                if tv_main_rows:
+                    ref_ts_c = max(ref_ts_c, int(tv_main_rows[-1][0]))
+                if yh_1m_rows:
+                    ref_ts_c = max(ref_ts_c, int(yh_1m_rows[-1][0]))
+                n_hr_cvd = 4 if tf_l in ("m1", "m3", "m5") else 6
+                duka_sym_cvd, duka_ticks_c = _fetch_duka_jetta_recent_ticks(sym_u, ref_end_ts=(ref_ts_c or None), n_hours=n_hr_cvd, max_probe_back=12)
+                if duka_ticks_c:
+                    d_aggs_c, d_fp_c = _aggregate_duka_ticks(duka_ticks_c, b_sec)
+                    for bk_i, sl in d_aggs_c.items():
+                        if sl["ticks"] < 2:
+                            continue
+                        bks = str(bk_i)
+                        # Scale tick delta to real candle volume ratio if CME/SIP bucket exists, else keep tick volume
+                        scale_c = 1.0
+                        if bks in fp_map and sl["tot"] > 0:
+                            orig_tot = float(fp_map[bks][4] or 0.0) + float(fp_map[bks][5] or 0.0)
+                            if orig_tot > 0:
+                                scale_c = orig_tot / sl["tot"]
+                        d_v = sl["d_run"] * scale_c
+                        d_hi = max(sl["d_hi"] * scale_c, 0.0, d_v)
+                        d_lo = min(sl["d_lo"] * scale_c, 0.0, d_v)
+                        deltas[bks] = round(d_v, 2)
+                        ohlc_off[bks] = [round(d_v, 2), round(d_hi, 2), round(d_lo, 2)]
+                        if bk_i in d_fp_c:
+                            f_r = list(d_fp_c[bk_i])
+                            f_r[4] = round(sl["buy"] * scale_c, 2)
+                            f_r[5] = round(sl["sell"] * scale_c, 2)
+                            fp_map[bks] = f_r
+                        duka_tick_bks += 1
+                    if duka_tick_bks > 0:
+                        res_tags.append(f"ECN-tick({duka_tick_bks})")
+
+            tag_core = "+".join(dict.fromkeys(res_tags)) or tv_iv
+            if sym_u in ("XAUUSD", "XAU", "XAGUSD", "XAG"):
+                source_tag = f"{tv_sym} + Dukascopy ECN {tag_core} Δ ({unit_lbl})" if duka_tick_bks else f"{tv_sym} Real {tag_core} Sub-Bar Δ ({unit_lbl})"
+            elif sym_u in ("USTEC", "NAS100", "NQ", "US500", "ES", "GOLD", "GC"):
+                source_tag = f"{src_short} + Dukascopy ECN {tag_core} Δ" if duka_tick_bks else f"{src_short} + OANDA {tag_core} Real Contract Δ"
+            elif sym_u in ("SPX", "SPXW"):
+                source_tag = f"CBOE ^SPX + Dukascopy ECN {tag_core} Δ" if duka_tick_bks else f"CBOE ^SPX {tag_core} Real Share Δ"
+            else:
+                source_tag = f"{src_short} + Dukascopy ECN {tag_core} Δ" if duka_tick_bks else f"{src_short} (SIP + Cboe BZX Ext) {tag_core} Real Share Δ"
+            kind = "tradfi_real"
+            paxg_info = None
+    except Exception:
+        if hit and hit[1]:
+            return {**hit[1], "stale": True}
+        return {
+            "symbol": sym_u, "tf": tf_l, "kind": "fallback",
+            "source_tag": "Bar CLV Est Δ (no L2)", "deltas": {}, "ohlc": {}, "fp": {},
+        }
+
+    out = {
+        "symbol": sym_u,
+        "tf": tf_l,
+        "tf_sec": tf_sec,
+        "kind": kind,
+        "source_tag": source_tag,
+        "count": len(deltas),
+        "deltas": deltas,
+        "ohlc": ohlc_off,
+        "fp": fp_map,
+        "cvd_1s_cov": cov_1s if sym_u in ("BTC", "ETH") and tf_l in ("m1", "m3", "m5") else None,
+        "updated": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+    }
+    if deltas:
+        with LOCK:
+            CVD_CACHE[ck] = (now_t, out)
+    elif hit and hit[1]:
+        return {**hit[1], "stale": True}
+    return out
+
+
+def fetch_corr_snapshot() -> dict:
+    """Fast real-time cross-asset correlation/leader quotes (Yahoo + Binance Vision, cached 20s)."""
+    now_t = time.time()
+    with LOCK:
+        cached = CORR_CACHE.get("data")
+        c_ts = float(CORR_CACHE.get("ts") or 0.0)
+    if cached and (now_t - c_ts) < 20.0:
+        return cached
+
+    items: dict[str, dict] = {}
+    yh_map = [
+        ("DXY", "DX-Y.NYB", "DXY"),
+        ("US10Y", "^TNX", "US10Y"),
+        ("NQ", "NQ=F", "NQ=F"),
+        ("ES", "ES=F", "ES=F"),
+        ("GC", "GC=F", "GC=F"),
+    ]
+    try:
+        qs = fetch_yahoo_quotes([t for _, t, _ in yh_map])
+        for key, tk, lbl in yh_map:
+            q = qs.get(tk) or {}
+            px = float(q.get("regularMarketPrice") or 0.0)
+            prev = float(q.get("regularMarketPreviousClose") or 0.0)
+            pct = float(q.get("regularMarketChangePercent")) if q.get("regularMarketChangePercent") is not None else (
+                ((px - prev) / prev * 100.0) if (prev > 0 and px > 0) else 0.0
+            )
+            if px > 0:
+                items[key] = {
+                    "sym": key,
+                    "label": lbl,
+                    "ticker": tk,
+                    "price": round(px, 3 if key in ("DXY", "US10Y") else 2),
+                    "chg_pct": round(pct, 2),
+                    "state": str(q.get("marketState") or ""),
+                    "source": "Yahoo",
+                }
+    except Exception:
+        pass
+
+    try:
+        syms_enc = urllib.parse.quote('["BTCUSDT","ETHUSDT"]')
+        bn = eng.fetch_json(f"https://data-api.binance.vision/api/v3/ticker/24hr?symbols={syms_enc}", timeout=4)
+        for row in bn:
+            s_raw = str(row.get("symbol") or "")
+            key = "BTC" if s_raw == "BTCUSDT" else ("ETH" if s_raw == "ETHUSDT" else "")
+            if not key:
+                continue
+            px = float(row.get("lastPrice") or 0.0)
+            pct = float(row.get("priceChangePercent") or 0.0)
+            if px > 0:
+                items[key] = {
+                    "sym": key,
+                    "label": key,
+                    "ticker": s_raw,
+                    "price": round(px, 2),
+                    "chg_pct": round(pct, 2),
+                    "state": "24/7",
+                    "source": "Binance",
+                }
+    except Exception:
+        pass
+
+    if cached and isinstance(cached.get("items"), dict) and items:
+        merged = dict(cached["items"])
+        merged.update(items)
+        items = merged
+    out = {
+        "items": items,
+        "updated": dt.datetime.now(dt.timezone.utc).strftime("%H:%M:%S UTC"),
+        "ts": now_t,
+    }
+    if items:
+        with LOCK:
+            CORR_CACHE["ts"] = now_t
+            CORR_CACHE["data"] = out
+    elif cached:
+        return {**cached, "stale": True}
+    return out
+
+
+def fetch_skew_data(symbol: str, dte_key: str = "1m") -> dict:
+    """Compute real IV Smile / Put-Call Skew + ATM IV Term Structure from cached options chain (zero VEX/Charm/VIX)."""
+    sym_u = symbol.upper().replace("/", "").strip()
+    sk_key = (sym_u, dte_key)
+    now_t = time.time()
+    with LOCK:
+        hit = SKEW_CACHE.get(sk_key)
+    if hit and (now_t - hit[0]) < 30.0:
+        return hit[1]
+
+    # Prefer wider chain bundle already cached (1m > 1w > 0dte), else load 1m/0dte
+    bundle = None
+    for dk in (dte_key, "1m", "1w", "0dte"):
+        with LOCK:
+            b = CHAIN_CACHE.get(f"{sym_u}|{dk}")
+        if b and (now_t - b["fetched_at"]) < 600.0:
+            bundle = b
+            break
+    if bundle is None:
+        try:
+            bundle = load_chain_bundle(sym_u, dte_key or "1m", force=False)
+        except Exception:
+            if hit and hit[1]:
+                return {**hit[1], "stale": True}
+            raise
+
+    contracts = bundle.get("contracts") or []
+    scale = float(bundle.get("base_scale") or 1.0)
+    under = str(bundle.get("under") or sym_u)
+    # Use fresh live spot in underlying strike space
+    with LOCK:
+        tc = LIVE_TICK_CACHE.get(sym_u)
+    if tc and tc.get("tick") and (now_t - float(tc.get("ts") or 0.0)) <= 120.0 and float(tc["tick"].get("spot") or 0) > 0:
+        S = float(tc["tick"]["spot"]) / max(scale, 1e-6)
+    else:
+        S = float(bundle.get("base_spot_u") or 1.0)
+
+    if not contracts or S <= 0:
+        raise RuntimeError(f"No options chain available for {sym_u} skew")
+
+    # Filter strictly to real non-sentinel IVs inside ±18% moneyness
+    # (Allow smooth 4%–6.5% real short-DTE ATM IVs like SPX holiday vol while still rejecting all Yahoo 1/2^n sentinels!)
+    def _is_skew_sentinel(iv: float) -> bool:
+        return iv < 0.04 or any(abs(iv - s) < 0.00035 for s in YAHOO_SENTINEL_IVS)
+
+    real_cs = [
+        c for c in contracts
+        if (not _is_skew_sentinel(float(c.get("iv") or 0.0)))
+        and 0.04 <= float(c["iv"]) <= 2.5
+        and S * 0.82 <= float(c["strike"]) <= S * 1.18
+        and (float(c.get("oi") or 0.0) > 0 or float(c.get("volume") or 0.0) > 0)
+    ]
+    if not real_cs:
+        return {
+            "symbol": sym_u, "underlying": under, "spot": round(S * scale, 2),
+            "scale": round(scale, 6), "real_iv_count": 0, "total_contracts": len(contracts),
+            "smile": [], "next_smile": [], "term": [], "skew_5pct": None, "atm_iv": None,
+            "parity_gap": None, "regime": "NO REAL IV", "note": "All quotes currently sentinel/off-hours IV",
+        }
+
+    exps = sorted({int(c["exp_ts"]) for c in real_cs})
+    front_exp = exps[0]
+    next_exp = exps[1] if len(exps) >= 2 else None
+
+    def _med(vals: list[float]) -> float:
+        sv = sorted(vals)
+        n = len(sv)
+        return sv[n // 2] if n % 2 else 0.5 * (sv[n // 2 - 1] + sv[n // 2])
+
+    def _despike_curve(pts: list[dict], key: str) -> list[dict]:
+        """Remove stale Yahoo quote spikes & flat 25%/50% dyadic sentinel clusters without mutating mid-loop."""
+        active = [p for p in pts if p.get(key) is not None]
+        if len(active) < 4:
+            return pts
+        orig = [float(p[key]) for p in active]
+        drop: set[int] = set()
+        # Pass 1: catch flat Yahoo dyadic fallback sentinels (0.250007 / 0.500007) even in consecutive runs
+        for i, v in enumerate(orig):
+            is_flat_sent = (abs(v - 25.0) < 0.05) or (abs(v - 50.0) < 0.05)
+            if not is_flat_sent:
+                continue
+            nbrs = [
+                orig[j] for j in range(max(0, i - 8), min(len(orig), i + 9))
+                if j != i and abs(orig[j] - 25.0) >= 0.05 and abs(orig[j] - 50.0) >= 0.05
+            ]
+            if len(nbrs) >= 2:
+                med = _med(nbrs)
+                if abs(v - med) > max(4.0, med * 0.15):
+                    drop.add(i)
+        # Pass 2: general local spike removal (> max(7%, 35% of local 4-neighbor median))
+        for i, v in enumerate(orig):
+            if i in drop:
+                continue
+            nbrs = [orig[j] for j in range(max(0, i - 2), min(len(orig), i + 3)) if j != i and j not in drop]
+            if not nbrs:
+                continue
+            med = _med(nbrs)
+            if abs(v - med) > max(7.0, med * 0.35):
+                drop.add(i)
+        for i in drop:
+            active[i][key] = None
+        return pts
+
+    def _smile_for(exp_ts: int) -> tuple[list[dict], float | None]:
+        """Build clean institutional OTM IV Smile (Put IV for m<=+0.4%, Call IV for m>=-0.4%) + detect ATM parity gap."""
+        by_k: dict[float, dict] = {}
+        atm_calls: list[float] = []
+        atm_puts: list[float] = []
+        for c in real_cs:
+            if int(c["exp_ts"]) != exp_ts:
+                continue
+            k = float(c["strike"])
+            m = (k / S - 1.0) * 100.0
+            if abs(m) > 15.0:
+                continue
+            iv_p = round(float(c["iv"]) * 100.0, 2)
+            # Track raw ATM call/put parity gap BEFORE OTM filtering (honest off-hours quote quality check!)
+            if abs(m) <= 1.8:
+                if c["side"] == "C":
+                    atm_calls.append(iv_p)
+                else:
+                    atm_puts.append(iv_p)
+            # Institutional volatility smile strictly uses liquid OTM options (eliminates stale deep-ITM & ITM-hook noise!)
+            is_otm_put = (c["side"] == "P" and m <= 0.4)
+            is_otm_call = (c["side"] == "C" and m >= -0.4)
+            if not (is_otm_put or is_otm_call):
+                continue
+            ent = by_k.setdefault(k, {"k": round(k * scale, 2), "m_pct": round(m, 2), "call_iv": None, "put_iv": None, "oi": 0.0})
+            if is_otm_call:
+                ent["call_iv"] = iv_p
+            else:
+                ent["put_iv"] = iv_p
+            ent["oi"] += float(c.get("oi") or 0.0)
+        pts = [by_k[k] for k in sorted(by_k)]
+        pts = _despike_curve(pts, "put_iv")
+        pts = _despike_curve(pts, "call_iv")
+        pts = [p for p in pts if p["put_iv"] is not None or p["call_iv"] is not None]
+        pgap = round(abs(_med(atm_puts) - _med(atm_calls)), 2) if (atm_puts and atm_calls) else None
+        return pts, pgap
+
+    front_smile, front_pgap = _smile_for(front_exp)
+    next_smile, next_pgap = _smile_for(next_exp) if next_exp else ([], None)
+
+    def _pick_iv(smile: list[dict], target_m: float, side_key: str) -> float | None:
+        cands = [p for p in smile if p.get(side_key) is not None and abs(p["m_pct"] - target_m) <= 3.5]
+        if not cands:
+            return None
+        best = min(cands, key=lambda p: abs(p["m_pct"] - target_m))
+        return float(best[side_key])
+
+    # Term structure: median OTM/ATM IV within ±3.5% of S per expiration (immune to single-quote spikes & ITM junk!)
+    term: list[dict] = []
+    for e_ts in exps[:10]:
+        e_cs = [
+            c for c in real_cs
+            if int(c["exp_ts"]) == e_ts
+            and abs(float(c["strike"]) / S - 1.0) <= 0.035
+            and ((c["side"] == "P" and float(c["strike"]) <= S * 1.01) or (c["side"] == "C" and float(c["strike"]) >= S * 0.99))
+        ]
+        if not e_cs:
+            continue
+        e_cs.sort(key=lambda c: abs(float(c["strike"]) - S))
+        atm_cs = e_cs[:8]
+        atm_iv = _med([float(c["iv"]) * 100.0 for c in atm_cs])
+        eff_exp = _us_exp_close_utc(e_ts) if sym_u not in ("BTC", "ETH") else float(e_ts)
+        dte_d = max(0.1, (eff_exp - now_t) / 86400.0)
+        term.append({
+            "exp_ts": e_ts,
+            "label": dt.datetime.fromtimestamp(e_ts, dt.timezone.utc).strftime("%b %d").upper(),
+            "dte_days": round(dte_d, 1),
+            "atm_iv": round(atm_iv, 2),
+            "n": len(atm_cs),
+        })
+
+    use_next = (len(front_smile) < 5 and len(next_smile) >= 5)
+    ref_smile = next_smile if use_next else front_smile
+    parity_gap = next_pgap if use_next else front_pgap
+    put_m5 = _pick_iv(ref_smile, -5.0, "put_iv")
+    call_p5 = _pick_iv(ref_smile, 5.0, "call_iv")
+    skew_5 = round(put_m5 - call_p5, 2) if (put_m5 is not None and call_p5 is not None) else None
+    atm_front = term[0]["atm_iv"] if term else None
+    atm_back = term[-1]["atm_iv"] if len(term) >= 2 else None
+    if atm_front is not None and atm_back is not None:
+        diff_t = round(atm_front - atm_back, 2)
+        if diff_t > 1.5:
+            regime = f"BACKWARDATION (+{diff_t:.1f}%)"
+        elif diff_t < -1.5:
+            regime = f"CONTANGO ({diff_t:.1f}%)"
+        else:
+            regime = f"FLAT ({diff_t:+.1f}%)"
+    else:
+        regime = "SINGLE EXP"
+
+    out = {
+        "symbol": sym_u,
+        "underlying": under,
+        "spot": round(S * scale, 2),
+        "scale": round(scale, 6),
+        "real_iv_count": len(real_cs),
+        "total_contracts": len(contracts),
+        "front_exp": dt.datetime.fromtimestamp(front_exp, dt.timezone.utc).strftime("%Y-%m-%d"),
+        "next_exp": dt.datetime.fromtimestamp(next_exp, dt.timezone.utc).strftime("%Y-%m-%d") if next_exp else None,
+        "smile": front_smile,
+        "next_smile": next_smile,
+        "term": term,
+        "put_iv_m5": put_m5,
+        "call_iv_p5": call_p5,
+        "skew_5pct": skew_5,
+        "atm_iv": atm_front,
+        "parity_gap": parity_gap,
+        "regime": regime,
+        "mode": "OTM Smile (despiked)",
+        "updated": dt.datetime.now(dt.timezone.utc).strftime("%H:%M:%S UTC"),
+    }
+    with LOCK:
+        SKEW_CACHE[sk_key] = (now_t, out)
+    return out
+
+
+_CURR_PREFIX_UNITS = {"$": "$", "£": "£", "€": "€", "¥": "¥", "C$": "C$", "A$": "A$", "NZ$": "NZ$", "CHF": "CHF "}
+
+
+def _tv_fmt_val(val, unit: str | None, scale: str | None = None, ff_ref: str = "") -> str:
+    if val is None or val == "":
+        return ""
+    try:
+        num = float(val)
+    except Exception:
+        return str(val).strip()
+    u = str(unit or "").strip()
+    sc = str(scale or "").strip().upper()
+    ref_u = str(ff_ref or "").strip().upper()
+    ref_sc = ref_u[-1] if ref_u and ref_u[-1] in ("K", "M", "B", "T") else ""
+    # Align TradingView scale to Forex Factory's reference unit (e.g. 0.562M -> 562K, 4750 -> 4.75K)
+    if sc == "M" and ref_sc == "K":
+        num *= 1000.0
+        sc = "K"
+    elif sc == "B" and ref_sc == "M":
+        num *= 1000.0
+        sc = "M"
+    elif sc == "K" and ref_sc == "M":
+        num /= 1000.0
+        sc = "M"
+    elif not sc and not u and ref_sc == "K" and abs(num) >= 100.0:
+        num /= 1000.0
+        sc = "K"
+    sign = "-" if num < 0 else ""
+    anum = abs(num)
+    if anum == 0:
+        ns = "0"
+    elif anum >= 1000.0:
+        ns = f"{anum:.1f}".rstrip("0").rstrip(".")
+    else:
+        ns = f"{anum:.2f}".rstrip("0").rstrip(".")
+    if u in _CURR_PREFIX_UNITS:
+        return f"{sign}{_CURR_PREFIX_UNITS[u]}{ns}{sc}"
+    if u == "%":
+        return f"{sign}{ns}%"
+    if u:
+        return f"{sign}{ns}{sc}{u}"
+    return f"{sign}{ns}{sc}"
+
+
+def _ev_period(title: str) -> str:
+    t = f" {title.lower().replace('-', ' ')} "
+    if re.search(r"\bytd\s*/\s*y\b|\bytd\b", t):
+        return "YTD"
+    if re.search(r"\bm\s*/\s*m\b|\bmom\b|\bm/m\b|\bmonthly\b", t):
+        return "M"
+    if re.search(r"\bq\s*/\s*q\b|\bqoq\b|\bq/q\b|\bquarterly\b", t):
+        return "Q"
+    if re.search(r"\by\s*/\s*y\b|\byoy\b|\by/y\b|\bannual\b", t):
+        return "Y"
+    return ""
+
+
+def _ev_base_tokens(title: str) -> tuple[str, set[str], set[str], set[str]]:
+    """Normalize event title into (base_str, core_tokens, tenors, stages) while preserving period safety."""
+    s = title.lower()
+    s = re.sub(r"\b(\d+)\s*-\s*y\b", r"\1y", s)
+    s = re.sub(r"\b(\d+)\s*-\s*year\b", r"\1y", s)
+    s = re.sub(r"\b(m/m|q/q|y/y|ytd/y|m/y|mom|qoq|yoy|ytd)\b", " ", s)
+    s = re.sub(r"[^a-z0-9]+", " ", s).strip()
+    stop = {"the", "of", "in", "and", "s", "rate"}
+    stage_words = {"final", "prelim", "preliminary", "flash", "revised"}
+    toks = [t for t in s.split() if t and t not in stop]
+    stages = {t for t in toks if t in stage_words}
+    core = [t for t in toks if t not in stage_words]
+    tenors = {t for t in core if re.fullmatch(r"\d+(?:y|m|w)", t)}
+    return " ".join(core), set(core), tenors, stages
+
+
+_FF_TV_ALIASES: dict[tuple[str, str], set[str]] = {
+    ("USD", "core pce price index"): {"core pce price index"},
+    ("USD", "core durable goods orders"): {"durable goods orders ex transp"},
+    ("USD", "durable goods orders"): {"durable goods orders"},
+    ("USD", "gdp"): {"gdp growth"},
+    ("USD", "gdp price index"): {"gdp price index"},
+    ("USD", "unemployment claims"): {"initial jobless claims"},
+    ("USD", "crude oil inventories"): {"eia crude oil stocks change"},
+    ("USD", "natural gas storage"): {"eia natural gas stocks change"},
+    ("USD", "adp weekly employment change"): {"adp employment change weekly"},
+    ("USD", "new home sales"): {"new home sales"},
+    ("CAD", "gdp"): {"monthly gdp"},
+    ("GBP", "gdp"): {"gdp growth"},
+    ("GBP", "business investment"): {"business investment"},
+    ("GBP", "public sector net borrowing"): {"public sector net borrowing ex banks"},
+    ("EUR", "consumer confidence"): {"consumer confidence"},
+    ("CNY", "1y loan prime"): {"loan prime 1y"},
+    ("CNY", "5y loan prime"): {"loan prime 5y"},
+}
+
+
+def _match_score_ff_tv(fe: dict, te: dict) -> float:
+    """Return >0 match score only when period, tenor, and core/ex qualifier all agree."""
+    if fe["country"] != te["country"] or abs(fe["ts"] - te["ts"]) > 3600:
+        return 0.0
+    fp, tp = _ev_period(fe["title"]), _ev_period(te["title"])
+    if fp != tp:
+        return 0.0
+    fb, fw, ften, fstg = _ev_base_tokens(fe["title"])
+    tb, tw, tten, tstg = _ev_base_tokens(te["title"])
+    if ften != tten:
+        return 0.0
+    # Check verified alias table first (handles legitimate wording diffs like Core Durable Goods <-> Ex Transp)
+    alias_targets = _FF_TV_ALIASES.get((fe["country"], fb))
+    is_alias = bool(alias_targets and tb in alias_targets)
+    if is_alias:
+        score = 2.0
+    else:
+        # Strict qualifier guard: never cross-match headline vs Core/Ex
+        f_qual = bool({"core", "ex"} & fw)
+        t_qual = bool({"core", "ex"} & tw)
+        if f_qual != t_qual:
+            return 0.0
+        if fb and fb == tb:
+            score = 1.6
+        else:
+            inter = len(fw & tw)
+            union = len(fw | tw)
+            jac = inter / max(union, 1)
+            if jac < 0.78:
+                return 0.0
+            score = jac
+    # Stage & forecast tie-breakers
+    if fstg and tstg and (fstg & tstg):
+        score += 0.15
+    if te.get("_raw_forecast") is not None:
+        score += 0.08
+    if te.get("_raw_actual") is not None:
+        score += 0.04
+    return score
+
+
+def _fetch_tv_calendar_events() -> list[dict]:
+    """Fetch public TradingView Economic Calendar (past 5d -> next 10d, preserves scale & raw values)."""
+    now_u = dt.datetime.now(dt.timezone.utc)
+    t_from = (now_u - dt.timedelta(days=5)).strftime("%Y-%m-%dT00:00:00.000Z")
+    t_to = (now_u + dt.timedelta(days=10)).strftime("%Y-%m-%dT23:59:59.000Z")
+    url = (
+        "https://economic-calendar.tradingview.com/events"
+        f"?from={t_from}&to={t_to}&countries=US,EU,GB,JP,CA,AU,CN,CH,NZ"
+    )
+    req = urllib.request.Request(url, headers={
+        "User-Agent": "Mozilla/5.0",
+        "Origin": "https://www.tradingview.com",
+        "Referer": "https://www.tradingview.com/",
+    })
+    with urllib.request.urlopen(req, timeout=8) as r:
+        rows = (json.loads(r.read().decode("utf-8")) or {}).get("result") or []
+
+    imp_map = {1: ("high", "ĐỎ", "RED"), 0: ("medium", "CAM", "ORANGE"), -1: ("low", "VÀNG", "YELLOW")}
+    out: list[dict] = []
+    for e in rows:
+        title = str(e.get("title") or "").strip()
+        ccy = str(e.get("currency") or e.get("country") or "").strip().upper()
+        raw_dt = str(e.get("date") or "").strip()
+        if not title or not ccy or not raw_dt:
+            continue
+        try:
+            ts_val = dt.datetime.fromisoformat(raw_dt.replace("Z", "+00:00")).timestamp()
+        except Exception:
+            continue
+        raw_imp_v = e.get("importance")
+        imp_i = int(raw_imp_v) if raw_imp_v is not None else -1
+        imp_key, imp_vi, imp_en = imp_map.get(imp_i, ("low", "VÀNG", "YELLOW"))
+        unit = e.get("unit")
+        scale = e.get("scale")
+        src_url = str(e.get("source_url") or "").strip()
+        if not src_url.startswith("http"):
+            src_url = "https://www.tradingview.com/economic-calendar/"
+        out.append({
+            "title": title,
+            "country": ccy,
+            "date": raw_dt,
+            "ts": round(ts_val, 1),
+            "impact": imp_key,
+            "impact_vi": imp_vi,
+            "impact_en": imp_en,
+            "actual": _tv_fmt_val(e.get("actual"), unit, scale),
+            "forecast": _tv_fmt_val(e.get("forecast"), unit, scale),
+            "previous": _tv_fmt_val(e.get("previous"), unit, scale),
+            "url": src_url,
+            "src": "TV",
+            "_raw_actual": e.get("actual"),
+            "_raw_forecast": e.get("forecast"),
+            "_raw_previous": e.get("previous"),
+            "_raw_unit": unit,
+            "_raw_scale": scale,
+        })
+    return out
+
+
+def _fetch_macro_headlines() -> list[dict]:
+    """Fetch balanced Today/recent live macro headlines across 5 fresh RSS sources (per-source quota, <=7d old)."""
+    import email.utils
+    import xml.etree.ElementTree as ET
+    feeds = [
+        ("Investing VN FX", "https://www.investing.com/rss/news_1.rss", "vi", 5),
+        ("FXStreet", "https://www.fxstreet.com/rss/news", "en", 5),
+        ("CNBC Economy", "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=20910258", "en", 5),
+        ("CNBC Markets", "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=15839069", "en", 5),
+        ("Yahoo Macro", "https://feeds.finance.yahoo.com/rss/2.0/headline?s=GC%3DF,BTC-USD,DX-Y.NYB,%5ETNX&region=US&lang=en-US", "en", 5),
+        ("GNews Macro", "https://news.google.com/rss/search?q=%22Federal+Reserve%22+OR+FOMC+OR+%22CPI+inflation%22+OR+%22gold+price%22+OR+Nasdaq+OR+Bitcoin+when:2d&hl=en-US&gl=US&ceid=US:en", "en", 5),
+    ]
+    min_ts = time.time() - 7 * 86400.0
+    buckets: list[list[dict]] = []
+    seen: set[str] = set()
+
+    def _pull(spec):
+        src_nm, url, lang, cap = spec
+        res_list: list[dict] = []
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (compatible; GEX-Terminal/1.0)"})
+            with urllib.request.urlopen(req, timeout=6) as r:
+                raw_xml = r.read()
+            root = ET.fromstring(raw_xml)
+            for it in root.findall(".//item"):
+                tt = (it.findtext("title") or "").strip()
+                lk = (it.findtext("link") or "").strip()
+                pd = (it.findtext("pubDate") or "").strip()
+                if not tt or not lk.startswith("http"):
+                    continue
+                if len(tt) < 8 or "META_TITLE_" in tt:
+                    continue
+                ts_v = 0.0
+                if pd:
+                    try:
+                        if "GMT" in pd or "," in pd or "+" in pd:
+                            ts_v = email.utils.parsedate_to_datetime(pd).timestamp()
+                        else:
+                            ts_v = dt.datetime.fromisoformat(pd.replace(" ", "T") + "+00:00").timestamp()
+                    except Exception:
+                        ts_v = 0.0
+                if ts_v > 0 and ts_v < min_ts:
+                    continue
+                res_list.append({
+                    "title": tt,
+                    "source": src_nm,
+                    "url": lk,
+                    "ts": round(ts_v, 1),
+                    "lang": lang,
+                })
+                if len(res_list) >= cap:
+                    break
+        except Exception:
+            pass
+        res_list.sort(key=lambda x: x["ts"], reverse=True)
+        return res_list
+
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        for batch in ex.map(_pull, feeds):
+            dedup: list[dict] = []
+            for h in batch:
+                base_t = re.sub(r"\s+-\s+[^-]+$", "", h["title"]).strip().lower()
+                k = base_t[:64]
+                if k in seen:
+                    continue
+                seen.add(k)
+                dedup.append(h)
+            if dedup:
+                buckets.append(dedup)
+
+    # Round-robin balance first so every live source appears equally in the top list, then sort display by freshness
+    items: list[dict] = []
+    max_len = max((len(b) for b in buckets), default=0)
+    for i in range(max_len):
+        for b in buckets:
+            if i < len(b):
+                items.append(b[i])
+    items = items[:30]
+    items.sort(key=lambda x: x["ts"], reverse=True)
+    return items
+
+
+def _ff_actual_tone(title: str, actual: str, forecast: str) -> tuple[str, bool]:
+    """Compare numeric Actual vs Forecast with FF suffix/inverse semantics -> ('better'|'worse'|'inline'|'', is_inverse)."""
+    t_l = (title or "").lower()
+    is_inv = any(k in t_l for k in ("unemployment", "jobless", "claims", "layoff", "bankrupt"))
+    def _num(raw: str) -> float | None:
+        m = re.match(r"^\s*([+-]?\d+(?:\.\d+)?)\s*([KMBT])?", str(raw or "").replace(",", ""), re.I)
+        if not m:
+            return None
+        v = float(m.group(1))
+        mul = {"K": 1e3, "M": 1e6, "B": 1e9, "T": 1e12}.get((m.group(2) or "").upper(), 1.0)
+        return v * mul
+    av, fv = _num(actual), _num(forecast)
+    if av is None or fv is None:
+        return "", is_inv
+    if abs(av - fv) < 1e-9:
+        return "inline", is_inv
+    better = (av < fv) if is_inv else (av > fv)
+    return ("better" if better else "worse"), is_inv
+
+
+def fetch_forex_factory_news(force: bool = False) -> dict:
+    """100% Pure Forex Factory calendar with ETag/Last-Modified auto-update, nextweek auto-discovery, and change detection."""
+    import email.utils
+    import xml.etree.ElementTree as ET
+    now_t = time.time()
+    with LOCK:
+        cached = NEWS_CACHE.get("data")
+        last_att = float(NEWS_CACHE.get("last_attempt") or 0.0)
+        ff_ts = float(NEWS_CACHE.get("ff_ts") or 0.0)
+        ff_last_att = float(NEWS_CACHE.get("ff_last_attempt") or 0.0)
+        ff_rows = NEWS_CACHE.get("ff_rows")
+        ff_urls = NEWS_CACHE.get("ff_urls") or {}
+        ff_etag = str(NEWS_CACHE.get("ff_etag") or "")
+        ff_last_mod = str(NEWS_CACHE.get("ff_last_mod") or "")
+        ff_nw_att = float(NEWS_CACHE.get("ff_nw_last_attempt") or 0.0)
+        ff_nw_rows = NEWS_CACHE.get("ff_nw_rows") or []
+        ff_nw_urls = NEWS_CACHE.get("ff_nw_urls") or {}
+        ff_version = str(NEWS_CACHE.get("ff_version") or "")
+        ff_changed_at = str(NEWS_CACHE.get("ff_changed_at") or "")
+        ff_new_count = int(NEWS_CACHE.get("ff_new_count") or 0)
+        prev_keys = NEWS_CACHE.get("ff_keys")
+        tv_ts = float(NEWS_CACHE.get("tv_ts") or 0.0)
+        tv_events = NEWS_CACHE.get("tv_events")
+        hl_ts = float(NEWS_CACHE.get("hl_ts") or 0.0)
+        hl_items = NEWS_CACHE.get("headlines")
+
+    # Tighten Actual lookup to 60s during ±10m window around any FF High/Medium release
+    active_window = False
+    if cached and isinstance(cached.get("events"), list):
+        active_window = any(
+            e.get("impact") in ("high", "medium") and -600.0 <= (float(e.get("ts") or 0.0) - now_t) <= 600.0
+            for e in cached["events"]
+        )
+    tv_ttl = 60.0 if active_window else TV_HL_CACHE_TTL
+
+    need_ff = (ff_rows is None and (now_t - ff_last_att) >= 60.0) or (ff_rows is not None and (now_t - ff_ts) >= FF_CACHE_TTL) or (force and (now_t - ff_last_att) >= 60.0)
+    need_tv = (tv_events is None and (now_t - last_att) >= 20.0) or (tv_events is not None and (now_t - tv_ts) >= tv_ttl) or (force and (now_t - last_att) >= 20.0)
+    # Politely check ff_calendar_nextweek.json (auto-merges pure FF next-week events the instant FF publishes it!)
+    need_nw = ((now_t - ff_nw_att) >= FF_NEXTWEEK_TTL) or (force and (now_t - ff_nw_att) >= 120.0)
+    need_hl = (hl_items is None and (now_t - last_att) >= 20.0) or (hl_items is not None and (now_t - hl_ts) >= FF_CACHE_TTL) or (force and (now_t - last_att) >= 20.0)
+
+    if cached and (not need_ff) and (not need_tv) and (not need_nw) and (not need_hl):
+        return {**cached, "active_window": active_window, "next_refresh_sec": 60 if active_window else int(TV_HL_CACHE_TTL)}
+
+    with LOCK:
+        NEWS_CACHE["last_attempt"] = now_t
+        if need_ff:
+            NEWS_CACHE["ff_last_attempt"] = now_t
+        if need_nw:
+            NEWS_CACHE["ff_nw_last_attempt"] = now_t
+
+    headers = {"User-Agent": "Mozilla/5.0 (compatible; GEX-Terminal/1.0)"}
+    err_notes: list[str] = []
+    ff_not_modified = False
+
+    def _pull_ff_xml(url: str) -> dict[tuple[str, str], str]:
+        u_map: dict[tuple[str, str], str] = {}
+        try:
+            rx = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(rx, timeout=6) as r2:
+                raw_xml = r2.read()
+            try:
+                root = ET.fromstring(raw_xml)
+            except ET.ParseError:
+                root = ET.fromstring(raw_xml.decode("windows-1252", "replace"))
+            for ev in root.findall("event"):
+                tt = (ev.findtext("title") or "").strip()
+                cc = (ev.findtext("country") or "").strip().upper()
+                uu = (ev.findtext("url") or "").strip()
+                if tt and cc and uu:
+                    u_map[(tt.lower(), cc)] = uu
+        except Exception:
+            pass
+        return u_map
+
+    def _pull_ff():
+        req_hdrs = dict(headers)
+        if ff_rows is not None:
+            if ff_etag:
+                req_hdrs["If-None-Match"] = ff_etag
+            if ff_last_mod:
+                req_hdrs["If-Modified-Since"] = ff_last_mod
+        req = urllib.request.Request("https://nfs.faireconomy.media/ff_calendar_thisweek.json", headers=req_hdrs)
+        try:
+            with urllib.request.urlopen(req, timeout=8) as r:
+                rows_j = json.loads(r.read().decode("utf-8"))
+                etag = str(r.headers.get("ETag") or "").strip()
+                lmod = str(r.headers.get("Last-Modified") or "").strip()
+            u_map = _pull_ff_xml("https://nfs.faireconomy.media/ff_calendar_thisweek.xml")
+            return False, rows_j, u_map, etag, lmod
+        except urllib.error.HTTPError as he:
+            if he.code == 304 and ff_rows is not None:
+                return True, ff_rows, ff_urls, ff_etag, ff_last_mod
+            raise
+
+    def _pull_ff_nextweek():
+        req = urllib.request.Request("https://nfs.faireconomy.media/ff_calendar_nextweek.json", headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=6) as r:
+                rows_n = json.loads(r.read().decode("utf-8"))
+            u_n = _pull_ff_xml("https://nfs.faireconomy.media/ff_calendar_nextweek.xml")
+            return rows_n, u_n
+        except urllib.error.HTTPError as he:
+            if he.code == 404:
+                return [], {}
+            return None, None
+        except Exception:
+            return None, None
+
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        f_ff = ex.submit(_pull_ff) if need_ff else None
+        f_tv = ex.submit(_fetch_tv_calendar_events) if need_tv else None
+        f_nw = ex.submit(_pull_ff_nextweek) if need_nw else None
+        f_hl = ex.submit(_fetch_macro_headlines) if need_hl else None
+
+        if f_ff is not None:
+            try:
+                not_mod, rows_res, urls_res, etag_res, lmod_res = f_ff.result()
+                ff_not_modified = not_mod
+                ff_rows, ff_urls = rows_res, urls_res
+                ff_etag, ff_last_mod = etag_res, lmod_res
+                ff_ts = now_t
+                with LOCK:
+                    NEWS_CACHE["ff_rows"] = ff_rows
+                    NEWS_CACHE["ff_urls"] = ff_urls
+                    NEWS_CACHE["ff_etag"] = ff_etag
+                    NEWS_CACHE["ff_last_mod"] = ff_last_mod
+                    NEWS_CACHE["ff_ts"] = now_t
+            except Exception as e:
+                err_notes.append(f"FF {type(e).__name__}: {e}")
+        if f_nw is not None:
+            try:
+                nw_r, nw_u = f_nw.result()
+                if nw_r is not None:
+                    ff_nw_rows, ff_nw_urls = nw_r, nw_u or {}
+                    with LOCK:
+                        NEWS_CACHE["ff_nw_rows"] = ff_nw_rows
+                        NEWS_CACHE["ff_nw_urls"] = ff_nw_urls
+            except Exception:
+                pass
+        if f_tv is not None:
+            try:
+                tv_events = f_tv.result()
+                tv_ts = now_t
+                with LOCK:
+                    NEWS_CACHE["tv_events"] = tv_events
+                    NEWS_CACHE["tv_ts"] = now_t
+            except Exception as e:
+                err_notes.append(f"TV {type(e).__name__}")
+        if f_hl is not None:
+            try:
+                hl_res = f_hl.result()
+                if hl_res:
+                    hl_items = hl_res
+                    hl_ts = now_t
+                    with LOCK:
+                        NEWS_CACHE["headlines"] = hl_items
+                        NEWS_CACHE["hl_ts"] = now_t
+            except Exception as e:
+                err_notes.append(f"HL {type(e).__name__}")
+
+    # Seed FF rows cleanly from disk cache during 429 cooldowns (strip stale merged actuals so TV re-matches cleanly!)
+    if ff_rows is None and NEWS_DISK_CACHE.exists():
+        try:
+            disk = json.loads(NEWS_DISK_CACHE.read_text(encoding="utf-8"))
+            seeded_rows: list[dict] = []
+            seeded_urls: dict[tuple[str, str], str] = {}
+            for ev in (disk.get("events") or []):
+                if ev.get("src") != "FF":
+                    continue
+                seeded_rows.append({
+                    "title": ev.get("title", ""),
+                    "country": ev.get("country", ""),
+                    "date": ev.get("date", ""),
+                    "impact": ev.get("impact", "low"),
+                    "forecast": ev.get("forecast", ""),
+                    "previous": ev.get("previous", ""),
+                })
+                if ev.get("url"):
+                    seeded_urls[(str(ev.get("title", "")).lower(), str(ev.get("country", "")).upper())] = str(ev["url"])
+            if seeded_rows:
+                ff_rows = seeded_rows
+                ff_urls = seeded_urls
+                if not ff_last_mod:
+                    ff_last_mod = str(disk.get("ff_last_mod_raw") or "")
+                err_notes.append("FF disk-seeded")
+        except Exception:
+            pass
+    if ff_rows is None:
+        raise RuntimeError(f"Forex Factory feed unavailable: {'; '.join(err_notes)}")
+
+    events: list[dict] = []
+    seen_ff_ev: set[tuple[float, str, str]] = set()
+    imp_map = {
+        "high": ("high", "ĐỎ", "RED"),
+        "medium": ("medium", "CAM", "ORANGE"),
+        "low": ("low", "VÀNG", "YELLOW"),
+        "holiday": ("holiday", "LỄ", "HOLIDAY"),
+    }
+    def _append_ff_batch(rows_in, url_map, week_tag: str) -> int:
+        added = 0
+        for row in (rows_in or []):
+            title = str(row.get("title") or "").strip()
+            ccy = str(row.get("country") or "").strip().upper()
+            raw_imp = str(row.get("impact") or "Low").strip().lower()
+            imp_key, imp_vi, imp_en = imp_map.get(raw_imp, ("low", "VÀNG", "YELLOW"))
+            raw_dt = str(row.get("date") or "").strip()
+            try:
+                ts_val = dt.datetime.fromisoformat(raw_dt).timestamp()
+            except Exception:
+                continue
+            ek = (round(ts_val, 1), ccy, title.lower())
+            if ek in seen_ff_ev:
+                continue
+            seen_ff_ev.add(ek)
+            events.append({
+                "title": title,
+                "country": ccy,
+                "date": raw_dt,
+                "ts": round(ts_val, 1),
+                "impact": imp_key,
+                "impact_vi": imp_vi,
+                "impact_en": imp_en,
+                "actual": "",
+                "forecast": str(row.get("forecast") or "").strip(),
+                "previous": str(row.get("previous") or "").strip(),
+                "url": (url_map or {}).get((title.lower(), ccy), "https://www.forexfactory.com/calendar"),
+                "src": "FF",
+                "week": week_tag,
+            })
+            added += 1
+        return added
+
+    ff_this_cnt = _append_ff_batch(ff_rows, ff_urls, "this")
+    ff_next_cnt = _append_ff_batch(ff_nw_rows, ff_nw_urls, "next")
+    ff_count = len(events)
+
+    # Detect genuine Forex Factory updates (new events / revised forecast / Sunday week rollover)
+    cur_sig = json.dumps(
+        [(e["ts"], e["country"], e["title"], e["impact"], e["forecast"], e["previous"]) for e in sorted(events, key=lambda x: (x["ts"], x["country"], x["title"]))],
+        ensure_ascii=False,
+    )
+    new_ver = hashlib.sha256(cur_sig.encode("utf-8")).hexdigest()[:12]
+    cur_keys = {(e["ts"], e["country"], e["title"].lower()) for e in events}
+    if new_ver != ff_version:
+        if prev_keys is not None:
+            ff_new_count = len(cur_keys - prev_keys)
+        else:
+            ff_new_count = 0
+        ff_version = new_ver
+        ff_changed_at = dt.datetime.now(dt.timezone.utc).strftime("%H:%M UTC")
+        with LOCK:
+            NEWS_CACHE["ff_version"] = ff_version
+            NEWS_CACHE["ff_changed_at"] = ff_changed_at
+            NEWS_CACHE["ff_new_count"] = ff_new_count
+            NEWS_CACHE["ff_keys"] = cur_keys
+    elif prev_keys is None:
+        with LOCK:
+            NEWS_CACHE["ff_keys"] = cur_keys
+
+    # Enrich ONLY the `actual` column on exact 1-to-1 verified Forex Factory rows (zero extra non-FF events!)
+    tv_list = list(tv_events or [])
+    used_tv: set[int] = set()
+    for fe in events:
+        if fe["impact"] == "holiday":
+            continue
+        best_idx = -1
+        best_sc = 0.0
+        for ti, te in enumerate(tv_list):
+            if ti in used_tv:
+                continue
+            sc = _match_score_ff_tv(fe, te)
+            if sc > best_sc:
+                best_sc = sc
+                best_idx = ti
+        if best_idx >= 0:
+            te = tv_list[best_idx]
+            used_tv.add(best_idx)
+            tb_key = (te["ts"], te["country"], te["title"].lower())
+            for ti2, te2 in enumerate(tv_list):
+                if ti2 not in used_tv and (te2["ts"], te2["country"], te2["title"].lower()) == tb_key:
+                    used_tv.add(ti2)
+            ff_ref = fe["forecast"] or fe["previous"]
+            act_s = _tv_fmt_val(te.get("_raw_actual"), te.get("_raw_unit"), te.get("_raw_scale"), ff_ref)
+            if act_s:
+                fe["actual"] = act_s
+        tone, inv = _ff_actual_tone(fe["title"], fe["actual"], fe["forecast"])
+        fe["actual_tone"] = tone
+        fe["inverse"] = inv
+
+    # Pure Forex Factory order: chronological, exact same rows as Forex Factory
+    events.sort(key=lambda x: (x["ts"], {"high": 0, "medium": 1, "low": 2, "holiday": 3}.get(x["impact"], 4)))
+    active_now = any(
+        e["impact"] in ("high", "medium") and -600.0 <= (e["ts"] - now_t) <= 600.0
+        for e in events
+    )
+    upcoming_cnt = sum(1 for e in events if e["impact"] != "holiday" and e["ts"] >= now_t - 300)
+    ff_lmod_ts = 0.0
+    if ff_last_mod:
+        try:
+            ff_lmod_ts = email.utils.parsedate_to_datetime(ff_last_mod).timestamp()
+        except Exception:
+            ff_lmod_ts = 0.0
+    counts = {
+        "high": sum(1 for e in events if e["impact"] == "high"),
+        "medium": sum(1 for e in events if e["impact"] == "medium"),
+        "low": sum(1 for e in events if e["impact"] == "low"),
+        "holiday": sum(1 for e in events if e["impact"] == "holiday"),
+        "total": len(events),
+        "ff": ff_count,
+        "ff_this": ff_this_cnt,
+        "ff_next": ff_next_cnt,
+        "upcoming": upcoming_cnt,
+        "tv_added": 0,
+        "headlines": len(hl_items or []),
+    }
+    fmt_hm = lambda t: dt.datetime.fromtimestamp(t, dt.timezone.utc).strftime("%H:%M UTC") if t > 0 else "--"
+    out = {
+        "events": events,
+        "headlines": list(hl_items or []),
+        "counts": counts,
+        "source": "Forex Factory (nfs.faireconomy.media)",
+        "stale": bool(err_notes),
+        "note": "; ".join(err_notes),
+        "updated": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+        "ff_updated": fmt_hm(ff_ts),
+        "ff_not_modified": ff_not_modified,
+        "ff_last_mod_raw": ff_last_mod,
+        "ff_last_mod_ts": round(ff_lmod_ts, 1),
+        "ff_version": ff_version,
+        "ff_changed_at": ff_changed_at,
+        "ff_new_count": ff_new_count,
+        "ff_nextweek_available": ff_next_cnt > 0,
+        "tv_updated": fmt_hm(tv_ts),
+        "hl_updated": fmt_hm(hl_ts),
+        "active_window": active_now,
+        "next_refresh_sec": 60 if active_now else int(TV_HL_CACHE_TTL),
+        "updated_ts": now_t,
+    }
+    with LOCK:
+        NEWS_CACHE["ts"] = now_t
+        NEWS_CACHE["data"] = out
+    try:
+        _atomic_write_text(NEWS_DISK_CACHE, json.dumps(out, ensure_ascii=False))
+    except Exception:
+        pass
+    return out
+
+
+def compute(symbol: str, dte_key: str, weight_mode: str = "oi") -> dict:
+    bundle = load_chain_bundle(symbol, dte_key, force=False)
+    tick = fetch_live_tick(bundle["sym"], bundle["under"], bundle["ref"], bundle["base_spot_u"], bundle["base_scale"])
+    frame, _, _, _ = compute_frame(bundle, tick, dte_key, weight_mode=weight_mode, include_heatmap=True)
+    update_radar_from_frame(frame)
+    return frame
+
+
+def ollama_health() -> dict:
+    try:
+        with urllib.request.urlopen(f"{OLLAMA}/api/tags", timeout=3) as r:
+            models = [m["name"] for m in json.loads(r.read().decode()).get("models", [])]
+        return {"ollama": True, "models": models}
+    except Exception as e:
+        return {"ollama": False, "models": [], "error": str(e)}
+
+
+def ollama_brief(d: dict, model: str = "qwen3:4b", lang: str = "vi") -> str:
+    gx = d.get("greeks_ext") or {}
+    gx_line = ""
+    if gx:
+        gx_line = (
+            f", Net Charm {float(gx.get('net_charm') or 0)/1e6:+.1f}M/d, "
+            f"Net Vanna {float(gx.get('net_vanna') or 0)/1e6:+.1f}M/1%, Max Pain {gx.get('max_pain')}"
+        )
+    if lang == "en":
+        prompt = (
+            "You are an institutional options dealer positioning (GEX/Charm/Vanna) desk strategist. "
+            "Write a sharp 6-bullet analysis in English covering: regime (+GEX vs -GEX), Call/Put Wall structure, "
+            "Zero Gamma flip behavior, hold vs break setups, Charm/Vanna drift context, and key risks/OI caveats.\n"
+            f"Symbol {d['symbol']} Spot {d['spot']}, Net GEX {d['net_gex']/1e9:.2f}B "
+            f"(Call +{d['call_gex']/1e9:.2f}B / Put {d['put_gex']/1e9:.2f}B), "
+            f"Call Wall {d['call_wall']}, Put Wall {d['put_wall']}, Gamma Flip {d['flip']}, "
+            f"Expected Move ±{d['em']} (IV {d['iv']}%){gx_line}, heaviest strikes near spot: {d['heavy']}."
+        )
+    else:
+        prompt = (
+            "Bạn là chuyên gia bàn giao dịch cấu trúc Gamma/Charm/Vanna (GEX). "
+            "Viết nhận định sắc nét bằng tiếng Việt (tối đa 6 gạch đầu dòng ngắn gọn): "
+            "regime (+GEX/-GEX), vùng Call/Put Wall, vai trò Zero Gamma Flip, kịch bản giữ/phá, "
+            "bối cảnh Charm/Vanna, và rủi ro OI tĩnh.\n"
+            f"Mã {d['symbol']} spot {d['spot']}, Net GEX {d['net_gex']/1e9:.2f}B "
+            f"(Call +{d['call_gex']/1e9:.2f}B / Put {d['put_gex']/1e9:.2f}B), "
+            f"Call Wall {d['call_wall']}, Put Wall {d['put_wall']}, Gamma Flip {d['flip']}, "
+            f"Expected move ±{d['em']} (IV {d['iv']}%){gx_line}, strike nặng nhất gần spot: {d['heavy']}."
+        )
+    body = json.dumps({"model": model, "prompt": prompt, "stream": False, "think": False,
+                       "options": {"temperature": 0.3, "num_predict": 680}}).encode()
+    req = urllib.request.Request(f"{OLLAMA}/api/generate", data=body, headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=180) as r:
+        txt = json.loads(r.read().decode()).get("response", "")
+    if "</think>" in txt:
+        txt = txt.split("</think>", 1)[1]
+    elif "<think>" in txt:
+        txt = txt.split("<think>", 1)[0]
+    return txt.strip()
+
+
+class LiveHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def handle_error(self, request, client_address):
+        _, exc, _ = sys.exc_info()
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, OSError)):
+            return
+        super().handle_error(request, client_address)
+
+
+class LiveHTTPServerV6(LiveHTTPServer):
+    address_family = socket.AF_INET6
+
+
+def _get_index_html_cached() -> tuple[bytes, bytes]:
+    p = ROOT / "index.html"
+    mt = p.stat().st_mtime_ns
+    with LOCK:
+        if _HTML_CACHE["mtime"] == mt and _HTML_CACHE["bytes"]:
+            return _HTML_CACHE["bytes"], _HTML_CACHE["gz"]  # type: ignore[return-value]
+    raw = p.read_bytes()
+    gz = gzip.compress(raw, compresslevel=5)
+    with LOCK:
+        _HTML_CACHE["mtime"] = mt
+        _HTML_CACHE["bytes"] = raw
+        _HTML_CACHE["gz"] = gz
+    return raw, gz
+
+
+class H(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def _send(self, code: int, body: bytes, ctype: str = "application/json", extra_headers: list[tuple[str, str]] | None = None, pre_gz: bytes | None = None):
+        ae = self.headers.get("Accept-Encoding", "")
+        use_gz = ("gzip" in ae.lower()) and (len(body) >= 4096)
+        payload = (pre_gz if pre_gz is not None else gzip.compress(body, compresslevel=5)) if use_gz else body
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(payload)))
+        if use_gz:
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
+        self.send_header("X-Robots-Tag", "noindex, nofollow, noarchive, nosnippet")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Cache-Control", "private, no-store")
+        if extra_headers:
+            for hk, hv in extra_headers:
+                self.send_header(hk, hv)
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def _is_authed(self) -> bool:
+        # Public mode enabled: no login/password wall for market data & terminal UI.
+        return True
+
+    def _is_local_owner(self) -> bool:
+        if os.environ.get("SPACE_ID") or os.environ.get("RENDER") or os.environ.get("CLOUD_PUBLIC") == "1":
+            return False
+        ip = str((self.client_address or ("", 0))[0] or "")
+        if ip not in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
+            return False
+        for hdr in ("CF-Connecting-IP", "X-Forwarded-For", "X-Real-IP", "True-Client-IP"):
+            if self.headers.get(hdr):
+                return False
+        return True
+
+    def _session_cookie_header(self, clear: bool = False) -> tuple[str, str]:
+        if clear:
+            return ("Set-Cookie", f"{COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0")
+        tok = make_session_token()
+        ttl = int(AUTH.get("session_ttl_sec", 315360000))
+        return ("Set-Cookie", f"{COOKIE_NAME}={tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age={ttl}")
+
+    def log_message(self, *a):
+        pass
+
+    def _handle_stream(self, sym: str, dte: str, weight: str):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache, no-transform")
+        self.send_header("Connection", "close")
+        self.send_header("X-Accel-Buffering", "no")
+        self.send_header("X-Robots-Tag", "noindex, nofollow, noarchive, nosnippet")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.end_headers()
+
+        sym_u = sym.upper().replace("/", "").strip()
+        fk = f"{sym_u}|{dte}|{weight}"
+
+        try:
+            bundle = load_chain_bundle(sym_u, dte, force=False)
+        except Exception as e:
+            err_payload = json.dumps({"error": str(e)}).encode("utf-8")
+            try:
+                self.wfile.write(b"event: err\ndata: " + err_payload + b"\n\n")
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                pass
+            return
+
+        now_init = time.time()
+        with LOCK:
+            LIVE_FRAME_LAST_SEEN[fk] = now_init
+            LIVE_TICK_LAST_SEEN[sym_u] = now_init
+        # Pre-seed Frame #1 from CACHE if available so SSE clients render immediately (<50ms)!
+        with LOCK:
+            _fc_exist = fk in LIVE_FRAME_CACHE
+            _c_hit = CACHE.get(fk)
+        if (not _fc_exist) and _c_hit:
+            try:
+                _cd = _c_hit[1]
+                _cb = json.dumps(_cd, separators=(",", ":")).encode("utf-8")
+                with LOCK:
+                    LIVE_FRAME_CACHE[fk] = {
+                        "ver": 0,
+                        "hm_ver": 1,
+                        "ts": now_init,
+                        "bytes": _cb,
+                        "bytes_slim": _cb,
+                        "spot": _cd.get("spot"),
+                        "bid": _cd.get("bid"),
+                        "ask": _cd.get("ask"),
+                        "feed_label": _cd.get("feed_label", ""),
+                        "contracts": _cd.get("contracts", 0),
+                        "chain_age_sec": _cd.get("chain_age_sec", 0),
+                    }
+            except Exception:
+                pass
+        ensure_frame_builder(sym_u, dte, weight)
+
+        # Wait briefly for initial complete frame (with heatmap)
+        for _ in range(100):
+            with LOCK:
+                if fk in LIVE_FRAME_CACHE:
+                    break
+            time.sleep(0.05)
+
+        last_sent_ver = -1
+        last_sent_hm_ver = 0
+        last_spot = None
+        tick_seq = 0
+
+        while True:
+            t_start = time.time()
+            try:
+                with LOCK:
+                    LIVE_FRAME_LAST_SEEN[fk] = t_start
+                    LIVE_TICK_LAST_SEEN[sym_u] = t_start
+                    fc = LIVE_FRAME_CACHE.get(fk)
+                    tc = LIVE_TICK_CACHE.get(sym_u)
+                    b_alive = fk in LIVE_FRAME_BUILDERS
+                if not b_alive:
+                    ensure_frame_builder(sym_u, dte, weight)
+                if not fc:
+                    time.sleep(0.1)
+                    continue
+                tick_seq += 1
+                if fc["ver"] != last_sent_ver:
+                    cur_hm_ver = int(fc.get("hm_ver") or 1)
+                    need_full = (last_sent_ver < 0) or (cur_hm_ver != last_sent_hm_ver)
+                    last_sent_ver = fc["ver"]
+                    last_sent_hm_ver = cur_hm_ver
+                    last_spot = fc["spot"]
+                    frame_bytes = fc["bytes"] if need_full else fc.get("bytes_slim", fc["bytes"])
+                    self.wfile.write(b"event: frame\ndata: " + frame_bytes + b"\n\n")
+                    self.wfile.flush()
+                else:
+                    tk = tc["tick"] if tc else None
+                    cur_spot = tk["spot"] if tk else fc["spot"]
+                    s_dir = "flat"
+                    if last_spot is not None:
+                        if cur_spot > last_spot:
+                            s_dir = "up"
+                        elif cur_spot < last_spot:
+                            s_dir = "down"
+                    last_spot = cur_spot
+                    tiny = {
+                        "symbol": bundle["sym"],
+                        "spot": cur_spot,
+                        "bid": tk["bid"] if tk else fc["bid"],
+                        "ask": tk["ask"] if tk else fc["ask"],
+                        "spot_dir": s_dir,
+                        "tick_seq": tick_seq,
+                        "ts": tk["ts"] if tk else t_start,
+                        "feed_label": tk["feed"] if tk else fc["feed_label"],
+                        "contracts": fc["contracts"],
+                        "chain_age_sec": fc["chain_age_sec"],
+                    }
+                    payload = json.dumps(tiny, separators=(",", ":")).encode("utf-8")
+                    self.wfile.write(b"event: tick\ndata: " + payload + b"\n\n")
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                return
+            except Exception as e:
+                err_payload = json.dumps({"error": str(e)}).encode("utf-8")
+                try:
+                    self.wfile.write(b"event: err\ndata: " + err_payload + b"\n\n")
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                    return
+                time.sleep(1.0)
+                continue
+
+            elapsed = time.time() - t_start
+            sleep_for = max(0.02, STREAM_INTERVAL_SEC - elapsed)
+            time.sleep(sleep_for)
+
+    def _handle_desk_stream(self, sym: str):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache, no-transform")
+        self.send_header("Connection", "close")
+        self.send_header("X-Accel-Buffering", "no")
+        self.send_header("X-Robots-Tag", "noindex, nofollow, noarchive, nosnippet")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.end_headers()
+
+        sym_u = sym.upper().replace("/", "").strip()
+        is_cry = sym_u in ("BTC", "ETH")
+        spec_d = TRADFI_TV_SPEC.get(sym_u)
+        tv_sym_d = spec_d[0] if spec_d else ""
+        has_live_tradfi = bool(tv_sym_d and tv_sym_d in TV_LIVE_STREAMS)
+        last_tape_seq = -1
+        last_depth_seq = -1
+        last_opt_seq = -1
+        last_wl_seq = -1
+        last_wl_push = 0.0
+        last_opt_poll = 0.0
+        last_tradfi_desk_poll = 0.0
+        last_beat = 0.0
+
+        while True:
+            t0 = time.time()
+            try:
+                with LOCK:
+                    cur_tape_seq = WS_TAPE_SEQ.get(sym_u, 0) if is_cry else (TRADFI_TAPE_SEQ.get(tv_sym_d, 0) if has_live_tradfi else 0)
+                    cur_depth_seq = WS_DEPTH_SEQ.get(sym_u, 0) if is_cry else (TRADFI_DEPTH_SEQ.get(tv_sym_d, 0) if has_live_tradfi else 0)
+                    cur_opt_seq = WS_OPT_SEQ.get(sym_u, 0) if is_cry else 0
+                    cur_wl_seq = WS_WL_SEQ
+                    ws_bn = bool(WS_STATUS.get("binance"))
+                    ws_tf = bool(WS_STATUS.get("tradfi") or WS_STATUS.get("biquote"))
+                    ws_bq = bool(WS_STATUS.get("biquote"))
+                    ws_db = bool(WS_STATUS.get("deribit"))
+
+                patch: dict[str, object] = {}
+                if is_cry:
+                    if cur_tape_seq != last_tape_seq:
+                        patch["tape"] = fetch_orderflow_desk(sym_u)
+                        last_tape_seq = cur_tape_seq
+                    if cur_depth_seq != last_depth_seq:
+                        patch["depth"] = fetch_orderbook_walls(sym_u)
+                        last_depth_seq = cur_depth_seq
+                    if cur_opt_seq != last_opt_seq:
+                        patch["option_flow"] = fetch_option_flow(sym_u)
+                        last_opt_seq = cur_opt_seq
+                else:
+                    if cur_tape_seq != last_tape_seq or (t0 - last_tradfi_desk_poll) >= 15.0:
+                        patch["tape"] = fetch_orderflow_desk(sym_u)
+                        last_tape_seq = cur_tape_seq
+                        last_tradfi_desk_poll = t0
+                    if cur_depth_seq != last_depth_seq or (t0 - last_opt_poll) >= 5.0:
+                        patch["depth"] = fetch_orderbook_walls(sym_u)
+                        last_depth_seq = cur_depth_seq
+                    if (t0 - last_opt_poll) >= 5.0 or last_opt_seq == -1:
+                        patch["option_flow"] = fetch_option_flow(sym_u)
+                        last_opt_seq = 0
+                        last_opt_poll = t0
+
+                if (cur_wl_seq != last_wl_seq and (t0 - last_wl_push) >= 0.5) or last_wl_seq == -1:
+                    patch["watchlist"] = get_watchlist_snapshot()
+                    last_wl_seq = cur_wl_seq
+                    last_wl_push = t0
+
+                if patch:
+                    patch["symbol"] = sym_u
+                    patch["ts_ms"] = int(t0 * 1000)
+                    patch["ws_binance"] = ws_bn
+                    patch["ws_tradfi"] = ws_tf
+                    patch["ws_biquote"] = ws_bq
+                    patch["ws_deribit"] = ws_db
+                    patch["of_venue"] = f"{sym_u}USDT" if is_cry else (tv_sym_d or sym_u)
+                    payload = json.dumps(patch, separators=(",", ":")).encode("utf-8")
+                    self.wfile.write(b"event: desk\ndata: " + payload + b"\n\n")
+                    self.wfile.flush()
+                    last_beat = t0
+                elif (t0 - last_beat) >= 0.45:
+                    beat = json.dumps({
+                        "ts_ms": int(t0 * 1000),
+                        "ws_binance": ws_bn,
+                        "ws_tradfi": ws_tf,
+                        "ws_biquote": ws_bq,
+                        "ws_deribit": ws_db,
+                        "of_venue": f"{sym_u}USDT" if is_cry else (tv_sym_d or sym_u),
+                        "symbol": sym_u,
+                    }, separators=(",", ":")).encode("utf-8")
+                    self.wfile.write(b"event: beat\ndata: " + beat + b"\n\n")
+                    self.wfile.flush()
+                    last_beat = t0
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                return
+            except Exception:
+                time.sleep(0.5)
+                continue
+            elapsed = time.time() - t0
+            time.sleep(max(0.02, DESK_INTERVAL_SEC - elapsed))
+
+    def do_POST(self):
+        u = urllib.parse.urlparse(self.path)
+        if u.path == "/api/login":
+            return self._send(200, b'{"ok":true,"public":true}')
+        if u.path == "/api/logout":
+            return self._send(200, b'{"ok":true}')
+        if u.path == "/api/feeds":
+            if not self._is_local_owner():
+                return self._send(403, b'{"ok":false,"error":"Feed configuration is restricted to localhost owner only"}')
+            try:
+                length = max(0, int(self.headers.get("Content-Length", "0") or 0))
+            except ValueError:
+                length = 0
+            if length == 0 or length > 8192:
+                return self._send(400, b'{"ok":false,"error":"Invalid payload length"}')
+            raw = self.rfile.read(length)
+            try:
+                body = json.loads(raw.decode("utf-8"))
+                if not isinstance(body, dict):
+                    raise ValueError("not dict")
+            except Exception:
+                return self._send(400, b'{"ok":false,"error":"Invalid JSON"}')
+            disk: dict = {}
+            if FEEDS_PATH.exists():
+                try:
+                    loaded = json.loads(FEEDS_PATH.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        disk = loaded
+                except Exception:
+                    disk = {}
+            changed = False
+            if body.get("clear_oanda"):
+                disk["oanda_api_key"] = ""
+                disk["oanda_account_id"] = ""
+                changed = True
+            else:
+                if str(body.get("oanda_api_key") or "").strip():
+                    disk["oanda_api_key"] = str(body["oanda_api_key"]).strip()
+                    changed = True
+                if str(body.get("oanda_account_id") or "").strip():
+                    disk["oanda_account_id"] = str(body["oanda_account_id"]).strip()
+                    changed = True
+                if body.get("oanda_env") in ("practice", "live") and disk.get("oanda_env") != body["oanda_env"]:
+                    disk["oanda_env"] = body["oanda_env"]
+                    changed = True
+            if body.get("clear_tradier"):
+                disk["tradier_api_key"] = ""
+                changed = True
+            else:
+                if str(body.get("tradier_api_key") or "").strip():
+                    disk["tradier_api_key"] = str(body["tradier_api_key"]).strip()
+                    changed = True
+                if body.get("tradier_env") in ("live", "sandbox") and disk.get("tradier_env") != body["tradier_env"]:
+                    disk["tradier_env"] = body["tradier_env"]
+                    changed = True
+            if changed:
+                _atomic_write_text(FEEDS_PATH, json.dumps(disk, indent=2))
+                new_feeds = _load_feeds()
+                with LOCK:
+                    FEEDS.update(new_feeds)
+                    CACHE.clear()
+                    CANDLE_CACHE.clear()
+                    CHAIN_CACHE.clear()
+                    LIVE_FRAME_CACHE.clear()
+                    LIVE_TICK_CACHE.clear()
+                    VP_REFS_CACHE.clear()
+                    SKEW_CACHE.clear()
+                    EM_STATS_CACHE.clear()
+                    OPT_FLOW_CACHE.clear()
+                    TAPE_CACHE.clear()
+                    RADAR_CACHE.clear()
+                    CVD_CACHE.clear()
+                    CVD_SUB_CACHE.clear()
+                    HIST_CACHE.clear()
+                    _BQ_QUOTE_CACHE.clear()
+                    _BQ_BARS_CACHE.clear()
+                    _SPX_BASIS_CACHE.clear()
+                    LAST_VALID_SCALE.clear()
+            tests = _test_feeds_live() if body.get("test", True) else {}
+            return self._send(200, json.dumps({"ok": True, **_feeds_public_status(), "tests": tests}).encode("utf-8"))
+        if u.path == "/api/snapshots":
+            if not self._is_authed():
+                return self._send(401, b'{"error":"Unauthorized"}')
+            q = urllib.parse.parse_qs(u.query)
+            sym = _clean_symbol((q.get("symbol") or ["BTC"])[0])
+            if not sym:
+                return self._send(400, b'{"ok":false,"error":"Invalid symbol"}')
+            try:
+                frame = compute(sym, "0dte", weight_mode="oi")
+                snap = record_gex_snapshot(frame, force=True)
+                return self._send(200, json.dumps({"ok": True, "taken": snap, **get_gex_snapshots(sym)}).encode("utf-8"))
+            except Exception as e:
+                return self._send(500, json.dumps({"ok": False, "error": str(e)}).encode("utf-8"))
+        return self._send(404, b'{"error":"not found"}')
+
+    def do_GET(self):
+        u = urllib.parse.urlparse(self.path)
+        q = urllib.parse.parse_qs(u.query)
+        clean_path = u.path.rstrip("/") or "/"
+
+        if clean_path == "/robots.txt":
+            return self._send(200, b"User-agent: *\nDisallow: /\n", "text/plain; charset=utf-8")
+
+        if clean_path in ("/favicon.ico", "/logo.svg"):
+            p_svg = ROOT / "logo.svg"
+            if p_svg.exists():
+                return self._send(200, p_svg.read_bytes(), "image/svg+xml; charset=utf-8")
+            svg_ic = b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="7" fill="#f8fafc"/><circle cx="15" cy="15" r="8" fill="none" stroke="#0f172a" stroke-width="2.8"/><path d="M19 19 L25 25" stroke="#059669" stroke-width="2.8" stroke-linecap="round"/></svg>'
+            return self._send(200, svg_ic, "image/svg+xml; charset=utf-8")
+
+        if clean_path == "/logo.png":
+            p_png = ROOT / "logo.png"
+            if p_png.exists():
+                return self._send(200, p_png.read_bytes(), "image/png")
+            return self._send(404, b"Not found", "text/plain; charset=utf-8")
+
+        if clean_path == "/ctrader/auth":
+            if not self._is_local_owner():
+                return self._send(403, b"<h2>Forbidden</h2><p>cTrader OAuth setup is restricted to localhost owner only.</p>", "text/html; charset=utf-8")
+            cid = str(FEEDS.get("ctrader_client_id") or "").strip()
+            if not cid:
+                return self._send(400, b"<h2>Quantira Terminal</h2><p>ctrader_client_id not configured yet.</p>", "text/html; charset=utf-8")
+            auth_url = (
+                "https://id.ctrader.com/my/settings/openapi/grantingaccess/"
+                f"?client_id={urllib.parse.quote(cid)}"
+                f"&redirect_uri={urllib.parse.quote('http://localhost:8765/ctrader/callback')}"
+                "&scope=accounts&product=web"
+            )
+            self.send_response(302)
+            self.send_header("Location", auth_url)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+
+        if clean_path == "/ctrader/callback":
+            if not self._is_local_owner():
+                return self._send(403, b"<h2>Forbidden</h2><p>cTrader OAuth callback is restricted to localhost owner only.</p>", "text/html; charset=utf-8")
+            code = (q.get("code") or [""])[0].strip()
+            if not code:
+                return self._send(400, b"<h2>Quantira Terminal</h2><p>Missing OAuth code parameter.</p>", "text/html; charset=utf-8")
+            cid = str(FEEDS.get("ctrader_client_id") or "").strip()
+            csec = str(FEEDS.get("ctrader_client_secret") or "").strip()
+            if cid and csec:
+                try:
+                    tok_url = (
+                        "https://openapi.ctrader.com/apps/token?grant_type=authorization_code"
+                        f"&code={urllib.parse.quote(code)}"
+                        f"&redirect_uri={urllib.parse.quote('http://localhost:8765/ctrader/callback')}"
+                        f"&client_id={urllib.parse.quote(cid)}"
+                        f"&client_secret={urllib.parse.quote(csec)}"
+                    )
+                    req = urllib.request.Request(tok_url, headers={"User-Agent": eng.UA, "Accept": "application/json"})
+                    with urllib.request.urlopen(req, timeout=10.0) as r:
+                        tj = json.loads(r.read().decode("utf-8"))
+                    acc_tok = str(tj.get("accessToken") or "").strip()
+                    if acc_tok:
+                        disk = json.loads(FEEDS_PATH.read_text(encoding="utf-8")) if FEEDS_PATH.exists() else {}
+                        disk["ctrader_access_token"] = acc_tok
+                        if tj.get("refreshToken"):
+                            disk["ctrader_refresh_token"] = str(tj["refreshToken"])
+                        FEEDS_PATH.write_text(json.dumps(disk, indent=2), encoding="utf-8")
+                        FEEDS.update(_load_feeds())
+                        return self._send(200, b"<h2>Quantira Terminal &mdash; cTrader Connected!</h2><p>Access token saved to feeds_config.json. Auto-discovering your cTrader account &amp; streaming Level 2 DOM now. Return to <a href='/'>Quantira Terminal</a>.</p>", "text/html; charset=utf-8")
+                    return self._send(502, f"<h2>cTrader Token Exchange Error</h2><pre>{tj}</pre>".encode("utf-8"), "text/html; charset=utf-8")
+                except Exception as exc:
+                    return self._send(502, f"<h2>cTrader Token Exchange Failed</h2><pre>{exc}</pre>".encode("utf-8"), "text/html; charset=utf-8")
+            return self._send(200, b"<h2>Quantira Terminal &mdash; cTrader OAuth Code Received</h2><p>Code captured. Save <code>ctrader_client_id</code> and <code>ctrader_client_secret</code> in <code>feeds_config.json</code> first.</p>", "text/html; charset=utf-8")
+
+        if u.path == "/enter":
+            self.send_response(302)
+            self.send_header("Location", "/")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+
+        if u.path in ("/", "/index.html"):
+            raw_h, gz_h = _get_index_html_cached()
+            return self._send(200, raw_h, "text/html; charset=utf-8", pre_gz=gz_h)
+
+        if u.path == "/api/feeds":
+            is_loc = self._is_local_owner()
+            run_test = is_loc and ((q.get("test") or ["0"])[0] == "1")
+            out = {**_feeds_public_status(), "is_local": is_loc}
+            if is_loc:
+                out["config_file"] = str(FEEDS_PATH)
+            if run_test:
+                out["tests"] = _test_feeds_live()
+            return self._send(200, json.dumps(out).encode("utf-8"))
+
+        if u.path == "/api/depth":
+            sym = _clean_symbol((q.get("symbol") or ["BTC"])[0])
+            if not sym:
+                return self._send(400, b'{"error":"Invalid symbol"}')
+            try:
+                return self._send(200, json.dumps(fetch_orderbook_walls(sym)).encode("utf-8"))
+            except Exception as e:
+                return self._send(500, json.dumps({"error": str(e)}).encode("utf-8"))
+
+        if u.path == "/api/hl_l2":
+            sym = _clean_symbol((q.get("symbol") or ["BTC"])[0])
+            if not sym:
+                return self._send(400, b'{"error":"Invalid symbol"}')
+            try:
+                return self._send(200, json.dumps(fetch_hyperliquid_l2(sym)).encode("utf-8"))
+            except Exception as e:
+                return self._send(500, json.dumps({"error": str(e)}).encode("utf-8"))
+
+        if u.path == "/api/futures_metrics":
+            sym = _clean_symbol((q.get("symbol") or ["BTC"])[0])
+            if not sym:
+                return self._send(400, b'{"error":"Invalid symbol"}')
+            try:
+                return self._send(200, json.dumps(fetch_futures_metrics(sym)).encode("utf-8"))
+            except Exception as e:
+                return self._send(500, json.dumps({"error": str(e)}).encode("utf-8"))
+
+        if u.path == "/api/snapshots":
+            sym = _clean_symbol((q.get("symbol") or ["BTC"])[0])
+            if not sym:
+                return self._send(400, b'{"error":"Invalid symbol"}')
+            return self._send(200, json.dumps(get_gex_snapshots(sym)).encode("utf-8"))
+
+        if u.path == "/api/watchlist":
+            return self._send(200, json.dumps(get_watchlist_snapshot()).encode("utf-8"))
+
+        if u.path == "/api/tape":
+            sym = _clean_symbol((q.get("symbol") or ["BTC"])[0])
+            if not sym:
+                return self._send(400, b'{"error":"Invalid symbol"}')
+            try:
+                return self._send(200, json.dumps(fetch_orderflow_desk(sym), separators=(",", ":")).encode("utf-8"))
+            except Exception as e:
+                return self._send(500, json.dumps({"error": str(e)}).encode("utf-8"))
+
+        if u.path == "/api/option_flow":
+            sym = _clean_symbol((q.get("symbol") or ["BTC"])[0])
+            if not sym:
+                return self._send(400, b'{"error":"Invalid symbol"}')
+            try:
+                return self._send(200, json.dumps(fetch_option_flow(sym), separators=(",", ":")).encode("utf-8"))
+            except Exception as e:
+                return self._send(500, json.dumps({"error": str(e)}).encode("utf-8"))
+
+        if u.path == "/api/vp_refs":
+            sym = _clean_symbol((q.get("symbol") or ["BTC"])[0])
+            if not sym:
+                return self._send(400, b'{"error":"Invalid symbol"}')
+            try:
+                return self._send(200, json.dumps(fetch_vp_refs(sym), separators=(",", ":")).encode("utf-8"))
+            except Exception as e:
+                return self._send(500, json.dumps({"error": str(e)}).encode("utf-8"))
+
+        if u.path == "/api/em_stats":
+            sym = _clean_symbol((q.get("symbol") or ["BTC"])[0])
+            if not sym:
+                return self._send(400, b'{"error":"Invalid symbol"}')
+            try:
+                return self._send(200, json.dumps(compute_em_stats(sym)).encode("utf-8"))
+            except Exception as e:
+                return self._send(500, json.dumps({"error": str(e)}).encode("utf-8"))
+
+        if u.path == "/api/health":
+            return self._send(200, json.dumps({
+                "ok": True,
+                "oanda_configured": bool(FEEDS.get("oanda_api_key") and FEEDS.get("oanda_account_id")),
+                "tradier_configured": bool(FEEDS.get("tradier_api_key")),
+                **ollama_health(),
+            }).encode())
+
+        if u.path == "/api/radar":
+            with LOCK:
+                items = [dict(RADAR_CACHE[s]) for s in RADAR_SYMS if s in RADAR_CACHE]
+            return self._send(200, json.dumps({
+                "items": items,
+                "symbols": list(RADAR_SYMS),
+                "updated": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+            }).encode())
+
+        if u.path == "/api/stream":
+            sym = _clean_symbol((q.get("symbol") or ["USTEC"])[0])
+            if not sym:
+                return self._send(400, b'{"error":"Invalid symbol"}')
+            dte = (q.get("dte") or ["0dte"])[0].lower()
+            if dte not in DTE_DAYS:
+                dte = "0dte"
+            weight = "vol_oi" if (q.get("weight") or ["oi"])[0].lower() in ("vol_oi", "vol", "volume") else "oi"
+            return self._handle_stream(sym, dte, weight)
+
+        if u.path == "/api/desk_stream":
+            sym = _clean_symbol((q.get("symbol") or ["BTC"])[0])
+            if not sym:
+                return self._send(400, b'{"error":"Invalid symbol"}')
+            return self._handle_desk_stream(sym)
+
+        if u.path == "/api/candles":
+            sym = _clean_symbol((q.get("symbol") or ["USTEC"])[0])
+            if not sym:
+                return self._send(400, b'{"error":"Invalid symbol"}')
+            tf = (q.get("tf") or ["m5"])[0]
+            tail_only = (q.get("tail") or ["0"])[0] == "1"
+            try:
+                out = fetch_superchart_candles(sym, tf, tail_only=tail_only)
+                return self._send(200, json.dumps(out, separators=(",", ":")).encode("utf-8"))
+            except Exception as e:
+                return self._send(500, json.dumps({"error": str(e)}).encode("utf-8"))
+
+        if u.path == "/api/cvd":
+            sym = _clean_symbol((q.get("symbol") or ["USTEC"])[0])
+            if not sym:
+                return self._send(400, b'{"error":"Invalid symbol"}')
+            tf = (q.get("tf") or ["m5"])[0]
+            try:
+                out = fetch_cvd_series(sym, tf)
+                return self._send(200, json.dumps(out, separators=(",", ":")).encode("utf-8"))
+            except Exception as e:
+                return self._send(500, json.dumps({"error": str(e)}).encode("utf-8"))
+
+        if u.path == "/api/corr":
+            try:
+                out = fetch_corr_snapshot()
+                return self._send(200, json.dumps(out, separators=(",", ":")).encode("utf-8"))
+            except Exception as e:
+                return self._send(500, json.dumps({"error": str(e)}).encode("utf-8"))
+
+        if u.path == "/api/skew":
+            sym = _clean_symbol((q.get("symbol") or ["USTEC"])[0])
+            if not sym:
+                return self._send(400, b'{"error":"Invalid symbol"}')
+            dte = (q.get("dte") or ["1m"])[0].lower()
+            if dte not in DTE_DAYS:
+                dte = "1m"
+            try:
+                out = fetch_skew_data(sym, dte_key=dte)
+                return self._send(200, json.dumps(out, separators=(",", ":")).encode("utf-8"))
+            except Exception as e:
+                return self._send(500, json.dumps({"error": str(e)}).encode("utf-8"))
+
+        if u.path == "/api/news":
+            force = (q.get("force") or ["0"])[0] == "1"
+            try:
+                out = fetch_forex_factory_news(force=force)
+                return self._send(200, json.dumps(out, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+            except Exception as e:
+                return self._send(500, json.dumps({"error": str(e)}).encode("utf-8"))
+
+        if u.path == "/api/gex":
+            sym = _clean_symbol((q.get("symbol") or ["USTEC"])[0])
+            if not sym:
+                return self._send(400, b'{"error":"Invalid symbol"}')
+            dte = (q.get("dte") or ["0dte"])[0].lower()
+            if dte not in DTE_DAYS:
+                dte = "0dte"
+            weight = "vol_oi" if (q.get("weight") or ["oi"])[0].lower() in ("vol_oi", "vol", "volume") else "oi"
+            force = (q.get("force") or ["0"])[0] == "1"
+            key = f"{sym}|{dte}|{weight}"
+            hit = None
+            try:
+                with LOCK:
+                    hit = CACHE.get(key)
+                if (not force) and hit and time.time() - hit[0] < CACHE_TTL:
+                    data = hit[1]
+                else:
+                    if force:
+                        load_chain_bundle(sym, dte, force=True)
+                    data = compute(sym, dte, weight_mode=weight)
+                    with LOCK:
+                        CACHE[key] = (time.time(), data)
+                        if weight in ("oi", ""):
+                            CACHE[f"{sym}|{dte}"] = (time.time(), data)
+                return self._send(200, json.dumps(data, separators=(",", ":")).encode("utf-8"))
+            except Exception as e:
+                if hit and hit[1]:
+                    return self._send(200, json.dumps({**hit[1], "stale": True}, separators=(",", ":")).encode("utf-8"))
+                return self._send(500, json.dumps({"error": str(e)}).encode())
+
+        if u.path == "/api/ai":
+            sym = _clean_symbol((q.get("symbol") or ["USTEC"])[0])
+            if not sym:
+                return self._send(400, b'{"error":"Invalid symbol"}')
+            dte = (q.get("dte") or ["0dte"])[0].lower()
+            if dte not in DTE_DAYS:
+                dte = "0dte"
+            weight = "vol_oi" if (q.get("weight") or ["oi"])[0].lower() in ("vol_oi", "vol", "volume") else "oi"
+            model = (q.get("model") or ["qwen3:4b"])[0]
+            lang = (q.get("lang") or ["vi"])[0]
+            key = f"{sym}|{dte}|{weight}"
+            with LOCK:
+                hit = CACHE.get(key) or (CACHE.get(f"{sym}|{dte}") if weight in ("oi", "") else None)
+            if not hit:
+                try:
+                    data = compute(sym, dte, weight_mode=weight)
+                    with LOCK:
+                        CACHE[key] = (time.time(), data)
+                        if weight in ("oi", ""):
+                            CACHE[f"{sym}|{dte}"] = (time.time(), data)
+                except Exception as e:
+                    return self._send(500, json.dumps({"error": str(e)}).encode())
+            else:
+                data = hit[1]
+            try:
+                return self._send(200, json.dumps({"text": ollama_brief(data, model=model, lang=lang), "model": model}).encode())
+            except Exception as e:
+                return self._send(500, json.dumps({"error": f"Ollama: {e}"}).encode())
+
+        self._send(404, b'{"error":"not found"}')
+
+
+if __name__ == "__main__":
+    print(f"Quantira Terminal (Public Mode · Live SSE Flow + Radar + Planner) running at http://0.0.0.0:{PORT}")
+    print(f"Local URL: http://localhost:{PORT}/")
+    print(f"Optional keys: OANDA={'ON' if FEEDS['oanda_api_key'] and FEEDS['oanda_account_id'] else 'OFF'}, TRADIER={'ON' if FEEDS['tradier_api_key'] else 'OFF'}, CTRADER={'ON' if FEEDS['ctrader_access_token'] else 'OFF'}")
+    start_realtime_ws_hub()
+    start_radar_thread()
+    # Bind IPv6 loopback (::1) alongside IPv4 so Windows `localhost` resolves in ~7ms instead of timing out 2.2s!
+    try:
+        srv_v6 = LiveHTTPServerV6(("::1", PORT), H)
+        threading.Thread(target=srv_v6.serve_forever, daemon=True).start()
+        print("IPv6 loopback listener enabled at http://[::1]:8765 (fast localhost!)")
+    except Exception as _e:
+        print(f"IPv6 loopback unavailable ({_e}); continuing on IPv4 0.0.0.0:{PORT}")
+    LiveHTTPServer(("0.0.0.0", PORT), H).serve_forever()

@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <radialGradient id="qfBg" cx="30%" cy="22%" r="85%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="65%" stop-color="#F8FAFC"/>
+      <stop offset="100%" stop-color="#EEF2F6"/>
+    </radialGradient>
+    <linearGradient id="qfNavy" x1="15%" y1="12%" x2="85%" y2="88%">
+      <stop offset="0%" stop-color="#0F172A"/>
+      <stop offset="55%" stop-color="#1E293B"/>
+      <stop offset="100%" stop-color="#334155"/>
+    </linearGradient>
+    <linearGradient id="qfFlow" x1="12%" y1="80%" x2="92%" y2="20%">
+      <stop offset="0%" stop-color="#2563EB"/>
+      <stop offset="52%" stop-color="#0891B2"/>
+      <stop offset="100%" stop-color="#059669"/>
+    </linearGradient>
+    <linearGradient id="qfTail" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#059669"/>
+    </linearGradient>
+    <filter id="qfShadow" x="-15%" y="-15%" width="130%" height="130%">
+      <feDropShadow dx="0" dy="10" stdDeviation="12" flood-color="#0F172A" flood-opacity="0.10"/>
+    </filter>
+  </defs>
+
+  <!-- Clean light institutional squircle backdrop -->
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#qfBg)" stroke="#E2E8F0" stroke-width="6"/>
+
+  <!-- Subtle architectural precision guide ring -->
+  <circle cx="246" cy="246" r="168" fill="none" stroke="#E2E8F0" stroke-width="2" stroke-dasharray="4 10" opacity="0.8"/>
+
+  <g filter="url(#qfShadow)">
+    <!-- Architectural 'Q' primary ring (precision open sweep at lower-right for flow tail) -->
+    <path d="M 358 296 A 124 124 0 1 1 366 216"
+          fill="none" stroke="url(#qfNavy)" stroke-width="44" stroke-linecap="round"/>
+
+    <!-- Inner liquidity orderflow wave gliding cleanly across the center -->
+    <path d="M 164 268 C 194 268, 206 204, 240 204 C 272 204, 282 260, 314 252 C 334 247, 346 226, 360 202"
+          fill="none" stroke="url(#qfFlow)" stroke-width="26" stroke-linecap="round" stroke-linejoin="round"/>
+
+    <!-- Crisp Q tail extending dynamically into the lower-right -->
+    <path d="M 294 294 L 386 384"
+          fill="none" stroke="url(#qfTail)" stroke-width="40" stroke-linecap="round"/>
+
+    <!-- Live orderflow liquidity bubble accent -->
+    <circle cx="366" cy="192" r="18" fill="#059669"/>
+    <circle cx="366" cy="192" r="8" fill="#FFFFFF" opacity="0.92"/>
+  </g>
+</svg>

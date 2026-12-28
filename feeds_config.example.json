@@ -1,0 +1,12 @@
+{
+  "oanda_api_key": "",
+  "oanda_account_id": "",
+  "oanda_env": "practice",
+  "tradier_api_key": "",
+  "tradier_env": "live",
+  "ctrader_client_id": "",
+  "ctrader_client_secret": "",
+  "ctrader_access_token": "",
+  "ctrader_account_id": "",
+  "ctrader_env": "demo"
+}

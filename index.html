@@ -2674,13 +2674,24 @@ function renderPicks(active) {
   }
 }
 
-// Health check -> populate Ollama models
+// Health check -> populate Ollama models or Cloud Quant Desk Engine
+window._IS_CLOUD_MODE = false;
 async function checkHealth() {
   try {
     const r = await fetch('/api/health');
     if (!r.ok) return;
     const j = await r.json();
     const sel = $('aiModel');
+    if (j.cloud) {
+      window._IS_CLOUD_MODE = true;
+      if (sel) sel.style.display = 'none';
+      $('aiBadge').textContent = '● QUANT DESK BRIEF · LIVE';
+      $('aiBadge').style.color = '#059669';
+      if ($('aiOut') && /Ollama/i.test($('aiOut').textContent || '')) {
+        $('aiOut').textContent = `Ready to generate live Quant Desk Brief for ${SC.sym || 'active asset'}. Click "ASK AI".`;
+      }
+      return;
+    }
     if (j.ollama && j.models && j.models.length) {
       sel.innerHTML = '';
       j.models.forEach((m) => {
@@ -2689,12 +2700,13 @@ async function checkHealth() {
         sel.appendChild(o);
       });
       $('aiBadge').textContent = `● LOCAL AI · OLLAMA (${j.models.length} MODELS)`;
+      $('aiBadge').style.color = '';
     } else {
-      $('aiBadge').textContent = '● LOCAL AI · OLLAMA OFFLINE';
-      $('aiBadge').style.color = '#ef4444';
+      $('aiBadge').textContent = '● QUANT DESK BRIEF · FALLBACK';
+      $('aiBadge').style.color = '#0284c7';
     }
   } catch {
-    $('aiBadge').textContent = '● LOCAL AI · OFFLINE';
+    $('aiBadge').textContent = '● QUANT DESK BRIEF · STANDBY';
   }
 }
 
@@ -2714,8 +2726,15 @@ function connectStream(symbol, dte, opts = {}) {
   const reloadChart = !(opts && opts.reloadChart === false);
   const symChangedNow = (sym !== SC.sym);
   if (symChangedNow) {
+    if (window._SYM_AC) { try { window._SYM_AC.abort(); } catch {} }
+    window._SYM_AC = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+    if (typeof window.__closeDeskStream === 'function') window.__closeDeskStream();
+    SC.syncInFlight = false;
+    SC.cvdInFlight = false;
     CLIENT_TICK_SEQ = 0;
     if ($('scSrc')) $('scSrc').textContent = `Loading ${sym}…`;
+  } else if (!window._SYM_AC && typeof AbortController !== 'undefined') {
+    window._SYM_AC = new AbortController();
   }
   try { localStorage.setItem('gex_sym', sym); } catch {}
   $('symInput').value = sym;
@@ -3218,7 +3237,8 @@ function syncActiveToRadar(d) {
 }
 
 async function pollRadar() {
-  if (document.hidden || PAUSED) return;
+  if (document.hidden || PAUSED || window._radarInFlight) return;
+  window._radarInFlight = true;
   try {
     const r = await fetch('/api/radar');
     if (!r.ok) return;
@@ -3228,7 +3248,9 @@ async function pollRadar() {
       renderRadar(RADAR_ITEMS);
       $('rdSub').textContent = `Live ${j.items.length}/6 assets · Updated ${new Date().toLocaleTimeString('en-GB', { hour12: false })} · Click card to switch`;
     }
-  } catch {}
+  } catch {} finally {
+    window._radarInFlight = false;
+  }
 }
 
 // 0. GEX SuperChart — Multi-Timeframe (M1-D1) + Frozen SVP + Session VWAP (1/2/3.2σ) + Continuous 60fps Live Candle
@@ -3412,14 +3434,21 @@ function _applyScPreset(name) {
 }
 
 async function _fetchCvdSeries(symU, tfL, seq) {
+  const key = `${symU}|${tfL}`;
+  if (SC.cvdInFlight && SC.cvdInFlightKey === key) return;
+  SC.cvdInFlight = true;
+  SC.cvdInFlightKey = key;
   try {
-    const res = await fetch(`/api/cvd?symbol=${encodeURIComponent(symU)}&tf=${encodeURIComponent(tfL)}`);
+    const sig = window._SYM_AC ? window._SYM_AC.signal : undefined;
+    const res = await fetch(`/api/cvd?symbol=${encodeURIComponent(symU)}&tf=${encodeURIComponent(tfL)}`, sig ? { signal: sig } : undefined);
     if (!res.ok) return;
     const j = await res.json();
     if (seq !== SC.reqSeq || symU !== SC.sym || tfL !== SC.tf) return;
     SC.cvdData = j;
     scheduleSuperChart();
-  } catch {}
+  } catch {} finally {
+    if (SC.cvdInFlightKey === key) SC.cvdInFlight = false;
+  }
 }
 
 function _startCvdSync() {
@@ -3490,6 +3519,8 @@ function _renderCorrBar() {
 
 let _CORR_SEQ = 0;
 async function _fetchCorrSnapshot() {
+  if (SC.corrInFlight) return;
+  SC.corrInFlight = true;
   const seq = ++_CORR_SEQ;
   try {
     const res = await fetch('/api/corr');
@@ -3498,7 +3529,9 @@ async function _fetchCorrSnapshot() {
     if (seq !== _CORR_SEQ) return;
     SC.corrData = j;
     _renderCorrBar();
-  } catch {}
+  } catch {} finally {
+    SC.corrInFlight = false;
+  }
 }
 
 function _startCorrSync() {
@@ -3670,7 +3703,8 @@ async function _fetchVpRefs(symU) {
   if (!symU) return;
   const seq = ++SC.vpRefsSeq;
   try {
-    const r = await fetch(`/api/vp_refs?symbol=${encodeURIComponent(symU)}`);
+    const sig = window._SYM_AC ? window._SYM_AC.signal : undefined;
+    const r = await fetch(`/api/vp_refs?symbol=${encodeURIComponent(symU)}`, sig ? { signal: sig } : undefined);
     if (!r.ok) return;
     const j = await r.json();
     if (seq !== SC.vpRefsSeq || symU !== SC.sym) return;
@@ -4178,7 +4212,8 @@ function _renderSkewPanel() {
 }
 async function _fetchSkewSnapshot(symU) {
   try {
-    const res = await fetch(`/api/skew?symbol=${encodeURIComponent(symU)}&dte=1m`);
+    const sig = window._SYM_AC ? window._SYM_AC.signal : undefined;
+    const res = await fetch(`/api/skew?symbol=${encodeURIComponent(symU)}&dte=1m`, sig ? { signal: sig } : undefined);
     if (!res.ok) return;
     const j = await res.json();
     if (symU !== SC.sym) return;
@@ -5244,10 +5279,12 @@ function _scMergeBars(incoming, feedId = '') {
 }
 
 async function _scSyncCandlesSilent() {
-  if (PAUSED || !SC.sym || SC.loading || SC.replay.active || document.hidden) return;
+  if (PAUSED || !SC.sym || SC.loading || SC.syncInFlight || SC.replay.active || document.hidden) return;
   const symU = SC.sym, tfL = SC.tf, seq = SC.reqSeq;
+  SC.syncInFlight = true;
   try {
-    const res = await fetch(`/api/candles?symbol=${encodeURIComponent(symU)}&tf=${encodeURIComponent(tfL)}&tail=1`);
+    const sig = window._SYM_AC ? window._SYM_AC.signal : undefined;
+    const res = await fetch(`/api/candles?symbol=${encodeURIComponent(symU)}&tf=${encodeURIComponent(tfL)}&tail=1`, sig ? { signal: sig } : undefined);
     if (!res.ok) return;
     const j = await res.json();
     if (seq !== SC.reqSeq || symU !== SC.sym || tfL !== SC.tf) return;
@@ -5264,13 +5301,15 @@ async function _scSyncCandlesSilent() {
       if ($('scSrc')) $('scSrc').textContent = `${SC.source} · ${SC.bars.length} bars · Drag to pan · Wheel to zoom`;
       scheduleSuperChart();
     }
-  } catch {}
+  } catch {} finally {
+    SC.syncInFlight = false;
+  }
 }
 
 function _startSuperChartSync() {
   if (SC.syncTimer) clearInterval(SC.syncTimer);
-  // Fast 3s live tail polling across ALL assets (Crypto Spot & Traditional Markets)
-  const ms = 3000;
+  // In-flight guarded live tail polling across ALL assets (never piles up on slow links)
+  const ms = 4000;
   SC.syncTimer = setInterval(_scSyncCandlesSilent, ms);
 }
 
@@ -5397,7 +5436,8 @@ async function loadSuperChart(sym, tf = SC.tf) {
   if ($('scHud')) $('scHud').textContent = `Loading ${symU} ${tfL.toUpperCase()}…`;
 
   try {
-    const res = await fetch(`/api/candles?symbol=${encodeURIComponent(symU)}&tf=${encodeURIComponent(tfL)}`);
+    const sig = window._SYM_AC ? window._SYM_AC.signal : undefined;
+    const res = await fetch(`/api/candles?symbol=${encodeURIComponent(symU)}&tf=${encodeURIComponent(tfL)}`, sig ? { signal: sig } : undefined);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const j = await res.json();
     if (seq !== SC.reqSeq) return;
@@ -9991,15 +10031,17 @@ function fmtAiMd(txt) {
     .replace(/^\s*[-*]\s+/gm, '• ');
 }
 
-// Local Ollama AI button
+// Local Ollama / Cloud Quant Desk Brief button
 $('aiBtn').onclick = async () => {
   if (!STATE || (SC.sym && STATE.symbol !== SC.sym)) return;
   const btn = $('aiBtn');
   const out = $('aiOut');
-  btn.disabled = true; btn.textContent = 'THINKING…';
+  btn.disabled = true; btn.textContent = 'ANALYZING…';
   out.className = 'ai-out muted';
   out.style.color = '';
-  out.textContent = `Running local model ${$('aiModel').value} offline on ${STATE.symbol}…`;
+  out.textContent = window._IS_CLOUD_MODE
+    ? `Generating live Quant Desk Brief for ${STATE.symbol}…`
+    : `Running ${$('aiModel').value} analysis on ${STATE.symbol}…`;
   try {
     const url = `/api/ai?symbol=${encodeURIComponent(STATE.symbol)}&dte=${encodeURIComponent($('dteSelect').value)}&model=${encodeURIComponent($('aiModel').value)}&lang=${encodeURIComponent($('aiLang').value)}`;
     const res = await fetch(url);
@@ -10010,7 +10052,7 @@ $('aiBtn').onclick = async () => {
   } catch (e) {
     out.className = 'ai-out';
     out.style.color = '#be123c';
-    out.textContent = `Ollama error: ${e.message}`;
+    out.textContent = `Analysis error: ${e.message}`;
   } finally {
     btn.disabled = false; btn.textContent = 'ASK AI';
   }
@@ -10497,11 +10539,14 @@ connectStream(initialSym, '0dte');
     } catch {}
   };
 
+  let futInFlight = false;
   const loadFutures = async () => {
-    if (PAUSED || document.hidden || !SC.sym) return;
+    if (PAUSED || document.hidden || !SC.sym || futInFlight) return;
     const symQ = SC.sym, seq = ++futSeq;
+    futInFlight = true;
     try {
-      const r = await fetch(`/api/futures_metrics?symbol=${encodeURIComponent(symQ)}`);
+      const sig = window._SYM_AC ? window._SYM_AC.signal : undefined;
+      const r = await fetch(`/api/futures_metrics?symbol=${encodeURIComponent(symQ)}`, sig ? { signal: sig } : undefined);
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       const j = await r.json();
       if (seq !== futSeq || symQ !== SC.sym) return;
@@ -10522,10 +10567,13 @@ connectStream(initialSym, '0dte');
       }
       el.innerHTML = parts.join('') || '<span style="color:#64748b;">Perp venues unreachable</span>';
     } catch (e) {
+      if (e && e.name === 'AbortError') return;
       if (seq === futSeq && symQ === SC.sym && !SC.futData) {
         const el = document.getElementById('futBody');
         if (el) el.innerHTML = `<span style="color:#be123c;">Unavailable (${_ffEsc(e.message || 'error')}) — retrying</span>`;
       }
+    } finally {
+      futInFlight = false;
     }
   };
 

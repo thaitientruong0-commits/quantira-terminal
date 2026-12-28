@@ -100,9 +100,14 @@ def _atomic_write_text(path: Path, text: str) -> None:
                 except Exception:
                     pass
 COOKIE_NAME = "gex_sess"
-STREAM_INTERVAL_SEC = 0.15
-DESK_INTERVAL_SEC = 0.15
+IS_CLOUD = bool(os.environ.get("RENDER") or os.environ.get("SPACE_ID") or os.environ.get("CLOUD_PUBLIC") == "1")
+STREAM_INTERVAL_SEC = 0.50 if IS_CLOUD else 0.15
+DESK_INTERVAL_SEC = 0.45 if IS_CLOUD else 0.15
 RADAR_SYMS = ("XAUUSD", "USTEC", "US500", "SPX", "BTC", "NVDA")
+_CBOE_RAW_CACHE: dict[str, tuple[float, float, dict[int, list[dict]]]] = {}
+_CBOE_LOCKS: dict[str, threading.Lock] = {}
+_CHAIN_LOCKS: dict[str, threading.Lock] = {}
+YAHOO_CRUMB_FAIL_UNTIL = 0.0
 RADAR_CACHE: dict[str, dict] = {}
 RADAR_STARTED = False
 WS_HUB_STARTED = False
@@ -1886,11 +1891,18 @@ def fetch_orderbook_walls(symbol: str) -> dict:
             with LOCK:
                 tc_s = LIVE_TICK_CACHE.get(sym_u)
                 ref_s = float((tc_s or {}).get("tick", {}).get("spot") or 0.0)
+            if ref_s <= 0 and sym_u in ("US500", "USTEC", "NAS100") and sym_u in BIQUOTE_MAP:
+                bq_ref = fetch_biquote_quote(BIQUOTE_MAP[sym_u])
+                if bq_ref and float(bq_ref.get("mid") or 0.0) > 0:
+                    ref_s = float(bq_ref["mid"])
             s_mid = (sb["bid"] + sb["ask"]) * 0.5
             if ref_s <= 0 or abs(s_mid - ref_s) / ref_s <= 0.03:
-                bid_p, ask_p = float(sb["bid"]), float(sb["ask"])
+                basis_s = 0.0
+                if sym_u in ("US500", "USTEC", "NAS100") and ref_s > 0 and abs(ref_s - s_mid) / s_mid <= 0.03:
+                    basis_s = ref_s - s_mid
+                bid_p, ask_p = float(sb["bid"]) + basis_s, float(sb["ask"]) + basis_s
                 bid_sz, ask_sz = float(sb.get("bid_size") or 0.0), float(sb.get("ask_size") or 0.0)
-                bbo_src = f"Sina {s_lbl} L1 BBO"
+                bbo_src = f"Sina {s_lbl} L1 BBO" + (f" · basis->{sym_u}" if abs(basis_s) > 0.05 else "")
     if bid_p <= 0 and sym_u in BIQUOTE_MAP:
         bq = fetch_biquote_quote(BIQUOTE_MAP[sym_u])
         if bq and bq.get("bid", 0) > 0 and bq.get("ask", 0) > 0:
@@ -2424,7 +2436,7 @@ def fetch_vp_refs(symbol: str) -> dict:
                 yh_sym = "GC=F"
             else:
                 yh_sym, _ = ALIASES.get(sym_u, (sym_u, None))
-            cookie_hdr, _ = get_yahoo_session()
+            cookie_hdr = get_yahoo_cookie_optional()
             enc = urllib.parse.quote(yh_sym, safe="")
             data = _yahoo_get_json(
                 f"https://query2.finance.yahoo.com/v8/finance/chart/{enc}?interval=5m&range=30d&includePrePost=true",
@@ -3001,7 +3013,7 @@ def fetch_orderflow_desk(symbol: str) -> dict:
     yh_1m_sym = "NQ=F" if sym_u in ("USTEC", "NAS100", "NQ") else ("ES=F" if sym_u in ("US500", "ES") else ("GC=F" if sym_u in ("GOLD", "GC") else ("^SPX" if sym_u in ("SPX", "SPXW") else "")))
     if yh_1m_sym:
         try:
-            cookie_hdr, _ = get_yahoo_session()
+            cookie_hdr = get_yahoo_cookie_optional()
             yd = _yh_fetch_sub(yh_1m_sym, "interval=1m&range=5d&includePrePost=true", cookie_hdr, 30.0, 8.0)
             res = yd["chart"]["result"][0]
             ts_l = res.get("timestamp") or []
@@ -3174,15 +3186,16 @@ def fetch_option_flow(symbol: str) -> dict:
                 "volume": int(vol),
                 "oi": int(oi),
                 "vol_oi": round(ratio, 2),
-                "iv": round(iv_v * 100.0, 1) if not is_broken_iv(iv_v) else None,
+                "iv": round(iv_v * 100.0, 1) if not is_broken_iv(iv_v, bid=c.get("bid"), ask=c.get("ask"), is_yahoo=bool(c.get("is_yahoo", True))) else None,
                 "premium_usd": round(prem_usd, 0),
                 "unusual": (oi > 0 and ratio >= 1.5 and vol >= 100),
             })
         cands.sort(key=lambda x: (-int(x["unusual"]), -x["volume"]))
+        is_cboe_ch = bool(contracts) and not bool(contracts[0].get("is_yahoo", True))
         out = {
             "symbol": sym_u,
             "mode": "chain_uoa",
-            "source": f"Yahoo OPRA Chain Vol/OI ({under} · live sweeps need paid OPRA feed)",
+            "source": f"{'Cboe' if is_cboe_ch else 'Yahoo'} OPRA Chain Vol/OI ({under} · live sweeps need paid OPRA feed)",
             "summary": {"call_vol": int(call_vol), "put_vol": int(put_vol), "count": len(cands[:30])},
             "items": cands[:30],
             "updated": dt.datetime.now(dt.timezone.utc).strftime("%H:%M:%S UTC"),
@@ -3215,21 +3228,40 @@ def is_broken_iv(iv: float, bid: float | None = None, ask: float | None = None, 
     )
 
 
+def get_yahoo_cookie_optional() -> str:
+    """Return cached Yahoo cookie if available, else empty string without ever blocking on getcrumb."""
+    with LOCK:
+        if YAHOO_SESS.get("cookie") and time.time() - float(YAHOO_SESS.get("ts") or 0.0) < YAHOO_SESS_TTL:
+            return str(YAHOO_SESS["cookie"])
+    return ""
+
+
 def get_yahoo_session(force: bool = False) -> tuple[str, str]:
-    """Thread-safe cached (cookie_header, crumb) session for Yahoo Finance."""
+    """Thread-safe cached (cookie_header, crumb) session for Yahoo Finance with 429 cooldown."""
+    global YAHOO_CRUMB_FAIL_UNTIL
     now_t = time.time()
     with LOCK:
         if not force and YAHOO_SESS["crumb"] and now_t - float(YAHOO_SESS["ts"]) < YAHOO_SESS_TTL:
             return str(YAHOO_SESS["cookie"]), str(YAHOO_SESS["crumb"])
+        if (not force) and now_t < YAHOO_CRUMB_FAIL_UNTIL:
+            raise RuntimeError("Yahoo crumb rate-limited (cooldown)")
     cj = http.cookiejar.CookieJar()
     opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
     opener.addheaders = [("User-Agent", eng.UA)]
     try:
-        opener.open("https://fc.yahoo.com", timeout=4).read()
+        opener.open("https://fc.yahoo.com", timeout=3).read()
     except Exception:
         pass
-    crumb = opener.open("https://query2.finance.yahoo.com/v1/test/getcrumb", timeout=5).read().decode("utf-8").strip()
+    try:
+        crumb = opener.open("https://query2.finance.yahoo.com/v1/test/getcrumb", timeout=4).read().decode("utf-8").strip()
+    except urllib.error.HTTPError as e:
+        if e.code in (429, 401, 403):
+            with LOCK:
+                YAHOO_CRUMB_FAIL_UNTIL = time.time() + 300.0
+        raise
     if not crumb:
+        with LOCK:
+            YAHOO_CRUMB_FAIL_UNTIL = time.time() + 120.0
         raise RuntimeError("Failed to obtain Yahoo Finance crumb.")
     cookie_hdr = "; ".join(f"{c.name}={c.value}" for c in cj)
     with LOCK:
@@ -3240,16 +3272,23 @@ def get_yahoo_session(force: bool = False) -> tuple[str, str]:
 
 
 def _yahoo_get_json(url: str, cookie_hdr: str, timeout: int = 8) -> dict:
-    req = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": eng.UA,
-            "Accept": "application/json",
-            "Cookie": cookie_hdr,
-        },
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    hdrs = {
+        "User-Agent": eng.UA,
+        "Accept": "application/json",
+    }
+    if cookie_hdr:
+        hdrs["Cookie"] = cookie_hdr
+    req = urllib.request.Request(url, headers=hdrs)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        if e.code == 429 and "query2.finance.yahoo.com" in url:
+            alt_url = url.replace("query2.finance.yahoo.com", "query1.finance.yahoo.com", 1)
+            req2 = urllib.request.Request(alt_url, headers={"User-Agent": eng.UA, "Accept": "application/json"})
+            with urllib.request.urlopen(req2, timeout=timeout) as resp2:
+                return json.loads(resp2.read().decode("utf-8"))
+        raise
 
 
 def fetch_yahoo_quotes(symbols: list[str]) -> dict[str, dict]:
@@ -3885,7 +3924,7 @@ _CBOE_OPT_SYM_RE = re.compile(r"^([A-Z0-9]+?)(\d{6})([CP])(\d{8})$")
 
 
 def fetch_cboe_contracts(ticker: str, max_expirations: int = 10) -> tuple[float, list[dict], int] | None:
-    """Official Cboe OPRA options chain via global CDN (1 gzip request, real IV/OI/Vol/Bid/Ask, zero 429 on cloud IPs)."""
+    """Official Cboe OPRA options chain via global CDN (single-flight cached, bounded RAM, zero 429 on cloud IPs)."""
     raw_t = str(ticker or "").strip().upper()
     idx_map = {
         "^SPX": "_SPX", "^GSPC": "_SPX", "SPX": "_SPX", "SPXW": "_SPX",
@@ -3894,88 +3933,116 @@ def fetch_cboe_contracts(ticker: str, max_expirations: int = 10) -> tuple[float,
         "^VIX": "_VIX", "VIX": "_VIX",
     }
     cboe_sym = idx_map.get(raw_t, raw_t.lstrip("^"))
-    url = f"https://cdn.cboe.com/api/global/delayed_quotes/options/{urllib.parse.quote(cboe_sym, safe='_')}.json"
-    req = urllib.request.Request(url, headers={
-        "User-Agent": eng.UA,
-        "Accept": "*/*",
-        "Referer": "https://www.cboe.com/delayed_quotes/",
-        "Origin": "https://www.cboe.com",
-        "Accept-Encoding": "gzip",
-    })
-    try:
-        with urllib.request.urlopen(req, timeout=14) as resp:
-            raw = resp.read()
-            if (resp.headers.get("Content-Encoding") or "").lower() == "gzip":
-                raw = gzip.decompress(raw)
-        payload = json.loads(raw.decode("utf-8"))
-        data = payload.get("data") or {}
-        spot = float(data.get("current_price") or data.get("last_trade_price") or data.get("close") or data.get("prev_day_close") or 0.0)
-        opts = data.get("options") or []
-        if spot <= 0.0 or not opts:
+    now_t = time.time()
+    cache_ttl = 120.0 if IS_CLOUD else 60.0
+    with LOCK:
+        hit = _CBOE_RAW_CACHE.get(cboe_sym)
+        sym_lock = _CBOE_LOCKS.setdefault(cboe_sym, threading.Lock())
+    if hit and (now_t - hit[0]) < cache_ttl:
+        spot_c, by_exp_c = hit[1], hit[2]
+        chosen_c = sorted(by_exp_c.keys())[:max_expirations]
+        out_c = [dict(x) for e_ts in chosen_c for x in by_exp_c[e_ts]]
+        if out_c:
+            return spot_c, out_c, len(chosen_c)
+
+    with sym_lock:
+        now_t = time.time()
+        with LOCK:
+            hit2 = _CBOE_RAW_CACHE.get(cboe_sym)
+        if hit2 and (now_t - hit2[0]) < cache_ttl:
+            spot_c, by_exp_c = hit2[1], hit2[2]
+            chosen_c = sorted(by_exp_c.keys())[:max_expirations]
+            out_c = [dict(x) for e_ts in chosen_c for x in by_exp_c[e_ts]]
+            if out_c:
+                return spot_c, out_c, len(chosen_c)
+
+        url = f"https://cdn.cboe.com/api/global/delayed_quotes/options/{urllib.parse.quote(cboe_sym, safe='_')}.json"
+        req = urllib.request.Request(url, headers={
+            "User-Agent": eng.UA,
+            "Accept": "*/*",
+            "Referer": "https://www.cboe.com/delayed_quotes/",
+            "Origin": "https://www.cboe.com",
+            "Accept-Encoding": "gzip",
+        })
+        try:
+            with urllib.request.urlopen(req, timeout=14) as resp:
+                raw = resp.read()
+                if (resp.headers.get("Content-Encoding") or "").lower() == "gzip":
+                    raw = gzip.decompress(raw)
+            payload = json.loads(raw.decode("utf-8"))
+            data = payload.get("data") or {}
+            spot = float(data.get("current_price") or data.get("last_trade_price") or data.get("close") or data.get("prev_day_close") or 0.0)
+            opts = data.get("options") or []
+            if spot <= 0.0 or not opts:
+                return None
+            now_ts = time.time()
+            parsed_by_exp: dict[int, list[dict]] = {}
+            for c in opts:
+                opt_s = str(c.get("option") or "").strip().upper()
+                m = _CBOE_OPT_SYM_RE.match(opt_s)
+                if not m:
+                    continue
+                root, ymd, cp, strike_raw = m.group(1), m.group(2), m.group(3), m.group(4)
+                if len(root) >= 2 and root[0] == "B" and root[1].isdigit():
+                    continue
+                try:
+                    yy = 2000 + int(ymd[0:2])
+                    mm = int(ymd[2:4])
+                    dd = int(ymd[4:6])
+                    exp_ts = int(dt.datetime(yy, mm, dd, 0, 0, tzinfo=dt.timezone.utc).timestamp())
+                except Exception:
+                    continue
+                exp_close = _us_exp_close_utc(exp_ts)
+                if exp_close < now_ts - 600.0:
+                    continue
+                strike = int(strike_raw) / 1000.0
+                if strike <= 0.0 or strike < spot * 0.65 or strike > spot * 1.35:
+                    continue
+                oi = float(c.get("open_interest") or 0.0)
+                vol = float(c.get("volume") or 0.0)
+                iv = float(c.get("iv") or 0.0)
+                if (oi <= 0.0 and vol <= 0.0) or iv <= 0.005 or iv > 4.0:
+                    continue
+                bid_p = float(c.get("bid") or 0.0)
+                ask_p = float(c.get("ask") or 0.0)
+                last_p = float(c.get("last_trade_price") or c.get("theo") or 0.0)
+                mid_p = (bid_p + ask_p) * 0.5 if (bid_p > 0.0 and ask_p > 0.0) else (last_p if last_p > 0.0 else 0.0)
+                t_years = max((exp_close - now_ts) / (365.0 * 86400.0), 1.0 / (365.0 * 24.0))
+                dte_days = max((exp_close - now_ts) / 86400.0, 1.0 / 24.0)
+                parsed_by_exp.setdefault(exp_ts, []).append({
+                    "strike": strike,
+                    "side": cp,
+                    "sgn": 1.0 if cp == "C" else -1.0,
+                    "oi": oi,
+                    "volume": vol,
+                    "iv": iv,
+                    "last": last_p,
+                    "bid": bid_p,
+                    "ask": ask_p,
+                    "mid": mid_p,
+                    "t_years": t_years,
+                    "dte_days": dte_days,
+                    "exp_ts": exp_ts,
+                    "contract_mult": 100.0,
+                    "is_yahoo": False,
+                })
+            if not parsed_by_exp:
+                return None
+            # Retain at most nearest 14 expirations in RAM to stay lean on 512MB cloud containers
+            keep_exps = sorted(parsed_by_exp.keys())[:14]
+            trimmed_by_exp = {e_ts: parsed_by_exp[e_ts] for e_ts in keep_exps}
+            with LOCK:
+                _CBOE_RAW_CACHE[cboe_sym] = (now_ts, spot, trimmed_by_exp)
+                if len(_CBOE_RAW_CACHE) > 8:
+                    for old_k in sorted(_CBOE_RAW_CACHE, key=lambda k: _CBOE_RAW_CACHE[k][0])[:-8]:
+                        _CBOE_RAW_CACHE.pop(old_k, None)
+            chosen_exps = keep_exps[:max_expirations]
+            contracts: list[dict] = [dict(x) for e_ts in chosen_exps for x in trimmed_by_exp[e_ts]]
+            if not contracts:
+                return None
+            return spot, contracts, len(chosen_exps)
+        except Exception:
             return None
-        now_ts = time.time()
-        parsed_by_exp: dict[int, list[dict]] = {}
-        for c in opts:
-            opt_s = str(c.get("option") or "").strip().upper()
-            m = _CBOE_OPT_SYM_RE.match(opt_s)
-            if not m:
-                continue
-            root, ymd, cp, strike_raw = m.group(1), m.group(2), m.group(3), m.group(4)
-            # Exclude non-standard binary/event roots (e.g. B1SPY, B1QQQ, B1GLD, B1VDA)
-            if len(root) >= 2 and root[0] == "B" and root[1].isdigit():
-                continue
-            try:
-                yy = 2000 + int(ymd[0:2])
-                mm = int(ymd[2:4])
-                dd = int(ymd[4:6])
-                exp_ts = int(dt.datetime(yy, mm, dd, 0, 0, tzinfo=dt.timezone.utc).timestamp())
-            except Exception:
-                continue
-            exp_close = _us_exp_close_utc(exp_ts)
-            if exp_close < now_ts - 600.0:
-                continue
-            strike = int(strike_raw) / 1000.0
-            if strike <= 0.0 or strike < spot * 0.65 or strike > spot * 1.35:
-                continue
-            oi = float(c.get("open_interest") or 0.0)
-            vol = float(c.get("volume") or 0.0)
-            iv = float(c.get("iv") or 0.0)
-            if (oi <= 0.0 and vol <= 0.0) or iv <= 0.005 or iv > 4.0:
-                continue
-            bid_p = float(c.get("bid") or 0.0)
-            ask_p = float(c.get("ask") or 0.0)
-            last_p = float(c.get("last_trade_price") or c.get("theo") or 0.0)
-            mid_p = (bid_p + ask_p) * 0.5 if (bid_p > 0.0 and ask_p > 0.0) else (last_p if last_p > 0.0 else 0.0)
-            t_years = max((exp_close - now_ts) / (365.0 * 86400.0), 1.0 / (365.0 * 24.0))
-            dte_days = max((exp_close - now_ts) / 86400.0, 1.0 / 24.0)
-            parsed_by_exp.setdefault(exp_ts, []).append({
-                "strike": strike,
-                "side": cp,
-                "sgn": 1.0 if cp == "C" else -1.0,
-                "oi": oi,
-                "volume": vol,
-                "iv": iv,
-                "last": last_p,
-                "bid": bid_p,
-                "ask": ask_p,
-                "mid": mid_p,
-                "t_years": t_years,
-                "dte_days": dte_days,
-                "exp_ts": exp_ts,
-                "contract_mult": 100.0,
-                "is_yahoo": False,
-            })
-        if not parsed_by_exp:
-            return None
-        chosen_exps = sorted(parsed_by_exp.keys())[:max_expirations]
-        contracts: list[dict] = []
-        for e_ts in chosen_exps:
-            contracts.extend(parsed_by_exp[e_ts])
-        if not contracts:
-            return None
-        return spot, contracts, len(chosen_exps)
-    except Exception:
-        return None
 
 
 def fetch_yahoo_contracts_fast(ticker: str, max_expirations: int = 10) -> tuple[float, list[dict], int]:
@@ -4114,7 +4181,7 @@ def fetch_realized_vol(under: str, sym: str) -> float:
             raw = eng.fetch_json(url, timeout=10)
             closes = [float(row[4]) for row in raw if row and float(row[4]) > 0]
         else:
-            cookie_hdr, _ = get_yahoo_session()
+            cookie_hdr = get_yahoo_cookie_optional()
             enc = urllib.parse.quote(under, safe="")
             url = f"https://query2.finance.yahoo.com/v8/finance/chart/{enc}?interval=1d&range=2mo"
             data = _yahoo_get_json(url, cookie_hdr, timeout=8)
@@ -4199,7 +4266,7 @@ def fetch_intraday_series(
                     })
                 source_lbl = f"Biquote {bq_target} {interval} Live (OANDA-aligned) + {under} Chain"
         if not bars and sym not in ("BTC", "ETH"):
-            cookie_hdr, _ = get_yahoo_session()
+            cookie_hdr = get_yahoo_cookie_optional()
             # Prefer live 23h/day futures 5m OHLC for CME/Gold aliases so auction wicks stay live
             bar_candidates: list[tuple[str, bool]] = []
             if ref in ("NQ=F", "ES=F", "GC=F"):
@@ -4670,7 +4737,7 @@ def get_fast_live_tick(sym: str, under: str, ref: str | None, base_spot_u: float
 
 
 def load_chain_bundle(symbol: str, dte_key: str, force: bool = False) -> dict:
-    """Load and cache options chain + base scale + intraday bars with stale-while-revalidate & parallel fetches."""
+    """Load and cache options chain + base scale + intraday bars with single-flight dedup & bounded RAM."""
     sym = symbol.upper().replace("/", "").strip()
     key = f"{sym}|{dte_key}"
     now_t = time.time()
@@ -4684,6 +4751,23 @@ def load_chain_bundle(symbol: str, dte_key: str, force: bool = False) -> dict:
             if age < CHAIN_MAX_STALE:
                 trigger_chain_refresh_async(sym, dte_key)
                 return hit
+
+    with LOCK:
+        c_lock = _CHAIN_LOCKS.setdefault(key, threading.Lock())
+    with c_lock:
+        if not force:
+            now_t = time.time()
+            with LOCK:
+                hit2 = CHAIN_CACHE.get(key)
+            if hit2 and (now_t - hit2["fetched_at"]) < CHAIN_TTL:
+                return hit2
+        return _load_chain_bundle_unlocked(sym, dte_key, force=force)
+
+
+def _load_chain_bundle_unlocked(sym: str, dte_key: str, force: bool = False) -> dict:
+    key = f"{sym}|{dte_key}"
+    symbol = sym
+    now_t = time.time()
 
     under, ref = ALIASES.get(sym, (sym, None))
     base_scale = 1.0
@@ -4834,6 +4918,9 @@ def load_chain_bundle(symbol: str, dte_key: str, force: bool = False) -> dict:
     }
     with LOCK:
         CHAIN_CACHE[key] = bundle
+        if len(CHAIN_CACHE) > 10:
+            for old_k in sorted(CHAIN_CACHE, key=lambda k: float(CHAIN_CACHE[k].get("fetched_at") or 0.0))[:-10]:
+                CHAIN_CACHE.pop(old_k, None)
     return bundle
 
 
@@ -5744,12 +5831,18 @@ def start_radar_thread() -> None:
         RADAR_STARTED = True
 
     def _radar_loop() -> None:
+        if IS_CLOUD:
+            time.sleep(6.0)
+        bg_syms = ("XAUUSD", "USTEC", "US500", "BTC", "NVDA") if IS_CLOUD else RADAR_SYMS
+        min_age = 90.0 if IS_CLOUD else 15.0
+        gap_s = 3.0 if IS_CLOUD else 0.8
+        loop_s = 30.0 if IS_CLOUD else 10.0
         while True:
-            for sym in RADAR_SYMS:
+            for sym in bg_syms:
                 try:
                     with LOCK:
                         cur = RADAR_CACHE.get(sym)
-                    if cur and time.time() - cur["updated_ts"] < 15.0:
+                    if cur and time.time() - cur["updated_ts"] < min_age:
                         continue
                     frame = compute(sym, "0dte", weight_mode="oi")
                     ts_r = time.time()
@@ -5762,8 +5855,8 @@ def start_radar_thread() -> None:
                     record_gex_snapshot(frame, force=False)
                 except Exception:
                     pass
-                time.sleep(0.8)
-            time.sleep(10.0)
+                time.sleep(gap_s)
+            time.sleep(loop_s)
 
     threading.Thread(target=_radar_loop, daemon=True, name="radar-gex-loop").start()
 
@@ -7898,7 +7991,7 @@ def ensure_frame_builder(sym_u: str, dte: str, weight: str) -> None:
                 t0 = time.time()
                 with LOCK:
                     last_seen = LIVE_FRAME_LAST_SEEN.get(fk, 0.0)
-                if t0 - last_seen > 45.0:
+                if t0 - last_seen > (15.0 if IS_CLOUD else 45.0):
                     return
                 try:
                     with LOCK:
@@ -7917,7 +8010,7 @@ def ensure_frame_builder(sym_u: str, dte: str, weight: str) -> None:
                         or prev_spot is None
                         or tick["spot"] != prev_spot
                         or bundle["fetched_at"] != last_chain_ts
-                        or (t0 - last_build_ts) >= 0.6
+                        or (t0 - last_build_ts) >= (2.5 if IS_CLOUD else 0.6)
                     )
                     if need_build:
                         ver += 1
@@ -8070,7 +8163,7 @@ def _fetch_yahoo_hist_prefix(sym_u: str, tf_l: str, tf_sec: int, yh_iv: str) -> 
 
     tmp: list[dict] = []
     try:
-        cookie_hdr, _ = get_yahoo_session()
+        cookie_hdr = get_yahoo_cookie_optional()
         enc = urllib.parse.quote(yh_sym, safe="")
         url = f"https://query2.finance.yahoo.com/v8/finance/chart/{enc}?{q_str}"
         data = _yahoo_get_json(url, cookie_hdr, timeout=10)
@@ -8200,7 +8293,7 @@ def _enrich_bars_with_tradfi_subbars(sym_u: str, tf_l: str, tf_sec: int, bars: l
     yh_sub: list[tuple[int, float, float, float, float, float]] = []
     if yh_vol_sym:
         try:
-            cookie_hdr, _ = get_yahoo_session()
+            cookie_hdr = get_yahoo_cookie_optional()
             if tf_l in ("m1", "m3", "m5"):
                 q_sub = "interval=1m&range=1d&includePrePost=true" if tail_only else "interval=1m&range=5d&includePrePost=true"
                 yh_sub = _extract_yh_sub_bars(_yh_fetch_sub(yh_vol_sym, q_sub, cookie_hdr, 8.0 if tail_only else 35.0, 8.0))
@@ -8631,7 +8724,7 @@ def fetch_superchart_candles(symbol: str, tf: str = "m5", tail_only: bool = Fals
         else:
             candidates.append((under, False))
 
-        cookie_hdr, _ = get_yahoo_session()
+        cookie_hdr = get_yahoo_cookie_optional()
         for yh_sym, need_basis in candidates:
             enc = urllib.parse.quote(yh_sym, safe="")
             try:
@@ -8822,8 +8915,9 @@ def fetch_superchart_candles(symbol: str, tf: str = "m5", tail_only: bool = Fals
     }
     with LOCK:
         CANDLE_CACHE[ck] = (now_t, out)
-        if len(CANDLE_CACHE) > 64:
-            for ok in sorted(CANDLE_CACHE, key=lambda k: CANDLE_CACHE[k][0])[:-64]:
+        cap_c = 24 if IS_CLOUD else 64
+        if len(CANDLE_CACHE) > cap_c:
+            for ok in sorted(CANDLE_CACHE, key=lambda k: CANDLE_CACHE[k][0])[:-cap_c]:
                 CANDLE_CACHE.pop(ok, None)
     return out
 
@@ -9287,7 +9381,7 @@ def fetch_cvd_series(symbol: str, tf: str = "m5") -> dict:
             tv_data: dict[tuple[str, str, bool], list[tuple[int, float, float, float, float, float]]] = {}
             with ThreadPoolExecutor(max_workers=max(2, len(yh_layers) + 1)) as ex:
                 f_tv = ex.submit(_fetch_tv_bars_batch, tv_reqs, 4.5) if tv_reqs else None
-                cookie_hdr, _ = get_yahoo_session() if yh_sym else ("", "")
+                cookie_hdr = get_yahoo_cookie_optional() if yh_sym else ""
                 f_yh = [
                     (iv_lbl, ex.submit(_yh_fetch_sub, yh_sym, q_str, cookie_hdr, ttl_l, tmo_l))
                     for (iv_lbl, q_str, ttl_l, tmo_l) in yh_layers
@@ -9489,6 +9583,10 @@ def fetch_cvd_series(symbol: str, tf: str = "m5") -> dict:
     if deltas:
         with LOCK:
             CVD_CACHE[ck] = (now_t, out)
+            cap_cvd = 16 if IS_CLOUD else 48
+            if len(CVD_CACHE) > cap_cvd:
+                for ok in sorted(CVD_CACHE, key=lambda k: CVD_CACHE[k][0])[:-cap_cvd]:
+                    CVD_CACHE.pop(ok, None)
     elif hit and hit[1]:
         return {**hit[1], "stale": True}
     return out
@@ -9512,7 +9610,7 @@ def fetch_corr_snapshot() -> dict:
         ("GC", "GC=F", "GC=F"),
     ]
     try:
-        qs = fetch_yahoo_quotes([t for _, t, _ in yh_map])
+        qs = {} if IS_CLOUD else fetch_yahoo_quotes([t for _, t, _ in yh_map])
         for key, tk, lbl in yh_map:
             q = qs.get(tk) or {}
             px = float(q.get("regularMarketPrice") or 0.0)
@@ -9530,6 +9628,31 @@ def fetch_corr_snapshot() -> dict:
                     "state": str(q.get("marketState") or ""),
                     "source": "Yahoo",
                 }
+        missing_yh = [(key, tk, lbl) for key, tk, lbl in yh_map if key not in items]
+        if missing_yh:
+            def _chart_q(spec_t):
+                k_i, tk_i, lb_i = spec_t
+                try:
+                    enc_i = urllib.parse.quote(tk_i, safe="")
+                    d_i = _yahoo_get_json(f"https://query1.finance.yahoo.com/v8/finance/chart/{enc_i}?interval=1d&range=2d", "", timeout=5)
+                    meta_i = d_i["chart"]["result"][0]["meta"]
+                    px_i = float(meta_i.get("regularMarketPrice") or 0.0)
+                    prev_i = float(meta_i.get("chartPreviousClose") or meta_i.get("previousClose") or 0.0)
+                    if px_i > 0:
+                        pct_i = ((px_i - prev_i) / prev_i * 100.0) if prev_i > 0 else 0.0
+                        return k_i, {
+                            "sym": k_i, "label": lb_i, "ticker": tk_i,
+                            "price": round(px_i, 3 if k_i in ("DXY", "US10Y") else 2),
+                            "chg_pct": round(pct_i, 2),
+                            "state": "LIVE", "source": "Yahoo v8",
+                        }
+                except Exception:
+                    return None
+                return None
+            with ThreadPoolExecutor(max_workers=len(missing_yh)) as ex_q:
+                for res_q in ex_q.map(_chart_q, missing_yh):
+                    if res_q:
+                        items[res_q[0]] = res_q[1]
     except Exception:
         pass
 
@@ -10565,12 +10688,54 @@ def compute(symbol: str, dte_key: str, weight_mode: str = "oi") -> dict:
 
 
 def ollama_health() -> dict:
+    if IS_CLOUD:
+        return {"ollama": False, "cloud": True, "models": []}
     try:
         with urllib.request.urlopen(f"{OLLAMA}/api/tags", timeout=3) as r:
             models = [m["name"] for m in json.loads(r.read().decode()).get("models", [])]
-        return {"ollama": True, "models": models}
+        return {"ollama": True, "cloud": False, "models": models}
     except Exception as e:
-        return {"ollama": False, "models": [], "error": str(e)}
+        return {"ollama": False, "cloud": False, "models": [], "error": str(e)}
+
+
+def _deterministic_quant_brief(d: dict, lang: str = "vi") -> str:
+    sym = str(d.get("symbol") or "")
+    spot = float(d.get("spot") or 0.0)
+    ng = float(d.get("net_gex") or 0.0)
+    cg = float(d.get("call_gex") or 0.0)
+    pg = float(d.get("put_gex") or 0.0)
+    cw = float(d.get("call_wall") or 0.0)
+    pw = float(d.get("put_wall") or 0.0)
+    fl = float(d.get("flip") or 0.0)
+    em = float(d.get("em") or 0.0)
+    iv = float(d.get("iv") or 0.0)
+    gx = d.get("greeks_ext") or {}
+    chm = float(gx.get("net_charm") or 0.0) / 1e6
+    van = float(gx.get("net_vanna") or 0.0) / 1e6
+    mp = gx.get("max_pain")
+    pos_gex = (ng >= 0.0) and (not d.get("flip_exists", True) or spot >= fl)
+    fp = lambda v: f"{v:,.2f}" if abs(v) < 10000 else f"{v:,.1f}"
+    if lang == "en":
+        reg = "+GEX (Dealer Long Gamma — mean-reverting, dampened volatility)" if pos_gex else "-GEX (Dealer Short Gamma — trend-amplifying, expanded range)"
+        lines = [
+            f"- **Regime ({sym} @ {fp(spot)})**: {reg}. Net GEX **{ng/1e9:+.2f}B** (Call +{cg/1e9:.2f}B / Put {pg/1e9:.2f}B).",
+            f"- **Core Structural Walls**: Call Wall **{fp(cw)}** ({(cw-spot)/max(spot,1e-6)*100:+.2f}%) caps upside pin; Put Wall **{fp(pw)}** ({(pw-spot)/max(spot,1e-6)*100:+.2f}%) anchors downside support.",
+            f"- **Zero Gamma Flip ({fp(fl)})**: Above Flip favors fade-extremes & dip absorption; sustained break below Flip flips dealer hedging into momentum selling.",
+            f"- **Expected Move & Pin**: 1D Expected Move **±{fp(em)}** (ATM IV **{iv:.1f}%**)" + (f" · Max Pain **{fp(float(mp))}**." if mp else "."),
+            f"- **Charm & Vanna Drift**: Net Charm **{chm:+.1f}M/day** · Net Vanna **{van:+.1f}M/1% IV** — watch time-decay support into close and IV compression/expansion reactions.",
+            "- **Desk Caveat**: OI positioning updates EOD while intraday tape/DOM shifts dynamically — confirm wall reactions with live Order Flow & CVD absorption.",
+        ]
+        return "\n".join(lines)
+    reg_vi = "+GEX (Dealer Long Gamma — nén biên độ, ưu tiên hồi về vùng cân bằng)" if pos_gex else "-GEX (Dealer Short Gamma — khuếch đại xu hướng, dễ trượt giá mạnh)"
+    lines_vi = [
+        f"- **Trạng thái Regime ({sym} @ {fp(spot)})**: {reg_vi}. Net GEX **{ng/1e9:+.2f}B** (Call +{cg/1e9:.2f}B / Put {pg/1e9:.2f}B).",
+        f"- **Tường Call / Put Wall**: Call Wall **{fp(cw)}** ({(cw-spot)/max(spot,1e-6)*100:+.2f}%) là kháng cự ghim đỉnh chính; Put Wall **{fp(pw)}** ({(pw-spot)/max(spot,1e-6)*100:+.2f}%) là vùng đỡ chủ chốt.",
+        f"- **Mốc chuyển pha Zero Gamma ({fp(fl)})**: Giá giữ trên Flip ưu tiên chiến lược hấp thụ tại biên; phá thủng bền dưới Flip sẽ kích hoạt phòng vệ cùng chiều làm biên độ mở rộng.",
+        f"- **Biên độ kỳ vọng & Max Pain**: 1D Expected Move **±{fp(em)}** (ATM IV **{iv:.1f}%**)" + (f" · Max Pain **{fp(float(mp))}**." if mp else "."),
+        f"- **Dòng chảy Charm & Vanna**: Net Charm **{chm:+.1f}M/ngày** · Net Vanna **{van:+.1f}M/1% IV** — chú ý lực kéo theo thời gian về cuối phiên và phản ứng khi IV co giãn.",
+        "- **Lưu ý rủi ro**: Open Interest cập nhật theo chu kỳ sàn; luôn xác nhận điểm vào tại Wall/Flip bằng lực hấp thụ Order Flow, Tape và CVD thực tế.",
+    ]
+    return "\n".join(lines_vi)
 
 
 def ollama_brief(d: dict, model: str = "qwen3:4b", lang: str = "vi") -> str:
@@ -10617,6 +10782,7 @@ def ollama_brief(d: dict, model: str = "qwen3:4b", lang: str = "vi") -> str:
 class LiveHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    request_queue_size = 128
 
     def handle_error(self, request, client_address):
         _, exc, _ = sys.exc_info()
@@ -10883,7 +11049,7 @@ class H(BaseHTTPRequestHandler):
                         last_opt_seq = 0
                         last_opt_poll = t0
 
-                if (cur_wl_seq != last_wl_seq and (t0 - last_wl_push) >= 0.5) or last_wl_seq == -1:
+                if (cur_wl_seq != last_wl_seq and (t0 - last_wl_push) >= (2.0 if IS_CLOUD else 0.5)) or last_wl_seq == -1:
                     patch["watchlist"] = get_watchlist_snapshot()
                     last_wl_seq = cur_wl_seq
                     last_wl_push = t0
@@ -11321,9 +11487,11 @@ class H(BaseHTTPRequestHandler):
             else:
                 data = hit[1]
             try:
-                return self._send(200, json.dumps({"text": ollama_brief(data, model=model, lang=lang), "model": model}).encode())
-            except Exception as e:
-                return self._send(500, json.dumps({"error": f"Ollama: {e}"}).encode())
+                if IS_CLOUD:
+                    return self._send(200, json.dumps({"text": _deterministic_quant_brief(data, lang=lang), "model": "quant-desk-engine"}).encode("utf-8"))
+                return self._send(200, json.dumps({"text": ollama_brief(data, model=model, lang=lang), "model": model}).encode("utf-8"))
+            except Exception:
+                return self._send(200, json.dumps({"text": _deterministic_quant_brief(data, lang=lang), "model": "quant-desk-engine"}).encode("utf-8"))
 
         self._send(404, b'{"error":"not found"}')
 
@@ -11334,11 +11502,12 @@ if __name__ == "__main__":
     print(f"Optional keys: OANDA={'ON' if FEEDS['oanda_api_key'] and FEEDS['oanda_account_id'] else 'OFF'}, TRADIER={'ON' if FEEDS['tradier_api_key'] else 'OFF'}, CTRADER={'ON' if FEEDS['ctrader_access_token'] else 'OFF'}")
     start_realtime_ws_hub()
     start_radar_thread()
-    # Bind IPv6 loopback (::1) alongside IPv4 so Windows `localhost` resolves in ~7ms instead of timing out 2.2s!
-    try:
-        srv_v6 = LiveHTTPServerV6(("::1", PORT), H)
-        threading.Thread(target=srv_v6.serve_forever, daemon=True).start()
-        print("IPv6 loopback listener enabled at http://[::1]:8765 (fast localhost!)")
-    except Exception as _e:
-        print(f"IPv6 loopback unavailable ({_e}); continuing on IPv4 0.0.0.0:{PORT}")
+    if not IS_CLOUD:
+        # Bind IPv6 loopback (::1) alongside IPv4 so Windows `localhost` resolves in ~7ms instead of timing out 2.2s!
+        try:
+            srv_v6 = LiveHTTPServerV6(("::1", PORT), H)
+            threading.Thread(target=srv_v6.serve_forever, daemon=True).start()
+            print(f"IPv6 loopback listener enabled at http://[::1]:{PORT} (fast localhost!)")
+        except Exception as _e:
+            print(f"IPv6 loopback unavailable ({_e}); continuing on IPv4 0.0.0.0:{PORT}")
     LiveHTTPServer(("0.0.0.0", PORT), H).serve_forever()

@@ -8596,6 +8596,10 @@ def _enrich_bars_with_tradfi_subbars(sym_u: str, tf_l: str, tf_sec: int, bars: l
                 b["of_vwap"] = round(max(bl, min(bh, vw_px)), 4)
                 b["of_sym"] = tv_sym if used_tv_sub else of_sym_lbl
                 b["of_unit"] = unit_lbl
+                # Keep canonical candle volume b["v"] aligned with real exchange volume (eliminates Yahoo->Biquote 5x-14000x cliff in HUD/SVP/Histogram!)
+                if (not used_tv_sub) and sym_u not in ("SPX", "SPXW", "XAUUSD", "XAU", "XAGUSD", "XAG"):
+                    b["v"] = round(tot_v, 2)
+                    b.pop("is_tape", None)
                 enriched += 1
                 prev_c = bc
                 continue
@@ -8663,7 +8667,8 @@ def _enrich_bars_with_tradfi_subbars(sym_u: str, tf_l: str, tf_sec: int, bars: l
                 b["of_tbv"] = round(min(base_v, max(0.0, base_v * buy_frac)), 2)
                 b["of_vwap"] = round(max(bl, min(bh, vw_px)), 4)
                 b["of_sym"] = f"ECN:{duka_sym_used}"
-                b["of_unit"] = unit_lbl
+                # SPX after-hours bars hold Biquote CFD ticks (~100-700), NOT composite ^SPX millions of shares — label honestly!
+                b["of_unit"] = "ticks" if (sym_u in ("SPX", "SPXW") and base_v < 100000) else unit_lbl
                 b["of_ticks"] = int(sl["ticks"])
                 tick_ov += 1
             if tick_ov > 0:

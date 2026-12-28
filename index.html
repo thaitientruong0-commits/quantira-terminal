@@ -4807,6 +4807,35 @@ function _fmtUsdCompact(n) {
   return `$${Math.round(v)}`;
 }
 
+function _resolveTradfiFlow(b, fpMap, fInfo) {
+  // Single authoritative TradFi flow resolver shared by HEAVY ABS, BIG TRADE, DELTA BT, and HUD Vol
+  // Guarantees bubble quantities ALWAYS match real CME/CBOE/NASDAQ/OANDA/ECN & CVD delta (even on Stage-1 bars!)
+  const fp = fpMap ? fpMap[String(b.ts)] : null;
+  const fpMode = fp ? Number(fp[6]) : -1;
+  const fpTot = (fp && fp.length >= 6) ? (Math.max(0, Number(fp[4]) || 0) + Math.max(0, Number(fp[5]) || 0)) : 0;
+  const hasBarOf = (!b.is_tape && b.of_v > 0 && b.of_tbv !== undefined);
+  const useFpTicks = (fp && fpMode === 6 && fpTot > 0 && (!hasBarOf || !b.of_ticks));
+  const useFpSub = (fp && fpMode >= 5 && fpTot > 0 && !hasBarOf);
+  let v = 0, buyV = 0, sellV = 0, isReal = false, ofSym = b.of_sym || fInfo.code, ofUnit = b.of_unit || fInfo.unit;
+  if (useFpTicks || useFpSub) {
+    v = fpTot;
+    buyV = Math.max(0, Number(fp[4]) || 0);
+    sellV = Math.max(0, Number(fp[5]) || 0);
+    isReal = true;
+    if (useFpTicks && (SC.sym === 'SPX' || SC.sym === 'SPXW') && v < 100000) ofUnit = 'ticks';
+  } else if (hasBarOf) {
+    v = b.of_v;
+    buyV = b.of_tbv;
+    sellV = Math.max(0, b.of_v - b.of_tbv);
+    isReal = true;
+    if ((SC.sym === 'SPX' || SC.sym === 'SPXW') && v < 100000 && String(ofSym).startsWith('ECN:')) ofUnit = 'ticks';
+  } else if (!b.is_tape && b.v > 0) {
+    v = b.v;
+    if ((SC.sym === 'SPX' || SC.sym === 'SPXW') && v < 100000) ofUnit = 'ticks';
+  }
+  return { v, buyV, sellV, isReal, ofSym, ofUnit, fp, fpMode };
+}
+
 function _computeAbsorptionBubbles(bars, tf) {
   const bn = bars ? bars.length : 0;
   const bEnd = bn ? bars[bn - 1].ts : 0;
@@ -4818,26 +4847,38 @@ function _computeAbsorptionBubbles(bars, tf) {
   }
   const out = [];
   if (!bars || bars.length < 15) return out;
+  const isCryA = _isCryptoSym(SC.sym);
+  const fInfoA = _getFeedInfo(SC.sym);
   const winStart = Math.max(20, bars.length - 450);
   for (let i = winStart; i < bars.length - 1; i++) {
     const b = bars[i];
-    if (b.is_tape || !(b.v > 0)) continue;
+    if (b.is_tape) continue;
     const rng = b.h - b.l;
     if (!(rng > 0)) continue;
+    const tfFlow = isCryA ? null : _resolveTradfiFlow(b, fpMap, fInfoA);
+    const ofV = isCryA ? b.v : tfFlow.v;
+    if (!(ofV > 0)) continue;
+    const curUnit = isCryA ? fInfoA.unit : tfFlow.ofUnit;
     let sumV = 0, cntV = 0, sumQv = 0, cntQv = 0;
     for (let j = i - 20; j < i; j++) {
       const bj = bars[j];
-      const vj = (!bj.is_tape && bj.of_v > 0) ? bj.of_v : bj.v;
-      if (!bj.is_tape && vj > 0) {
-        sumV += vj; cntV++;
-        if (bj.qv > 0) { sumQv += bj.qv; cntQv++; }
+      if (bj.is_tape) continue;
+      if (isCryA) {
+        if (bj.v > 0) {
+          sumV += bj.v; cntV++;
+          if (bj.qv > 0) { sumQv += bj.qv; cntQv++; }
+        }
+      } else {
+        const fj = _resolveTradfiFlow(bj, fpMap, fInfoA);
+        // Never average SPX 25M composite shares together with 300 after-hours ticks!
+        if (fj.v > 0 && fj.ofUnit === curUnit) {
+          sumV += fj.v; cntV++;
+        }
       }
     }
     if (cntV < 10) continue;
     const avgV = sumV / cntV;
     const avgQv = cntQv >= 10 ? (sumQv / cntQv) : 0;
-    const isCryA = _isCryptoSym(SC.sym);
-    const ofV = (!b.is_tape && b.of_v > 0) ? b.of_v : b.v;
     const volRatio = (isCryA && b.qv > 0 && avgQv > 0) ? (b.qv / avgQv) : (ofV / avgV);
     if (volRatio < 1.65) continue;
 
@@ -4852,13 +4893,12 @@ function _computeAbsorptionBubbles(bars, tf) {
     const isBigTrade = volRatio >= 2.2;
     if (!isHeavyAbs && !isBigTrade) continue;
 
-    const fp = fpMap ? fpMap[String(b.ts)] : null;
+    const fp = isCryA ? (fpMap ? fpMap[String(b.ts)] : null) : tfFlow.fp;
     const fpMode = fp ? Number(fp[6]) : -1;
     const hasFullBarQv = (isCryA && !b.is_tape && b.qv > 0 && b.tbqv !== undefined);
-    const hasRealOfV = (!isCryA && !b.is_tape && b.of_v > 0 && b.of_tbv !== undefined);
-    const fInfoA = _getFeedInfo(SC.sym);
-    const ofSym = b.of_sym || fInfoA.code;
-    const ofUnit = b.of_unit || fInfoA.unit;
+    const hasRealOfV = (!isCryA && tfFlow.isReal);
+    const ofSym = isCryA ? fInfoA.code : tfFlow.ofSym;
+    const ofUnit = curUnit;
     let side = '';
     if (isBullWick && !isBearWick) {
       side = 'bull';
@@ -4867,7 +4907,7 @@ function _computeAbsorptionBubbles(bars, tf) {
     } else if (hasFullBarQv) {
       side = b.tbqv >= (b.qv - b.tbqv) ? 'bull' : 'bear';
     } else if (hasRealOfV) {
-      side = b.of_tbv >= (b.of_v - b.of_tbv) ? 'bull' : 'bear';
+      side = tfFlow.buyV >= tfFlow.sellV ? 'bull' : 'bear';
     } else if (fp && fpMode >= 1 && (fp[4] + fp[5] > 0)) {
       side = fp[4] >= fp[5] ? 'bull' : 'bear';
     } else if (isBullWick && isBearWick) {
@@ -4890,7 +4930,7 @@ function _computeAbsorptionBubbles(bars, tf) {
       absVol = 2 * Math.min(realBuyC, realSellC);
       if (fp && (fpMode === 1 || fpMode === 2) && fp[1] > 0) binAbsQv = fp[1];
     } else if (hasRealOfV) {
-      absVol = 2 * Math.min(b.of_tbv, Math.max(0, b.of_v - b.of_tbv));
+      absVol = 2 * Math.min(tfFlow.buyV, tfFlow.sellV);
     } else if (fp && fpMode >= 1 && fp[1] > 0) {
       absQv = qv > 0 ? Math.min(qv, fp[1]) : 0;
       absVol = qv > 0 ? Math.min(ofV, ofV * (absQv / qv)) : Math.min(ofV, fp[1]);
@@ -4939,8 +4979,8 @@ function _computeAbsorptionBubbles(bars, tf) {
       ofSym, ofUnit,
       buyQv: hasFullBarQv ? b.tbqv : 0,
       sellQv: hasFullBarQv ? Math.max(0, b.qv - b.tbqv) : 0,
-      buyV: hasRealOfV ? b.of_tbv : (hasFullBarQv && b.tbv !== undefined ? b.tbv : 0),
-      sellV: hasRealOfV ? Math.max(0, b.of_v - b.of_tbv) : (hasFullBarQv && b.tbv !== undefined ? Math.max(0, ofV - b.tbv) : 0),
+      buyV: hasRealOfV ? tfFlow.buyV : (hasFullBarQv && b.tbv !== undefined ? b.tbv : 0),
+      sellV: hasRealOfV ? tfFlow.sellV : (hasFullBarQv && b.tbv !== undefined ? Math.max(0, ofV - b.tbv) : 0),
     });
   }
   _ABS_CACHE = { dVer: SC.dataVer, ver: SC.barsVer, sym: SC.sym, tf, n: bn, endTs: bEnd, fpSig, data: out };
@@ -6443,6 +6483,7 @@ function renderSuperChart(d) {
   ctx.fillRect(0, 0, cw, _initCh);
 
   if (!bars.length) {
+    SC._drawnBubbles = [];
     ctx.fillStyle = '#475569';
     ctx.font = '600 13px JetBrains Mono, monospace';
     ctx.textAlign = 'center';
@@ -7702,6 +7743,7 @@ function renderSuperChart(d) {
   if ((SC.showDeltaBT || SC.showBias) && barW >= 1.8) {
     const dStart = Math.max(0, startIdx);
     const deltaItems = [];
+    const _fpMapCvd = (SC.cvdData && SC.cvdData.symbol === SC.sym && SC.cvdData.tf === SC.tf && SC.cvdData.fp) ? SC.cvdData.fp : null;
     for (let i = dStart; i <= endIdx; i++) {
       const b = bars[i];
       const isLive = (!isReplay && i === lastIdx);
@@ -7710,10 +7752,11 @@ function renderSuperChart(d) {
       const lVal = isLive ? Math.min(b.l, cVal) : b.l;
       const rng = Math.max(hVal - lVal, 1e-6);
       const hasRealQv = (_isCryNow && b.qv > 0 && b.tbqv !== undefined && !b.is_tape);
-      const hasRealOfV = (!_isCryNow && !b.is_tape && b.of_v > 0 && b.of_tbv !== undefined);
       const hasRealTbv = (_isCryNow && b.tbv !== undefined && b.v > 0 && !b.is_tape);
-      const ofSymB = b.of_sym || _fInfoNow.code;
-      const ofUnitB = b.of_unit || _fInfoNow.unit;
+      const tfFlowD = _isCryNow ? null : _resolveTradfiFlow(b, _fpMapCvd, _fInfoNow);
+      const hasRealOfV = (!_isCryNow && tfFlowD.isReal);
+      const ofSymB = _isCryNow ? _fInfoNow.code : tfFlowD.ofSym;
+      const ofUnitB = _isCryNow ? _fInfoNow.unit : tfFlowD.ofUnit;
       let buyV = 0, sellV = 0, delta = 0, buyQv = 0, sellQv = 0, deltaQv = 0, isRealD = false;
       if (hasRealQv) {
         const realV = b.v;
@@ -7726,8 +7769,8 @@ function renderSuperChart(d) {
         delta = buyV - sellV;
         isRealD = true;
       } else if (hasRealOfV) {
-        buyV = b.of_tbv;
-        sellV = Math.max(0, b.of_v - buyV);
+        buyV = tfFlowD.buyV;
+        sellV = tfFlowD.sellV;
         delta = buyV - sellV;
         isRealD = true;
       } else if (hasRealTbv) {
@@ -7755,13 +7798,13 @@ function renderSuperChart(d) {
         delta = buyV - sellV;
       }
       // Anchor bubble strictly inside [lVal, hVal] at real exchange sub-bar VWAP!
-      const _fpD = (SC.cvdData && SC.cvdData.symbol === SC.sym && SC.cvdData.tf === SC.tf && SC.cvdData.fp) ? SC.cvdData.fp[String(b.ts)] : null;
+      const _fpD = _fpMapCvd ? _fpMapCvd[String(b.ts)] : null;
       const _fpM = _fpD ? Number(_fpD[6]) : -1;
       let anchorY, anchorSrc, realAbsQv = 0;
       if (_isCryNow && _fpD && (_fpM === 2 || _fpM === 1)) {
         anchorY = Math.max(lVal, Math.min(hVal, _fpD[0]));
         realAbsQv = _fpD[1] || 0;
-        anchorSrc = _fpM === 2 ? 'Binance aggTrades bin' : 'Binance 1m real VWAP';
+        anchorSrc = _fpM === 2 ? 'Binance aggTrades bin' : 'Binance 1s/1m real VWAP';
       } else if (!_isCryNow && _fpD && _fpM === 6) {
         anchorY = lVal + Math.max(0, Math.min(1, _fpD[0])) * rng;
         anchorSrc = `${ofSymB} Real ECN Tick Peak${b.of_ticks ? ` (${b.of_ticks} ticks)` : ''}`;
@@ -7783,7 +7826,8 @@ function renderSuperChart(d) {
         anchorY = Math.max(lVal, Math.min(hVal, (hVal + lVal + cVal) / 3));
         anchorSrc = `${ofSymB} Bar HLC3`;
       }
-      deltaItems.push({ i, b, isLive, buyV, sellV, delta, buyQv, sellQv, deltaQv, hasRealQv, isRealD, anchorY, anchorSrc, realAbsQv, ofSym: ofSymB, ofUnit: ofUnitB });
+      const effTotV = _isCryNow ? b.v : (tfFlowD.v > 0 ? tfFlowD.v : b.v);
+      deltaItems.push({ i, b, isLive, buyV, sellV, delta, buyQv, sellQv, deltaQv, hasRealQv, isRealD, anchorY, anchorSrc, realAbsQv, ofSym: ofSymB, ofUnit: ofUnitB, effTotV });
     }
     _recentDeltaItems = deltaItems.slice(-5);
     if (SC.showDeltaBT && barW >= 1.8 && deltaItems.length) {
@@ -7846,7 +7890,7 @@ function renderSuperChart(d) {
             kind: 'delta', side: isBuy ? 'bull' : 'bear', status: it.isLive ? 'LIVE' : (it.isRealD ? 'REAL Δ' : 'EST Δ'),
             ts: it.b.ts, levelP: it.anchorY, anchorSrc: it.anchorSrc, realAbsQv: it.realAbsQv, buyV: it.buyV, sellV: it.sellV, delta: it.delta,
             buyQv: it.buyQv, sellQv: it.sellQv, deltaQv: it.deltaQv, hasRealQv: it.hasRealQv, qv: it.b.qv || 0, tr: it.b.tr || 0,
-            v: it.b.of_v > 0 ? it.b.of_v : it.b.v, isRealD: it.isRealD, ofSym: it.ofSym, ofUnit: it.ofUnit,
+            v: it.effTotV || (it.b.of_v > 0 ? it.b.of_v : it.b.v), isRealD: it.isRealD, ofSym: it.ofSym, ofUnit: it.ofUnit,
           },
         });
       });
@@ -8481,10 +8525,18 @@ function renderSuperChart(d) {
   }
   const _vbLbls = ['b1', 'b2', 'b3'].filter((k) => SC_CFG.vwap[k].on).map((k) => SC_CFG.vwap[k].mult).join('/');
   const vwapTxt = (SC.showVwap && lastVwapPt) ? `<span class="vwap">VWAP ${fmtP(lastVwapPt.vwap)}</span> <span class="vb">±${_vbLbls || '0'}σ</span>` : '';
+  const _hudVolVal = (() => {
+    if (hb.is_tape) return 0;
+    if (!_isCryNow) {
+      const _fpM2 = (SC.cvdData && SC.cvdData.symbol === SC.sym && SC.cvdData.tf === SC.tf && SC.cvdData.fp) ? SC.cvdData.fp : null;
+      return _resolveTradfiFlow(hb, _fpM2, _fInfoNow).v || hb.v || 0;
+    }
+    return hb.v || 0;
+  })();
   const hudHtml =
     `<b>${_ffEsc(SC.sym)} · ${SC.tf.toUpperCase()}</b>` +
     `<span>O <b>${fmtP(hb.o)}</b> H <b>${fmtP(hb.h)}</b> L <b>${fmtP(hb.l)}</b> C <b class="${cCls}">${fmtP(hb.c)} (${chg >= 0 ? '+' : ''}${chg.toFixed(2)}%)</b></span>` +
-    `<span>${hb.is_tape ? '<b style="color:#b45309">Quote Tape</b>' : `Vol <b>${Math.round(hb.v || 0).toLocaleString()}</b>`}</span>` +
+    `<span>${hb.is_tape && !(_hudVolVal > 0) ? '<b style="color:#b45309">Quote Tape</b>' : `Vol <b>${Math.round(_hudVolVal).toLocaleString()}</b>`}</span>` +
     (svpTxt ? `<span>${svpTxt}</span>` : '') +
     (vpRefParts.length ? `<span>${vpRefParts.join(' · ')}</span>` : '') +
     (vwapTxt ? `<span>${vwapTxt}</span>` : '') +

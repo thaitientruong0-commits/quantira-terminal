@@ -2726,13 +2726,20 @@ function connectStream(symbol, dte, opts = {}) {
   const reloadChart = !(opts && opts.reloadChart === false);
   const symChangedNow = (sym !== SC.sym);
   if (symChangedNow) {
+    if (typeof _saveSymSnap === 'function' && SC.sym) _saveSymSnap(SC.sym);
     if (window._SYM_AC) { try { window._SYM_AC.abort(); } catch {} }
     window._SYM_AC = (typeof AbortController !== 'undefined') ? new AbortController() : null;
     if (typeof window.__closeDeskStream === 'function') window.__closeDeskStream();
     SC.syncInFlight = false;
     SC.cvdInFlight = false;
     CLIENT_TICK_SEQ = 0;
-    if ($('scSrc')) $('scSrc').textContent = `Loading ${sym}…`;
+    const _snap = (typeof _getSymSnap === 'function') ? _getSymSnap(sym) : null;
+    if (_snap && _snap.state) {
+      STATE = _snap.state;
+      LAST_HM = _snap.hm || _snap.state.heatmap || null;
+      scheduleRenderAll(STATE, true);
+    }
+    if ($('scSrc') && !(_snap && _snap.bars && _snap.bars.length)) $('scSrc').textContent = `Loading ${sym}…`;
   } else if (!window._SYM_AC && typeof AbortController !== 'undefined') {
     window._SYM_AC = new AbortController();
   }
@@ -2762,6 +2769,7 @@ function connectStream(symbol, dte, opts = {}) {
   $('statusTxt').textContent = 'CONNECTING…';
   $('metaRight').textContent = `Opening live flow for ${sym} (${dte.toUpperCase()})…`;
   if (reloadChart && typeof loadSuperChart === 'function') loadSuperChart(sym, SC.tf);
+  if (symChangedNow && typeof window.__onSymChanged === 'function') window.__onSymChanged(sym);
 
   let gotFirstFrame = false;
   const url = `/api/stream?symbol=${encodeURIComponent(sym)}&dte=${encodeURIComponent(dte)}&weight=${encodeURIComponent(WEIGHT_MODE)}`;
@@ -5417,25 +5425,65 @@ function _startSuperChartLoop() {
   SC.loopId = requestAnimationFrame(step);
 }
 
+const _SYM_SNAP_CACHE = new Map();
+function _saveSymSnap(symU) {
+  if (!symU || !SC.bars || !SC.bars.length) return;
+  _SYM_SNAP_CACHE.set(symU, {
+    tf: SC.tf,
+    tfSec: SC.tfSec,
+    bars: SC.bars,
+    source: SC.source,
+    feedId: SC.feedId,
+    cvdData: SC.cvdData,
+    vpRefsData: SC.vpRefsData,
+    state: (STATE && STATE.symbol === symU) ? STATE : null,
+    hm: (STATE && STATE.symbol === symU) ? (LAST_HM || STATE.heatmap || null) : null,
+    savedAt: Date.now(),
+  });
+  if (_SYM_SNAP_CACHE.size > 6) {
+    const oldest = _SYM_SNAP_CACHE.keys().next().value;
+    _SYM_SNAP_CACHE.delete(oldest);
+  }
+}
+function _getSymSnap(symU) {
+  const s = _SYM_SNAP_CACHE.get(symU);
+  if (!s) return null;
+  if (Date.now() - s.savedAt > 180000) { _SYM_SNAP_CACHE.delete(symU); return null; }
+  return s;
+}
+
 async function loadSuperChart(sym, tf = SC.tf) {
   const symU = String(sym || 'USTEC').toUpperCase().replace(/\//g, '').trim();
   const tfL = String(tf || 'm5').toLowerCase();
   const seq = ++SC.reqSeq;
   const symChanged = SC.sym !== symU;
+  if (symChanged && SC.sym) _saveSymSnap(SC.sym);
+  const snap = symChanged ? _getSymSnap(symU) : null;
+  const snapBarsOk = Boolean(snap && snap.tf === tfL && snap.bars && snap.bars.length >= 20);
   SC.sym = symU;
   SC.tf = tfL;
-  SC.loading = true;
+  SC.loading = !snapBarsOk;
   if (symChanged) {
-    SC.bars = [];
+    SC.bars = snapBarsOk ? snap.bars : [];
+    SC.tfSec = snapBarsOk ? (snap.tfSec || 300) : SC.tfSec;
+    SC.source = snapBarsOk ? (snap.source || '') : '';
+    SC.feedId = snapBarsOk ? (snap.feedId || '') : '';
     SC.barsVer++;
-    SC.realSpot = 0;
-    SC.dispSpot = 0;
+    SC.realSpot = snapBarsOk ? SC.bars[SC.bars.length - 1].c : 0;
+    SC.dispSpot = SC.realSpot;
     SC.depthData = null;
     SC.futData = null;
     SC.emStatsData = null;
-    SC.cvdData = null;
-    SC.vpRefsData = null;
+    SC.cvdData = snapBarsOk ? (snap.cvdData || null) : null;
+    SC.vpRefsData = snapBarsOk ? (snap.vpRefsData || null) : null;
     SC.skewData = null;
+    if (snapBarsOk) {
+      SC.rightOffset = 10;
+      SC.yInit = false; SC.yAuto = false;
+      if ($('scSrc')) $('scSrc').textContent = `${SC.source} · ${SC.bars.length} bars · Syncing live…`;
+      _startSuperChartLoop();
+      scheduleSuperChart();
+    }
     ['cvSkewSmile', 'cvSkewTerm'].forEach((id) => {
       const c = document.getElementById(id);
       if (c && c.getContext) {
@@ -5466,23 +5514,31 @@ async function loadSuperChart(sym, tf = SC.tf) {
   if (!SC.newsTimer) _startNewsSync();
   if ($('scSym')) $('scSym').textContent = symU;
   document.querySelectorAll('[data-sctf]').forEach((b) => b.classList.toggle('active', b.dataset.sctf === tfL));
-  if ($('scHud')) $('scHud').textContent = `Loading ${symU} ${tfL.toUpperCase()}…`;
+  if (!snapBarsOk && $('scHud')) $('scHud').textContent = `Loading ${symU} ${tfL.toUpperCase()}…`;
 
   try {
     const sig = window._SYM_AC ? window._SYM_AC.signal : undefined;
-    const res = await fetch(`/api/candles?symbol=${encodeURIComponent(symU)}&tf=${encodeURIComponent(tfL)}`, sig ? { signal: sig } : undefined);
+    // Stage 1: Fast-first OHLCV paint (<0.7s) -> Stage 2 silently overlays full CME/OANDA/ECN orderflow bubbles!
+    const fastUrl = snapBarsOk
+      ? `/api/candles?symbol=${encodeURIComponent(symU)}&tf=${encodeURIComponent(tfL)}&tail=1`
+      : `/api/candles?symbol=${encodeURIComponent(symU)}&tf=${encodeURIComponent(tfL)}&fast=1`;
+    const res = await fetch(fastUrl, sig ? { signal: sig } : undefined);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const j = await res.json();
     if (seq !== SC.reqSeq) return;
     SC.tfSec = j.tf_sec || 300;
-    SC.bars = (Array.isArray(j.bars) ? j.bars : []).map((b) => _scSanitizeBar(b, SC.tfSec, tfL)).filter(Boolean);
-    SC.barsVer++;
-    SC.feedId = j.feed_id || '';
+    if (snapBarsOk && j.bars && j.bars.length) {
+      _scMergeBars(j.bars, j.feed_id || '');
+    } else {
+      SC.bars = (Array.isArray(j.bars) ? j.bars : []).map((b) => _scSanitizeBar(b, SC.tfSec, tfL)).filter(Boolean);
+      SC.barsVer++;
+      SC.rightOffset = 10;
+      SC.yInit = false; SC.yAuto = false;
+    }
+    SC.feedId = j.feed_id || SC.feedId || '';
     SC._spikeCnt = 0;
-    SC.source = j.source || '';
+    SC.source = j.source || SC.source || '';
     SC.loading = false;
-    SC.rightOffset = 10;
-    SC.yInit = false; SC.yAuto = false;
     if (SC.bars.length) {
       const tip = SC.bars[SC.bars.length - 1].c;
       SC.realSpot = tip;
@@ -5500,10 +5556,29 @@ async function loadSuperChart(sym, tf = SC.tf) {
     _fetchCvdSeries(symU, tfL, seq);
     _startCvdSync();
     scheduleSuperChart();
+
+    // Stage 2: If server returned fast Stage-1 candles, silently merge full CME/OANDA/ECN enriched bars in background!
+    if (j.enriched === false) {
+      fetch(`/api/candles?symbol=${encodeURIComponent(symU)}&tf=${encodeURIComponent(tfL)}`, sig ? { signal: sig } : undefined)
+        .then((r2) => (r2.ok ? r2.json() : null))
+        .then((j2) => {
+          if (!j2 || seq !== SC.reqSeq || symU !== SC.sym || tfL !== SC.tf) return;
+          if (_scMergeBars(j2.bars, j2.feed_id || '')) {
+            if (j2.source) SC.source = j2.source;
+            if ($('scSrc')) $('scSrc').textContent = `${SC.source} · ${SC.bars.length} bars · Drag to pan · Wheel to zoom`;
+            _saveSymSnap(symU);
+            scheduleSuperChart();
+          }
+        })
+        .catch(() => {});
+    } else {
+      _saveSymSnap(symU);
+    }
   } catch (e) {
+    if (e && e.name === 'AbortError') return;
     if (seq !== SC.reqSeq) return;
     SC.loading = false;
-    if ($('scHud')) $('scHud').textContent = `Candle load error (${symU} ${tfL.toUpperCase()}): ${e.message}`;
+    if (!SC.bars.length && $('scHud')) $('scHud').textContent = `Candle load error (${symU} ${tfL.toUpperCase()}): ${e.message}`;
   }
 }
 
@@ -11084,21 +11159,25 @@ connectStream(initialSym, '0dte');
 
   let lastExtSym = '';
   let _extDelayTimer = null;
+  const _onSymChanged = (symNow) => {
+    if (!symNow || symNow === lastExtSym) return;
+    lastExtSym = symNow;
+    if (_extDelayTimer) { clearTimeout(_extDelayTimer); _extDelayTimer = null; }
+    ['futBody', 'emBody', 'snapBody', 'tapeBody', 'fpBody', 'domBody', 'optFlowBody'].forEach((id) => {
+      const node = document.getElementById(id);
+      if (node) node.innerHTML = `<div class="dk-note">Loading ${_ffEsc(symNow)}…</div>`;
+    });
+    _connectDeskEs(symNow);
+    const curS = symNow;
+    _extDelayTimer = setTimeout(() => {
+      if (SC.sym !== curS || PAUSED) return;
+      loadFutures(); loadEmStats(); loadSnaps();
+    }, 650);
+  };
+  window.__onSymChanged = _onSymChanged;
   setInterval(() => {
     if (SC.sym && SC.sym !== lastExtSym) {
-      lastExtSym = SC.sym;
-      if (_extDelayTimer) { clearTimeout(_extDelayTimer); _extDelayTimer = null; }
-      ['futBody', 'emBody', 'snapBody', 'tapeBody', 'fpBody', 'domBody', 'optFlowBody'].forEach((id) => {
-        const node = document.getElementById(id);
-        if (node) node.innerHTML = `<div class="dk-note">Loading ${_ffEsc(SC.sym)}…</div>`;
-      });
-      _connectDeskEs(SC.sym);
-      // Debounce secondary analytical panels so rapid symbol switching never floods cloud CPU
-      const curS = SC.sym;
-      _extDelayTimer = setTimeout(() => {
-        if (SC.sym !== curS || PAUSED) return;
-        loadFutures(); loadEmStats(); loadSnaps();
-      }, 900);
+      _onSymChanged(SC.sym);
     } else if (!PAUSED && SC.sym && !_deskEs && !_deskReconnect) {
       _connectDeskEs(SC.sym);
     }

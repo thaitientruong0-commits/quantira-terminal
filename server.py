@@ -21,6 +21,7 @@ from __future__ import annotations
 import base64
 import collections
 import datetime as dt
+import gc
 import gzip
 import hashlib
 import hmac
@@ -1082,8 +1083,9 @@ def _fetch_tv_bars_batch(
             sorted_rows = [dedup[k] for k in sorted(dedup)]
             with LOCK:
                 TV_BARS_CACHE[ck] = (save_t, sorted_rows)
-                if len(TV_BARS_CACHE) > 96:
-                    for ok_k in sorted(TV_BARS_CACHE, key=lambda k: TV_BARS_CACHE[k][0])[:-96]:
+                cap_tv = 16 if IS_CLOUD else 96
+                if len(TV_BARS_CACHE) > cap_tv:
+                    for ok_k in sorted(TV_BARS_CACHE, key=lambda k: TV_BARS_CACHE[k][0])[:-cap_tv]:
                         TV_BARS_CACHE.pop(ok_k, None)
             out[ck] = sorted_rows
         else:
@@ -1191,8 +1193,9 @@ def _fetch_duka_jetta_hour(duka_sym: str, hour_ts: int) -> list[tuple[int, float
                 out.append((t_cur, b_cur, a_cur, bv, av))
         with LOCK:
             DUKA_HOUR_CACHE[ck] = (now_t, out)
-            if len(DUKA_HOUR_CACHE) > 96:
-                for ok_k in sorted(DUKA_HOUR_CACHE, key=lambda k: DUKA_HOUR_CACHE[k][0])[:-96]:
+            cap_dk = 12 if IS_CLOUD else 96
+            if len(DUKA_HOUR_CACHE) > cap_dk:
+                for ok_k in sorted(DUKA_HOUR_CACHE, key=lambda k: DUKA_HOUR_CACHE[k][0])[:-cap_dk]:
                     DUKA_HOUR_CACHE.pop(ok_k, None)
         return out
     except Exception:
@@ -3713,6 +3716,9 @@ def fetch_biquote_bars(bq_sym: str, iv: str = "5m", limit: int = 500) -> list[di
                 # Keep the deeper cached history when a short tail call returns fewer bars
                 if prev is None or len(out) >= len(prev[1]):
                     _BQ_BARS_CACHE[ck] = (now_t, out)
+                if IS_CLOUD and len(_BQ_BARS_CACHE) > 16:
+                    for old_bq in sorted(_BQ_BARS_CACHE, key=lambda k: _BQ_BARS_CACHE[k][0])[:-16]:
+                        _BQ_BARS_CACHE.pop(old_bq, None)
         if iv.lower() == "m3":
             out = _aggregate_ohlcv(out, 180)
         return out
@@ -4054,14 +4060,19 @@ def fetch_cboe_contracts(ticker: str, max_expirations: int = 10) -> tuple[float,
                 })
             if not parsed_by_exp:
                 return None
-            # Retain at most nearest 14 expirations in RAM to stay lean on 512MB cloud containers
-            keep_exps = sorted(parsed_by_exp.keys())[:14]
+            # Retain lean expirations in RAM on 512MB cloud containers and release raw JSON immediately
+            keep_n_exps = 8 if IS_CLOUD else 14
+            keep_exps = sorted(parsed_by_exp.keys())[:keep_n_exps]
             trimmed_by_exp = {e_ts: parsed_by_exp[e_ts] for e_ts in keep_exps}
+            del payload, data, opts, raw, parsed_by_exp
             with LOCK:
                 _CBOE_RAW_CACHE[cboe_sym] = (now_ts, spot, trimmed_by_exp)
-                if len(_CBOE_RAW_CACHE) > 8:
-                    for old_k in sorted(_CBOE_RAW_CACHE, key=lambda k: _CBOE_RAW_CACHE[k][0])[:-8]:
+                cap_cboe = 4 if IS_CLOUD else 8
+                if len(_CBOE_RAW_CACHE) > cap_cboe:
+                    for old_k in sorted(_CBOE_RAW_CACHE, key=lambda k: _CBOE_RAW_CACHE[k][0])[:-cap_cboe]:
                         _CBOE_RAW_CACHE.pop(old_k, None)
+            if IS_CLOUD:
+                gc.collect()
             chosen_exps = keep_exps[:max_expirations]
             contracts: list[dict] = [dict(x) for e_ts in chosen_exps for x in trimmed_by_exp[e_ts]]
             if not contracts:
@@ -4944,8 +4955,9 @@ def _load_chain_bundle_unlocked(sym: str, dte_key: str, force: bool = False) -> 
     }
     with LOCK:
         CHAIN_CACHE[key] = bundle
-        if len(CHAIN_CACHE) > 10:
-            for old_k in sorted(CHAIN_CACHE, key=lambda k: float(CHAIN_CACHE[k].get("fetched_at") or 0.0))[:-10]:
+        cap_ch = 4 if IS_CLOUD else 10
+        if len(CHAIN_CACHE) > cap_ch:
+            for old_k in sorted(CHAIN_CACHE, key=lambda k: float(CHAIN_CACHE[k].get("fetched_at") or 0.0))[:-cap_ch]:
                 CHAIN_CACHE.pop(old_k, None)
     return bundle
 
@@ -8094,6 +8106,9 @@ def ensure_frame_builder(sym_u: str, dte: str, weight: str) -> None:
                             CACHE[f"{sym_u}|{dte}|{weight}"] = (last_build_ts, frame_full)
                             if weight in ("oi", ""):
                                 CACHE[f"{sym_u}|{dte}"] = (last_build_ts, frame_full)
+                            if IS_CLOUD and len(CACHE) > 8:
+                                for old_ck in sorted(CACHE, key=lambda k: float(CACHE[k][0]))[:-8]:
+                                    CACHE.pop(old_ck, None)
                             LIVE_FRAME_CACHE[fk] = {
                                 "ver": ver,
                                 "hm_ver": hm_ver,
@@ -8250,8 +8265,9 @@ def _fetch_yahoo_hist_prefix(sym_u: str, tf_l: str, tf_sec: int, yh_iv: str) -> 
     if tmp:
         with LOCK:
             HIST_CACHE[hk] = (now_t, tmp, yh_sym)
-            if len(HIST_CACHE) > 24:
-                for ok in sorted(HIST_CACHE, key=lambda k: HIST_CACHE[k][0])[:-24]:
+            cap_h = 6 if IS_CLOUD else 24
+            if len(HIST_CACHE) > cap_h:
+                for ok in sorted(HIST_CACHE, key=lambda k: HIST_CACHE[k][0])[:-cap_h]:
                     HIST_CACHE.pop(ok, None)
     elif hit and hit[1]:
         return hit[1], hit[2]
@@ -8962,7 +8978,7 @@ def fetch_superchart_candles(symbol: str, tf: str = "m5", tail_only: bool = Fals
     }
     with LOCK:
         CANDLE_CACHE[ck] = (now_t, out)
-        cap_c = 24 if IS_CLOUD else 64
+        cap_c = 10 if IS_CLOUD else 64
         if len(CANDLE_CACHE) > cap_c:
             for ok in sorted(CANDLE_CACHE, key=lambda k: CANDLE_CACHE[k][0])[:-cap_c]:
                 CANDLE_CACHE.pop(ok, None)
@@ -9072,8 +9088,9 @@ def _yh_fetch_sub(yh_sym: str, q_str: str, cookie_hdr: str, ttl_s: float = 0.0, 
     if data and ttl_s > 0:
         with LOCK:
             CVD_SUB_CACHE[ck] = (now_t, data)
-            if len(CVD_SUB_CACHE) > 32:
-                for ok in sorted(CVD_SUB_CACHE, key=lambda k: CVD_SUB_CACHE[k][0])[:-32]:
+            cap_cs = 12 if IS_CLOUD else 32
+            if len(CVD_SUB_CACHE) > cap_cs:
+                for ok in sorted(CVD_SUB_CACHE, key=lambda k: CVD_SUB_CACHE[k][0])[:-cap_cs]:
                     CVD_SUB_CACHE.pop(ok, None)
     return data
 
@@ -9630,7 +9647,7 @@ def fetch_cvd_series(symbol: str, tf: str = "m5") -> dict:
     if deltas:
         with LOCK:
             CVD_CACHE[ck] = (now_t, out)
-            cap_cvd = 16 if IS_CLOUD else 48
+            cap_cvd = 8 if IS_CLOUD else 48
             if len(CVD_CACHE) > cap_cvd:
                 for ok in sorted(CVD_CACHE, key=lambda k: CVD_CACHE[k][0])[:-cap_cvd]:
                     CVD_CACHE.pop(ok, None)

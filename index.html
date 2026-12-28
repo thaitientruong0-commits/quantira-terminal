@@ -3624,13 +3624,24 @@ function _jumpChartToPrice(price) {
 
 // ---------- Entry Confirmation Suite Helpers (Zero look-ahead in BAR REPLAY!) ----------
 const _REF_VP_CACHE = { key: '', data: null };
+const _NY_DST_BY_YEAR = new Map();
+function _nyOffsetSec(tsSec) {
+  const yr = new Date(tsSec * 1000).getUTCFullYear();
+  let pair = _NY_DST_BY_YEAR.get(yr);
+  if (!pair) {
+    const mar1Dow = new Date(Date.UTC(yr, 2, 1)).getUTCDay();
+    const dstStart = Date.UTC(yr, 2, 1 + ((7 - mar1Dow) % 7) + 7, 7, 0, 0) / 1000;
+    const nov1Dow = new Date(Date.UTC(yr, 10, 1)).getUTCDay();
+    const dstEnd = Date.UTC(yr, 10, 1 + ((7 - nov1Dow) % 7), 6, 0, 0) / 1000;
+    pair = [dstStart, dstEnd];
+    _NY_DST_BY_YEAR.set(yr, pair);
+  }
+  return (tsSec >= pair[0] && tsSec < pair[1]) ? -14400 : -18000;
+}
 function _nyHm(ts) {
-  try {
-    const parts = _NY_FMT.formatToParts(new Date(ts * 1000));
-    let h = 0, m = 0;
-    for (const p of parts) { if (p.type === 'hour') h = Number(p.value) % 24; if (p.type === 'minute') m = Number(p.value); }
-    return h * 60 + m;
-  } catch { return -1; }
+  const loc = ts + _nyOffsetSec(ts);
+  const m = Math.floor(loc / 60) % 1440;
+  return m < 0 ? m + 1440 : m;
 }
 function _calcVpSummary(slice, idxList, nBins = 800, vaFrac = 0.70) {
   if (!slice || slice.length < 3) return null;
@@ -3723,7 +3734,7 @@ function _startVpRefsSync(symU) {
 
 function _computeVpRefProfiles(bars, tf) {
   const n = bars.length;
-  const ck = `${SC.sym}|${tf}|${n}|${n ? bars[n - 1].ts : 0}|${SC.barsVer}`;
+  const ck = `${SC.sym}|${tf}|${n}|${n ? bars[n - 1].ts : 0}`;
   if (_REF_VP_CACHE.key === ck && _REF_VP_CACHE.data) return _REF_VP_CACHE.data;
   const res = { pd: null, pw: null, pon: null };
   if (n < 6 || tf === 'd1') { _REF_VP_CACHE.key = ck; _REF_VP_CACHE.data = res; return res; }
@@ -4601,20 +4612,19 @@ const _NY_FMT = (() => {
 })();
 
 function _nyParts(tsSec) {
-  if (!_NY_FMT) return null;
-  const parts = _NY_FMT.formatToParts(new Date(tsSec * 1000));
-  const m = {};
-  parts.forEach((p) => { m[p.type] = p.value; });
-  const hh = parseInt(m.hour, 10) % 24;
-  const mm = parseInt(m.minute, 10);
-  return { date: `${m.year}-${m.month}-${m.day}`, hhmm: hh * 100 + mm };
+  const loc = tsSec + _nyOffsetSec(tsSec);
+  const dayInt = Math.floor(loc / 86400);
+  const dStr = _nyDateStrFromDayInt(dayInt);
+  const m = Math.floor(loc / 60) % 1440;
+  const mins = m < 0 ? m + 1440 : m;
+  return { date: dStr, hhmm: Math.floor(mins / 60) * 100 + (mins % 60) };
 }
 
 function _computeStructLevels(bars, tf, profiles) {
   const profN = Array.isArray(profiles) ? profiles.length : 0;
   const bn = bars ? bars.length : 0;
   const bEnd = bn ? bars[bn - 1].ts : 0;
-  if (_STRUCT_CACHE.ver === SC.barsVer && _STRUCT_CACHE.sym === SC.sym && _STRUCT_CACHE.tf === tf && _STRUCT_CACHE.profN === profN && _STRUCT_CACHE.n === bn && _STRUCT_CACHE.endTs === bEnd && _STRUCT_CACHE.data) {
+  if (_STRUCT_CACHE.sym === SC.sym && _STRUCT_CACHE.tf === tf && _STRUCT_CACHE.profN === profN && _STRUCT_CACHE.n === bn && _STRUCT_CACHE.endTs === bEnd && _STRUCT_CACHE.data) {
     return _STRUCT_CACHE.data;
   }
   const out = [];
@@ -4740,7 +4750,7 @@ function _computeAbsorptionBubbles(bars, tf) {
   const cd = (SC.cvdData && SC.cvdData.symbol === SC.sym && SC.cvdData.tf === tf) ? SC.cvdData : null;
   const fpMap = (cd && cd.fp) ? cd.fp : null;
   const fpSig = cd ? `${cd.updated || ''}:${Object.keys(fpMap || {}).length}` : '';
-  if (_ABS_CACHE.ver === SC.barsVer && _ABS_CACHE.sym === SC.sym && _ABS_CACHE.tf === tf && _ABS_CACHE.n === bn && _ABS_CACHE.endTs === bEnd && _ABS_CACHE.fpSig === fpSig && _ABS_CACHE.data) {
+  if (_ABS_CACHE.sym === SC.sym && _ABS_CACHE.tf === tf && _ABS_CACHE.n === bn && _ABS_CACHE.endTs === bEnd && _ABS_CACHE.fpSig === fpSig && _ABS_CACHE.data) {
     return _ABS_CACHE.data;
   }
   const out = [];
@@ -5051,7 +5061,19 @@ const _VN_MY_FMT = new Intl.DateTimeFormat('en-US', { timeZone: 'Asia/Ho_Chi_Min
 const _VN_HM_FMT = new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Ho_Chi_Minh', hour: '2-digit', minute: '2-digit', hour12: false });
 const _VN_HMS_FMT = new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Ho_Chi_Minh', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
 const _NY_DATE_FMT = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit' });
-function _nyDateStr(tsSec) { return _NY_DATE_FMT.format(new Date(tsSec * 1000)); }
+const _NY_DAYSTR_CACHE = new Map();
+function _nyDateStrFromDayInt(dayInt) {
+  let s = _NY_DAYSTR_CACHE.get(dayInt);
+  if (s === undefined) {
+    s = new Date(dayInt * 86400000).toISOString().slice(0, 10);
+    if (_NY_DAYSTR_CACHE.size > 4000) _NY_DAYSTR_CACHE.clear();
+    _NY_DAYSTR_CACHE.set(dayInt, s);
+  }
+  return s;
+}
+function _nyDateStr(tsSec) {
+  return _nyDateStrFromDayInt(Math.floor((tsSec + _nyOffsetSec(tsSec)) / 86400));
+}
 function _fmtVnClock(tsMs) { return _VN_HMS_FMT.format(new Date(tsMs)); }
 function _scFmtTs(ts, tf) {
   const dt = new Date(ts * 1000);
@@ -5072,21 +5094,31 @@ function _scFmtCountdown(lastTs, tfSec) {
   return h > 0 ? `${p2(h)}:${p2(m)}:${p2(s)}` : `${p2(m)}:${p2(s)}`;
 }
 
-const _ANCHOR_KEY_CACHE = { d: new Map(), w: new Map(), m: new Map(), q: new Map(), y: new Map() };
+const _ANCHOR_KEY_CACHE = { d: new Map(), w: new Map(), m: new Map(), q: new Map(), y: new Map(), nys: new Map(), nyw: new Map() };
 function _scAnchorKey(ts, anchor) {
   const isCry = SC.sym === 'BTC' || SC.sym === 'ETH';
-  // For non-crypto, align session/week keys to NY trading day rolling at 18:00 NY (matches server.py!)
-  let dayInt = Math.floor(ts / 86400);
+  // For non-crypto, align session/week keys to NY trading day rolling at 18:00 NY (O(1) cached integer math!)
   if (!isCry && (anchor === 'session' || anchor === 'week')) {
-    const hm = _nyHm(ts);
-    const dStr = _nyDateStr(hm >= 1080 ? ts + 86400 : ts);
-    if (anchor === 'session') return dStr;
-    const [yy, mm, dd] = dStr.split('-').map(Number);
-    const dObj = new Date(Date.UTC(yy, mm - 1, dd));
-    const wd = (dObj.getUTCDay() + 6) % 7;
-    dObj.setUTCDate(dObj.getUTCDate() - wd);
-    return `W-${dObj.toISOString().slice(0, 10)}`;
+    const nyTradeDay = Math.floor((ts + _nyOffsetSec(ts) + 21600) / 86400);
+    if (anchor === 'session') {
+      let s = _ANCHOR_KEY_CACHE.nys.get(nyTradeDay);
+      if (s === undefined) {
+        s = _nyDateStrFromDayInt(nyTradeDay);
+        if (_ANCHOR_KEY_CACHE.nys.size > 4000) _ANCHOR_KEY_CACHE.nys.clear();
+        _ANCHOR_KEY_CACHE.nys.set(nyTradeDay, s);
+      }
+      return s;
+    }
+    const wkInt = Math.floor((nyTradeDay + 3) / 7);
+    let w = _ANCHOR_KEY_CACHE.nyw.get(wkInt);
+    if (w === undefined) {
+      w = `W-${_nyDateStrFromDayInt(wkInt * 7 - 3)}`;
+      if (_ANCHOR_KEY_CACHE.nyw.size > 2000) _ANCHOR_KEY_CACHE.nyw.clear();
+      _ANCHOR_KEY_CACHE.nyw.set(wkInt, w);
+    }
+    return w;
   }
+  let dayInt = Math.floor(ts / 86400);
   if (anchor === 'week') {
     const wkInt = Math.floor((dayInt + 3) / 7); // ISO Monday-aligned UTC week
     let v = _ANCHOR_KEY_CACHE.w.get(wkInt);
@@ -5366,7 +5398,8 @@ function _startSuperChartLoop() {
     const secTicked = secNow !== SC.lastSecTick;
     if (secTicked) SC.lastSecTick = secNow;
 
-    if ((moved || secTicked) && !SC.tvLive && !IS_SCROLLING && (SC.full || VISIBLE_PANELS.has('superchart') || VISIBLE_PANELS.size === 0)) {
+    if ((moved || secTicked || SC.dirty) && !SC.tvLive && !IS_SCROLLING && (SC.full || VISIBLE_PANELS.has('superchart') || VISIBLE_PANELS.size === 0)) {
+      SC.dirty = false;
       renderSuperChart(STATE);
       // Track honest measured FPS over 500ms windows (never hardcoded!)
       SC._fpsFrames = (SC._fpsFrames || 0) + 1;
@@ -5516,9 +5549,14 @@ function updateSuperChartLiveTick(sym, spot, tsSec, silent = false, snap = false
 }
 
 function scheduleSuperChart() {
+  if (SC.loopId && SC.bars && SC.bars.length && !PAUSED) {
+    SC.dirty = true;
+    return;
+  }
   if (SC.rafId) return;
   SC.rafId = requestAnimationFrame(() => {
     SC.rafId = 0;
+    SC.dirty = false;
     renderSuperChart(STATE);
   });
 }
@@ -5561,7 +5599,7 @@ function _computeSessionProfiles(bars, tf) {
   const nBins = Math.max(16, Math.min(2000, parseInt(cfg.bins, 10) || 800));
   const vaFrac = Math.max(0.5, Math.min(0.9, (Number(cfg.vaPct) || 70) / 100));
   const freeze = Boolean(cfg.freezeLive);
-  const gKey = `${SC.barsVer}|${SC.sym}|${tf}|${bars.length}|${bars.length ? bars[bars.length - 1].ts : 0}`;
+  const gKey = `${SC.sym}|${tf}|${bars.length}|${bars.length ? bars[0].ts : 0}|${bars.length ? bars[bars.length - 1].ts : 0}`;
   let allGroups;
   if (_SC_IND_CACHE.profKey === gKey && _SC_IND_CACHE.profGroups) {
     allGroups = _SC_IND_CACHE.profGroups;
@@ -5662,34 +5700,60 @@ function _computeSessionVwap(bars, tf) {
     return _VWAP_CACHE.data;
   }
   const n = bars.length;
-  const out = new Array(n);
   const priceOf = (b) => {
     if (srcMode === 'close') return b.c;
     if (srcMode === 'hl2') return (b.h + b.l) * 0.5;
     if (srcMode === 'ohlc4') return (b.o + b.h + b.l + b.c) * 0.25;
     return (b.h + b.l + b.c) / 3;
   };
+  // O(1) incremental live-tip update when only the last forming bar ticked (no 4600-bar rescan!)
+  if (n >= 2 && _VWAP_CACHE.sym === SC.sym && _VWAP_CACHE.tf === tf && _VWAP_CACHE.key === vKey && _VWAP_CACHE.n === bn && _VWAP_CACHE.endTs === bEnd && _VWAP_CACHE.data && _VWAP_CACHE.tailState) {
+    const out = _VWAP_CACHE.data;
+    const ts0 = _VWAP_CACHE.tailState;
+    const b = bars[n - 1];
+    const tp = priceOf(b);
+    let cumV = ts0.cumV, cumPV = ts0.cumPV, cumPV2 = ts0.cumPV2, lastVwap = ts0.lastVwap, lastStd = ts0.lastStd;
+    if (ts0.isNew) { cumV = 0; cumPV = 0; cumPV2 = 0; lastVwap = tp; lastStd = 0; }
+    const w = ts0.useRealVol ? ((b.v > 0 && !b.is_tape) ? b.v : 0) : (b.is_tape ? 0 : 1.0);
+    if (w > 0) {
+      cumV += w;
+      cumPV += w * tp;
+      cumPV2 += w * tp * tp;
+      lastVwap = cumPV / cumV;
+      lastStd = Math.sqrt(Math.max(0, (cumPV2 / cumV) - (lastVwap * lastVwap)));
+    }
+    out[n - 1] = { isNew: ts0.isNew, isGap: ts0.isGap, vwap: lastVwap, std: lastStd };
+    _VWAP_CACHE.ver = SC.barsVer;
+    return out;
+  }
+  const out = new Array(n);
   const sessStats = new Map();
+  const keys = new Array(n);
   for (let i = 0; i < n; i++) {
     const sk = _scAnchorKey(bars[i].ts, anchor);
+    keys[i] = sk;
     let st = sessStats.get(sk);
     if (!st) { st = { tot: 0, volN: 0 }; sessStats.set(sk, st); }
     st.tot++;
     if (!bars[i].is_tape && bars[i].v > 0) st.volN++;
   }
   let curKey = '', cumV = 0, cumPV = 0, cumPV2 = 0, lastVwap = 0, lastStd = 0;
+  let tailState = null;
   const gapThresh = (SC.tf === 'd1' || SC.tf === 'h4') ? 1e12 : Math.max((SC.tfSec || 300) * 3, 900);
   for (let i = 0; i < n; i++) {
     const b = bars[i];
-    const sk = _scAnchorKey(b.ts, anchor);
+    const sk = keys[i];
     const isNew = sk !== curKey;
     const isGap = !isNew && i > 0 && (b.ts - bars[i - 1].ts) > gapThresh;
     const tp = priceOf(b);
+    const sst = sessStats.get(sk);
+    const useRealVol = Boolean(sst && sst.volN >= Math.min(3, sst.tot) && sst.volN >= sst.tot * 0.25);
+    if (i === n - 1) {
+      tailState = { isNew, isGap, useRealVol, cumV, cumPV, cumPV2, lastVwap, lastStd };
+    }
     if (isNew) {
       curKey = sk; cumV = 0; cumPV = 0; cumPV2 = 0; lastVwap = tp; lastStd = 0;
     }
-    const sst = sessStats.get(sk);
-    const useRealVol = Boolean(sst && sst.volN >= Math.min(3, sst.tot) && sst.volN >= sst.tot * 0.25);
     const w = useRealVol ? ((b.v > 0 && !b.is_tape) ? b.v : 0) : (b.is_tape ? 0 : 1.0);
     if (w > 0) {
       cumV += w;
@@ -5701,7 +5765,7 @@ function _computeSessionVwap(bars, tf) {
     }
     out[i] = { isNew, isGap, vwap: lastVwap, std: lastStd };
   }
-  _VWAP_CACHE = { ver: SC.barsVer, sym: SC.sym, tf, key: vKey, n: bn, endTs: bEnd, data: out };
+  _VWAP_CACHE = { ver: SC.barsVer, sym: SC.sym, tf, key: vKey, n: bn, endTs: bEnd, data: out, tailState };
   return out;
 }
 
@@ -6191,10 +6255,23 @@ function renderSuperChart(d) {
   const bars = isReplay ? fullBars.slice(0, SC.replay.idx + 1) : fullBars;
   const effDispSpot = isReplay ? 0 : SC.dispSpot;
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
-  const cw = cv.parentElement.clientWidth || 1000;
+  if (!SC._roWired && cv.parentElement) {
+    SC._roWired = true;
+    const _updSize = () => {
+      if (!cv.parentElement) return;
+      SC._wrapW = cv.parentElement.clientWidth || 1000;
+      SC._wrapH = cv.parentElement.clientHeight || window.innerHeight - 140;
+    };
+    _updSize();
+    if ('ResizeObserver' in window) {
+      new ResizeObserver(() => { _updSize(); SC.dirty = true; }).observe(cv.parentElement);
+    }
+    window.addEventListener('resize', () => { _updSize(); SC.dirty = true; }, { passive: true });
+  }
+  const cw = SC._wrapW || cv.parentElement.clientWidth || 1000;
   const cvdCfgH = Math.max(84, Math.min(320, Number(SC.cvdPaneH) || 146));
   const _initCh = SC.full
-    ? Math.max(520, (cv.parentElement.clientHeight || window.innerHeight - 140))
+    ? Math.max(520, (SC._wrapH || window.innerHeight - 140))
     : (540 + (SC.showCvd ? cvdCfgH + 8 : 0) + (SC.showRvol ? 82 : 0));
   if (cv.width !== Math.round(cw * dpr) || cv.height !== Math.round(_initCh * dpr)) {
     cv.width = Math.round(cw * dpr);
@@ -6218,17 +6295,9 @@ function renderSuperChart(d) {
   const padL = 8, padR = 112, padT = 32, padB = 26;
   const rvolGap = SC.showRvol ? 6 : 0;
   const cvdGap = SC.showCvd ? 8 : 0;
-  const ch = SC.full
-    ? Math.max(520, (cv.parentElement.clientHeight || window.innerHeight - 140))
-    : (540 + (SC.showCvd ? cvdCfgH + 8 : 0) + (SC.showRvol ? 82 : 0));
+  const ch = _initCh;
   const rvolH = SC.showRvol ? (SC.full ? 70 : 76) : 0;
   const cvdH = SC.showCvd ? (SC.full ? Math.min(240, Math.max(96, Math.floor((ch - padT - padB) * (cvdCfgH / 620)))) : cvdCfgH) : 0;
-  if (cv.width !== Math.round(cw * dpr) || cv.height !== Math.round(ch * dpr)) {
-    cv.width = Math.round(cw * dpr);
-    cv.height = Math.round(ch * dpr);
-    cv.style.width = cw + 'px';
-    cv.style.height = ch + 'px';
-  }
   const rvolTop = ch - padB - rvolH;
   const cvdTop = rvolTop - rvolGap - cvdH;
   const pw = cw - padL - padR;
@@ -6300,7 +6369,7 @@ function renderSuperChart(d) {
 
   // Precompute Entry Confirmation Indicators with per-barStruct memoization (60fps smooth — zero wasted O(N) work during price glides!)
   const _lbInd = bars[bars.length - 1];
-  const _indKey = `${SC.barsVer}|${SC.sym}|${SC.tf}|${bars.length}|${_lbInd.ts}|${_lbInd.h.toFixed(4)}|${_lbInd.l.toFixed(4)}|${_lbInd.v}`;
+  const _indKey = `${SC.sym}|${SC.tf}|${bars.length}|${_lbInd.ts}`;
   if (_SC_IND_CACHE.key !== _indKey) {
     _SC_IND_CACHE.key = _indKey;
     _SC_IND_CACHE.atr14 = _computeAtr14(bars);

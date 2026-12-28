@@ -2765,9 +2765,16 @@ function connectStream(symbol, dte, opts = {}) {
     $('statusTxt').textContent = 'PAUSED';
     return;
   }
-  $('statusChip').className = 'chip';
-  $('statusTxt').textContent = 'CONNECTING…';
-  $('metaRight').textContent = `Opening live flow for ${sym} (${dte.toUpperCase()})…`;
+  const _snapHit = symChangedNow && (typeof _getSymSnap === 'function') ? _getSymSnap(sym) : null;
+  if (_snapHit && _snapHit.state) {
+    $('statusChip').className = 'chip live';
+    $('statusTxt').textContent = 'LIVE';
+    $('metaRight').textContent = `${_snapHit.state.feed_label || sym} · ${_snapHit.state.contracts || 0} contracts · syncing…`;
+  } else {
+    $('statusChip').className = 'chip';
+    $('statusTxt').textContent = 'CONNECTING…';
+    $('metaRight').textContent = `Opening live flow for ${sym} (${dte.toUpperCase()})…`;
+  }
   if (reloadChart && typeof loadSuperChart === 'function') loadSuperChart(sym, SC.tf);
   if (symChangedNow && typeof window.__onSymChanged === 'function') window.__onSymChanged(sym);
 
@@ -5557,20 +5564,25 @@ async function loadSuperChart(sym, tf = SC.tf) {
     _startCvdSync();
     scheduleSuperChart();
 
-    // Stage 2: If server returned fast Stage-1 candles, silently merge full CME/OANDA/ECN enriched bars in background!
+    // Stage 2: Wait 1.1s so rapid asset switching never queues wasted enrichment on cloud CPU, then merge full history + orderflow!
     if (j.enriched === false) {
-      fetch(`/api/candles?symbol=${encodeURIComponent(symU)}&tf=${encodeURIComponent(tfL)}`, sig ? { signal: sig } : undefined)
-        .then((r2) => (r2.ok ? r2.json() : null))
-        .then((j2) => {
-          if (!j2 || seq !== SC.reqSeq || symU !== SC.sym || tfL !== SC.tf) return;
-          if (_scMergeBars(j2.bars, j2.feed_id || '')) {
-            if (j2.source) SC.source = j2.source;
-            if ($('scSrc')) $('scSrc').textContent = `${SC.source} · ${SC.bars.length} bars · Drag to pan · Wheel to zoom`;
-            _saveSymSnap(symU);
-            scheduleSuperChart();
-          }
-        })
-        .catch(() => {});
+      if (SC._stage2Timer) clearTimeout(SC._stage2Timer);
+      SC._stage2Timer = setTimeout(() => {
+        if (seq !== SC.reqSeq || symU !== SC.sym || tfL !== SC.tf || PAUSED) return;
+        const sig2 = window._SYM_AC ? window._SYM_AC.signal : undefined;
+        fetch(`/api/candles?symbol=${encodeURIComponent(symU)}&tf=${encodeURIComponent(tfL)}`, sig2 ? { signal: sig2 } : undefined)
+          .then((r2) => (r2.ok ? r2.json() : null))
+          .then((j2) => {
+            if (!j2 || seq !== SC.reqSeq || symU !== SC.sym || tfL !== SC.tf) return;
+            if (_scMergeBars(j2.bars, j2.feed_id || '')) {
+              if (j2.source) SC.source = j2.source;
+              if ($('scSrc')) $('scSrc').textContent = `${SC.source} · ${SC.bars.length} bars · Drag to pan · Wheel to zoom`;
+              _saveSymSnap(symU);
+              scheduleSuperChart();
+            }
+          })
+          .catch(() => {});
+      }, 1100);
     } else {
       _saveSymSnap(symU);
     }

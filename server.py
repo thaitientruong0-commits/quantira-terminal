@@ -8684,6 +8684,31 @@ def fetch_superchart_candles(symbol: str, tf: str = "m5", tail_only: bool = Fals
                     })
             src_lbl = f"Binance Vision {sym_u}USDT ({tf_l.upper()}, live tail)"
             feed_id = f"binance:{sym_u}USDT"
+        elif fast_first:
+            # Stage-1 instant crypto paint (~200ms): 300 real Binance OHLCV + taker buy/sell klines immediately!
+            raw = eng.fetch_json(f"https://data-api.binance.vision/api/v3/klines?symbol={sym_u}USDT&interval={bn_iv}&limit=300", timeout=8)
+            for row in raw:
+                cl = float(row[4])
+                if cl > 0:
+                    bars.append({
+                        "ts": float(row[0]) / 1000.0,
+                        "o": round(float(row[1]), 2), "h": round(float(row[2]), 2), "l": round(float(row[3]), 2), "c": round(cl, 2),
+                        "v": round(float(row[5]), 4),
+                        "tbv": round(float(row[9]), 4) if len(row) > 9 else 0.0,
+                        "qv": round(float(row[7]), 2) if len(row) > 7 else 0.0,
+                        "tbqv": round(float(row[10]), 2) if len(row) > 10 else 0.0,
+                        "tr": int(row[8]) if len(row) > 8 else 0,
+                    })
+            return {
+                "symbol": sym_u,
+                "tf": tf_l,
+                "tf_sec": tf_sec,
+                "source": f"Binance Vision {sym_u}USDT ({tf_l.upper()}, live)",
+                "feed_id": f"binance:{sym_u}USDT",
+                "bars": _sanitize_bars(bars, tf_sec, tf_l),
+                "enriched": False,
+                "updated": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+            }
         else:
             # Paginate backwards on D1/H4/H1 for multi-year real crypto OHLCV history (back to ~2018-2020!)
             pages = 3 if tf_l == "d1" else (2 if tf_l in ("h4", "h1") else 1)
@@ -8765,10 +8790,15 @@ def fetch_superchart_candles(symbol: str, tf: str = "m5", tail_only: bool = Fals
         if tail_only:
             bq_bars = fetch_biquote_bars(bq_sym, iv=tf_l, limit=40)
             hist_bars, yh_sym = [], ""
-        elif fast_first and sym_u in ("USTEC", "NQ", "NAS100", "US500", "ES", "SPX", "SPXW", "XAUUSD", "XAU"):
-            # Stage-1 instant paint (~350ms, ~15ms CPU!): 300 live Biquote bars immediately while Stage-2 loads multi-week history + orderflow!
-            bq_bars = fetch_biquote_bars(bq_sym, iv=tf_l, limit=300)
-            hist_bars, yh_sym = [], ""
+        elif fast_first:
+            if sym_u in ("USTEC", "NQ", "NAS100", "US500", "ES", "SPX", "SPXW", "XAUUSD", "XAU"):
+                # Stage-1 instant paint (~300ms): 300 live Biquote bars right away while Stage-2 loads multi-week history + orderflow!
+                bq_bars = fetch_biquote_bars(bq_sym, iv=tf_l, limit=300)
+                hist_bars, yh_sym = [], ""
+            else:
+                # US equities (NVDA, AAPL, TSLA...): skip slow Biquote+60d pair on Stage-1, go straight to fast Yahoo 5d chart!
+                bq_bars = []
+                hist_bars, yh_sym = [], ""
         else:
             # Fetch live Biquote window and multi-year Yahoo history concurrently!
             with ThreadPoolExecutor(max_workers=2) as ex_c:
@@ -8870,10 +8900,11 @@ def fetch_superchart_candles(symbol: str, tf: str = "m5", tail_only: bool = Fals
             candidates.append((under, False))
 
         cookie_hdr = get_yahoo_cookie_optional()
+        eff_rng = ("5d" if tf_l in ("m1", "m3", "m5") else ("1mo" if tf_l in ("m15", "m30", "h1") else yh_rng)) if fast_first else yh_rng
         for yh_sym, need_basis in candidates:
             enc = urllib.parse.quote(yh_sym, safe="")
             try:
-                url = f"https://query2.finance.yahoo.com/v8/finance/chart/{enc}?interval={yh_iv}&range={yh_rng}&includePrePost=true"
+                url = f"https://query2.finance.yahoo.com/v8/finance/chart/{enc}?interval={yh_iv}&range={eff_rng}&includePrePost=true"
                 data = _yahoo_get_json(url, cookie_hdr, timeout=12)
                 res = data["chart"]["result"][0]
                 ts_list = res.get("timestamp") or []
@@ -9048,9 +9079,9 @@ def fetch_superchart_candles(symbol: str, tf: str = "m5", tail_only: bool = Fals
     enriched_ok = True
     if sym_u not in ("BTC", "ETH"):
         if fast_first and not tail_only:
-            # Stage-1 instant paint: return clean OHLCV right away (<0.7s) & enrich CME/OANDA/ECN bubbles asynchronously!
-            enriched_ok = False
-            _warm_enriched_candles_async(sym_u, tf_l)
+            # Stage-1 instant paint: return clean OHLCV right away (<0.5s); client triggers Stage-2 only if user stays on symbol!
+            if not IS_CLOUD:
+                _warm_enriched_candles_async(sym_u, tf_l)
             return {
                 "symbol": sym_u,
                 "tf": tf_l,
@@ -11707,20 +11738,19 @@ if __name__ == "__main__":
     start_radar_thread()
 
     def _startup_prewarm():
-        time.sleep(0.4)
-        warm_syms = ("USTEC", "US500", "XAUUSD", "BTC")
-        def _warm_one(s_w: str):
+        time.sleep(1.5 if IS_CLOUD else 0.4)
+        warm_syms = ("USTEC", "US500", "XAUUSD") if IS_CLOUD else ("USTEC", "US500", "XAUUSD", "BTC")
+        for s_w in warm_syms:
             try:
                 load_chain_bundle(s_w, "0dte", force=False)
             except Exception:
                 pass
-            try:
-                fetch_superchart_candles(s_w, "m5", tail_only=False, fast_first=False)
-            except Exception:
-                pass
-        with ThreadPoolExecutor(max_workers=2) as ex_w:
-            for s_w in warm_syms:
-                ex_w.submit(_warm_one, s_w)
+            if not IS_CLOUD:
+                try:
+                    fetch_superchart_candles(s_w, "m5", tail_only=False, fast_first=False)
+                except Exception:
+                    pass
+            time.sleep(1.5 if IS_CLOUD else 0.1)
 
     threading.Thread(target=_startup_prewarm, daemon=True, name="startup-prewarm").start()
     if not IS_CLOUD:

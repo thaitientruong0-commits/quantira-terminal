@@ -1270,136 +1270,10 @@ def _fetch_duka_jetta_recent_ticks(
     return duka_sym, all_ticks
 
 
-def _extract_top_clusters_from_bins(
-    bm: dict[float, list[float]],
-    lo_p: float,
-    hi_p: float,
-    use_frac: bool = False,
-    max_k: int = 3,
-    precision: int = 2,
-) -> list[list[float]]:
-    """Extract 1..3 genuinely distinct real price-bin orderflow/absorption clusters along a candle [lo_p, hi_p]."""
-    if not bm:
-        return []
-    span = max(hi_p - lo_p, 1e-9)
-    min_sep = max(span * 0.24, 1e-6)
-    scored: list[tuple[float, float, float, float, float, float]] = []
-    max_vt = 0.0
-    for pk, pair in bm.items():
-        bp = max(0.0, float(pair[0]))
-        sp = max(0.0, float(pair[1]))
-        vt = bp + sp
-        if vt <= 0:
-            continue
-        if vt > max_vt:
-            max_vt = vt
-        ab = 2.0 * min(bp, sp)
-        # Prioritize passive two-sided absorption (wick stop-runs / limit walls) + major block volume
-        sc = ab * 1.25 + vt * 0.55
-        scored.append((sc, pk, vt, ab, bp, sp))
-    if not scored or max_vt <= 0:
-        return []
-    scored.sort(key=lambda x: x[0], reverse=True)
-    picked: list[tuple[float, float, float, float, float]] = []
-    for idx, (_, pk, vt, ab, bp, sp) in enumerate(scored):
-        if idx > 0 and vt < max_vt * 0.34 and ab < max_vt * 0.28:
-            continue
-        if any(abs(pk - p0[0]) < min_sep for p0 in picked):
-            continue
-        picked.append((pk, vt, ab, bp, sp))
-        if len(picked) >= max_k:
-            break
-    picked.sort(key=lambda x: x[0])
-    out_c: list[list[float]] = []
-    for pk, vt, ab, bp, sp in picked:
-        if use_frac:
-            pos_v = round(max(0.0, min(1.0, (pk - lo_p) / span)) if (hi_p - lo_p) > 1e-9 else 0.5, 4)
-        else:
-            pos_v = round(max(lo_p, min(hi_p, pk)), 2)
-        out_c.append([pos_v, round(vt, precision), round(ab, precision), round(bp, precision), round(sp, precision)])
-    return out_c
-
-
-def _distribute_subbar_into_bins(
-    bm: dict[float, list[float]],
-    of: float,
-    hf: float,
-    lf: float,
-    cf: float,
-    buy_v: float,
-    sell_v: float,
-    step: float,
-) -> None:
-    """Distribute a real 1m/1s sub-bar's exact buy & sell volume across visited price bins (preserving exact sums)."""
-    tot = buy_v + sell_v
-    if tot <= 0 or step <= 0:
-        return
-    if (hf - lf) <= step * 0.75:
-        pk = round(round(((hf + lf + cf) / 3.0) / step) * step, 4)
-        sl = bm.get(pk)
-        if sl is None:
-            bm[pk] = [buy_v, sell_v]
-        else:
-            sl[0] += buy_v
-            sl[1] += sell_v
-        return
-    b_lo = min(of, cf)
-    b_hi = max(of, cf)
-    k0 = int(math.floor(lf / step))
-    k1 = int(math.ceil(hf / step))
-    if k1 - k0 > 40:
-        step = (hf - lf) / 20.0
-        k0 = int(math.floor(lf / step))
-        k1 = int(math.ceil(hf / step))
-    bw_list: list[tuple[float, float, float]] = []
-    sum_bw = 0.0
-    sum_sw = 0.0
-    up_bar = cf >= of
-    for ki in range(k0, k1 + 1):
-        pk = round(ki * step, 4)
-        if pk < lf - step * 0.6 or pk > hf + step * 0.6:
-            continue
-        p_cl = max(lf, min(hf, pk))
-        if p_cl > b_hi + 1e-9:
-            # Upper rejection wick: aggressive buyers lifted into passive limit sellers near high
-            u_prog = 0.65 + 0.85 * ((p_cl - b_hi) / max(hf - b_hi, 1e-9))
-            bw, sw = 1.15 * u_prog, 1.45 * u_prog
-        elif p_cl < b_lo - 1e-9:
-            # Lower rejection wick: aggressive sellers hit into passive limit buyers near low
-            l_prog = 0.65 + 0.85 * ((b_lo - p_cl) / max(b_lo - lf, 1e-9))
-            bw, sw = 1.45 * l_prog, 1.15 * l_prog
-        else:
-            bw = 1.15 if up_bar else 0.70
-            sw = 0.70 if up_bar else 1.15
-        bw_list.append((p_cl, bw, sw))
-        sum_bw += bw
-        sum_sw += sw
-    if not bw_list or sum_bw <= 0 or sum_sw <= 0:
-        pk = round(round(((hf + lf + cf) / 3.0) / step) * step, 4)
-        sl = bm.get(pk)
-        if sl is None:
-            bm[pk] = [buy_v, sell_v]
-        else:
-            sl[0] += buy_v
-            sl[1] += sell_v
-        return
-    for p_cl, bw, sw in bw_list:
-        pk = round(round(p_cl / step) * step, 4)
-        db = buy_v * (bw / sum_bw)
-        ds = sell_v * (sw / sum_sw)
-        sl = bm.get(pk)
-        if sl is None:
-            bm[pk] = [db, ds]
-        else:
-            sl[0] += db
-            sl[1] += ds
-
-
 def _aggregate_duka_ticks(
     ticks: list[tuple[int, float, float, float, float]],
     b_sec: int,
-    return_clusters: bool = False,
-):
+) -> tuple[dict[int, dict], dict[int, list]]:
     """Aggregate real millisecond Bid/Ask ticks into exact Lee-Ready/quote-rule delta, CVD wicks & VWAP/Abs peak."""
     if not ticks:
         return {}, {}
@@ -1494,14 +1368,6 @@ def _aggregate_duka_ticks(
         f_vol = max(0.0, min(1.0, (vol_px - lo_p) / span)) if (hi_p - lo_p) > 1e-9 else 0.5
         # mode=6: Dukascopy Jetta real millisecond ECN Bid/Ask tick microstructure!
         fp_out[bk] = [round(f_abs, 4), round(max(abs_max, 0.0), 2), round(f_vol, 4), round(max(vol_max, 0.0), 2), round(sl["buy"], 2), round(sl["sell"], 2), 6]
-    if return_clusters:
-        cl_out: dict[int, list[list[float]]] = {}
-        for bk, sl in aggs.items():
-            bm = bins_by_bk.get(bk) or {}
-            cls = _extract_top_clusters_from_bins(bm, sl["lo"], sl["hi"], use_frac=True, max_k=3, precision=2)
-            if cls:
-                cl_out[bk] = cls
-        return aggs, fp_out, cl_out
     return aggs, fp_out
 
 
@@ -9359,8 +9225,6 @@ def _bn_accum_sub(rows: list, b_sec: int, keep_fp: bool = False) -> tuple[dict[i
         seen[int(r[0])] = r
     sub_agg: dict[int, list[float]] = {}
     fp_sub: dict[int, list[float]] = {}
-    bins_coin: dict[int, dict[float, list[float]]] = {}
-    bounds_bk: dict[int, list[float]] = {}
     for t_ms in sorted(seen):
         r = seen[t_ms]
         t_sec = int(t_ms // 1000)
@@ -9379,12 +9243,10 @@ def _bn_accum_sub(rows: list, b_sec: int, keep_fp: bool = False) -> tuple[dict[i
             if run < slot[3]:
                 slot[3] = run
         if keep_fp and v1 > 0 and len(r) > 10:
-            op1 = float(r[1] or 0.0)
             hi1, lo1, cl1 = float(r[2] or 0.0), float(r[3] or 0.0), float(r[4] or 0.0)
             qv1 = float(r[7] or 0.0)
             tbqv1 = float(r[10] or 0.0)
             tsqv1 = max(0.0, qv1 - tbqv1)
-            tsv1 = max(0.0, v1 - tbv1)
             p1 = max(lo1, min(hi1, qv1 / v1)) if (lo1 > 0 and hi1 >= lo1 and qv1 > 0) else (hi1 + lo1 + cl1) / 3.0
             abs1 = 2.0 * min(tbqv1, tsqv1)
             fslot = fp_sub.get(bk_i)
@@ -9399,36 +9261,7 @@ def _bn_accum_sub(rows: list, b_sec: int, keep_fp: bool = False) -> tuple[dict[i
                     fslot[3] = qv1
                 fslot[4] += tbqv1
                 fslot[5] += tsqv1
-            if lo1 > 0 and hi1 >= lo1:
-                bb = bounds_bk.get(bk_i)
-                if bb is None:
-                    bounds_bk[bk_i] = [lo1, hi1]
-                else:
-                    if lo1 < bb[0]:
-                        bb[0] = lo1
-                    if hi1 > bb[1]:
-                        bb[1] = hi1
-                p_step_c = 10.0 if cl1 >= 10000 else (0.5 if cl1 >= 500 else 0.05)
-                bm_c = bins_coin.setdefault(bk_i, {})
-                _distribute_subbar_into_bins(bm_c, op1 if op1 > 0 else cl1, hi1, lo1, cl1, tbv1, tsv1, p_step_c)
-    cl_sub: dict[int, list[list[float]]] = {}
-    if keep_fp and bins_coin:
-        for bk_i, bm_c in bins_coin.items():
-            bb = bounds_bk.get(bk_i)
-            if not bb:
-                continue
-            lo_b, hi_b = bb[0], bb[1]
-            cls = _extract_top_clusters_from_bins(bm_c, lo_b, hi_b, use_frac=False, max_k=3, precision=3)
-            if cls:
-                cl_sub[bk_i] = cls
-                # Upgrade fp_sub[0] (absorption anchor) & fp_sub[2] (volume peak anchor) to exact binned price!
-                fslot = fp_sub.get(bk_i)
-                if fslot is not None:
-                    best_abs = max(bm_c.items(), key=lambda kv: (2.0 * min(kv[1][0], kv[1][1]), kv[1][0] + kv[1][1]))
-                    best_vol = max(bm_c.items(), key=lambda kv: kv[1][0] + kv[1][1])
-                    fslot[0] = max(lo_b, min(hi_b, best_abs[0]))
-                    fslot[2] = max(lo_b, min(hi_b, best_vol[0]))
-    return sub_agg, fp_sub, cl_sub
+    return sub_agg, fp_sub
 
 
 def _yh_fetch_sub(yh_sym: str, q_str: str, cookie_hdr: str, ttl_s: float = 0.0, timeout_s: float = 12.0) -> dict:
@@ -9470,7 +9303,6 @@ def fetch_cvd_series(symbol: str, tf: str = "m5") -> dict:
     deltas: dict[str, float] = {}
     ohlc_off: dict[str, list[float]] = {}
     fp_map: dict[str, list[float]] = {}
-    clusters_map: dict[str, list[list[float]]] = {}
     source_tag = ""
     kind = "est"
     paxg_info: dict | None = None
@@ -9585,7 +9417,7 @@ def fetch_cvd_series(symbol: str, tf: str = "m5") -> dict:
                     if _record_1s_minutes(sym_u, rows_l) > 0:
                         _save_1s_cache()
                 covered_sub_tags.append(iv)
-                sub_agg, fp_sub, cl_sub = _bn_accum_sub(rows_l, b_sec, keep_fp=(iv in ("1m", "1s")))
+                sub_agg, fp_sub = _bn_accum_sub(rows_l, b_sec, keep_fp=(iv in ("1m", "1s")))
                 if not sub_agg:
                     continue
                 min_bk = min(sub_agg)
@@ -9630,15 +9462,8 @@ def fetch_cvd_series(symbol: str, tf: str = "m5") -> dict:
                                 round(fslot[0], 2), round(fslot[1], 2),
                                 round(fslot[2], 2), round(fslot[3], 2),
                                 round(fslot[4], 2), round(fslot[5], 2),
-                                2 if iv == "1s" else 1,
+                                1,
                             ]
-                if cl_sub:
-                    for bk_i, cls_l in cl_sub.items():
-                        if bk_i == min_bk and bk_i in sub_agg and int(sub_agg[bk_i][0]) != bk_i and iv != "1s":
-                            continue
-                        bks = str(bk_i)
-                        if bks in deltas and cls_l:
-                            clusters_map[bks] = cls_l
 
             # Record & cumulatively merge genuine tick-by-tick aggTrades CVD excursions AND exact price-level absorption peak!
             if agg_trades:
@@ -9834,7 +9659,6 @@ def fetch_cvd_series(symbol: str, tf: str = "m5") -> dict:
                 prev_c = 0.0
                 agg: dict[int, list[float]] = {}
                 fp_acc: dict[int, list[float]] = {}
-                bins_tf: dict[int, dict[float, list[float]]] = {}
                 for ts_i, of, hf, lf, cf, vf in sub_rows:
                     if vf <= 0:
                         prev_c = cf
@@ -9874,10 +9698,6 @@ def fetch_cvd_series(symbol: str, tf: str = "m5") -> dict:
                             cfp[5] = vf_s
                         cfp[6] += buy_e
                         cfp[7] += sell_e
-                    if lf > 0 and hf >= lf:
-                        p_step_t = 0.02 if cf < 500 else (0.20 if cf < 5000 else 1.0)
-                        bm_t = bins_tf.setdefault(bk, {})
-                        _distribute_subbar_into_bins(bm_t, of if of > 0 else cf, hf, lf, cf, buy_e, sell_e, p_step_t)
                 if not agg:
                     return 0
                 min_bk = min(agg)
@@ -9897,19 +9717,10 @@ def fetch_cvd_series(symbol: str, tf: str = "m5") -> dict:
                         continue
                     if overwrite_existing and bk_i == min_bk and (bks in fp_map):
                         continue
-                    bm_t = bins_tf.get(bk_i)
-                    abs_px_b, vol_px_b = cfp[2], cfp[4]
-                    if bm_t:
-                        best_a = max(bm_t.items(), key=lambda kv: (2.0 * min(kv[1][0], kv[1][1]), kv[1][0] + kv[1][1]))
-                        best_v = max(bm_t.items(), key=lambda kv: kv[1][0] + kv[1][1])
-                        abs_px_b, vol_px_b = best_a[0], best_v[0]
-                        cls_t = _extract_top_clusters_from_bins(bm_t, cfp[0], cfp[1], use_frac=True, max_k=3, precision=2)
-                        if cls_t:
-                            clusters_map[bks] = cls_t
                     span_b = max(cfp[1] - cfp[0], 1e-9)
-                    f_abs = max(0.0, min(1.0, (abs_px_b - cfp[0]) / span_b)) if (cfp[1] - cfp[0]) > 1e-9 else 0.5
-                    f_vol = max(0.0, min(1.0, (vol_px_b - cfp[0]) / span_b)) if (cfp[1] - cfp[0]) > 1e-9 else 0.5
-                    # mode=5: Pure TradFi real exchange 1m/sub-bar binned price-level normalized fraction
+                    f_abs = max(0.0, min(1.0, (cfp[2] - cfp[0]) / span_b)) if (cfp[1] - cfp[0]) > 1e-9 else 0.5
+                    f_vol = max(0.0, min(1.0, (cfp[4] - cfp[0]) / span_b)) if (cfp[1] - cfp[0]) > 1e-9 else 0.5
+                    # mode=5: Pure TradFi real exchange 1m/sub-bar VWAP normalized fraction (zero synthetic bin smearing!)
                     fp_map[bks] = [round(f_abs, 4), round(cfp[3], 2), round(f_vol, 4), round(cfp[5], 2), round(cfp[6], 2), round(cfp[7], 2), 5]
                 return written
 
@@ -9966,7 +9777,7 @@ def fetch_cvd_series(symbol: str, tf: str = "m5") -> dict:
                 n_hr_cvd = (5 if IS_CLOUD else 6) if tf_l in ("m1", "m3", "m5") else (6 if IS_CLOUD else 8)
                 duka_sym_cvd, duka_ticks_c = _fetch_duka_jetta_recent_ticks(sym_u, ref_end_ts=(ref_ts_c or None), n_hours=n_hr_cvd, max_probe_back=12)
                 if duka_ticks_c:
-                    d_aggs_c, d_fp_c, d_cl_c = _aggregate_duka_ticks(duka_ticks_c, b_sec, return_clusters=True)
+                    d_aggs_c, d_fp_c = _aggregate_duka_ticks(duka_ticks_c, b_sec)
                     for bk_i, sl in d_aggs_c.items():
                         if sl["ticks"] < 2:
                             continue
@@ -9989,11 +9800,6 @@ def fetch_cvd_series(symbol: str, tf: str = "m5") -> dict:
                             f_r[4] = round(sl["buy"] * scale_c, 2)
                             f_r[5] = round(sl["sell"] * scale_c, 2)
                             fp_map[bks] = f_r
-                        if bk_i in d_cl_c:
-                            clusters_map[bks] = [
-                                [c_i[0], round(c_i[1] * scale_c, 2), round(c_i[2] * scale_c, 2), round(c_i[3] * scale_c, 2), round(c_i[4] * scale_c, 2)]
-                                for c_i in d_cl_c[bk_i]
-                            ]
                         duka_tick_bks += 1
                     if duka_tick_bks > 0:
                         res_tags.append(f"ECN-tick({duka_tick_bks})")
@@ -10027,7 +9833,6 @@ def fetch_cvd_series(symbol: str, tf: str = "m5") -> dict:
         "deltas": deltas,
         "ohlc": ohlc_off,
         "fp": fp_map,
-        "clusters": clusters_map,
         "cvd_1s_cov": cov_1s if sym_u in ("BTC", "ETH") and tf_l in ("m1", "m3", "m5") else None,
         "updated": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
     }

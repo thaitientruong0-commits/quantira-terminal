@@ -4807,33 +4807,20 @@ function _fmtUsdCompact(n) {
   return `$${Math.round(v)}`;
 }
 
-function _fmtBubbleQty(n) {
-  // Compact 2-4 char Rhea-style native quantity (e.g., 240, 435, 1.4K, 85K, 1.4M — zero $-sign or minus clutter!)
-  const v = Math.abs(Number(n) || 0);
-  if (v >= 1e6) return `${(v / 1e6).toFixed(v >= 1e7 ? 0 : 1).replace(/\.0$/, '')}M`;
-  if (v >= 1e4) return `${Math.round(v / 1e3)}K`;
-  if (v >= 1e3) return `${(v / 1e3).toFixed(1).replace(/\.0$/, '')}K`;
-  if (v >= 10) return String(Math.round(v));
-  if (v >= 1) return v.toFixed(1).replace(/\.0$/, '');
-  return v >= 0.05 ? v.toFixed(1) : '0.1';
-}
-
 function _computeAbsorptionBubbles(bars, tf) {
   const bn = bars ? bars.length : 0;
   const bEnd = bn ? bars[bn - 1].ts : 0;
   const cd = (SC.cvdData && SC.cvdData.symbol === SC.sym && SC.cvdData.tf === tf) ? SC.cvdData : null;
   const fpMap = (cd && cd.fp) ? cd.fp : null;
-  const clMap = (cd && cd.clusters) ? cd.clusters : null;
-  const fpSig = cd ? `${cd.updated || ''}:${Object.keys(fpMap || {}).length}:${Object.keys(clMap || {}).length}` : '';
+  const fpSig = cd ? `${cd.updated || ''}:${Object.keys(fpMap || {}).length}` : '';
   if (_ABS_CACHE.dVer === SC.dataVer && _ABS_CACHE.sym === SC.sym && _ABS_CACHE.tf === tf && _ABS_CACHE.n === bn && _ABS_CACHE.endTs === bEnd && _ABS_CACHE.fpSig === fpSig && _ABS_CACHE.data) {
     return _ABS_CACHE.data;
   }
   const out = [];
   if (!bars || bars.length < 15) return out;
   const winStart = Math.max(20, bars.length - 450);
-  for (let i = winStart; i < bars.length; i++) {
+  for (let i = winStart; i < bars.length - 1; i++) {
     const b = bars[i];
-    const isLiveBar = (i === bars.length - 1);
     if (b.is_tape || !(b.v > 0)) continue;
     const rng = b.h - b.l;
     if (!(rng > 0)) continue;
@@ -4854,21 +4841,18 @@ function _computeAbsorptionBubbles(bars, tf) {
     const volRatio = (isCryA && b.qv > 0 && avgQv > 0) ? (b.qv / avgQv) : (ofV / avgV);
     if (volRatio < 1.65) continue;
 
-    const bodyLo = Math.min(b.o, b.c);
-    const bodyHi = Math.max(b.o, b.c);
-    const lowerWick = bodyLo - b.l;
-    const upperWick = b.h - bodyHi;
-    const body = bodyHi - bodyLo;
+    const lowerWick = Math.min(b.o, b.c) - b.l;
+    const upperWick = b.h - Math.max(b.o, b.c);
+    const body = Math.abs(b.c - b.o);
     const closePos = (b.c - b.l) / rng;
-    const isBullWick = lowerWick / rng >= 0.38;
-    const isBearWick = upperWick / rng >= 0.38;
-    const isChurnAbs = volRatio >= 1.85 && body / rng <= 0.36;
+    const isBullWick = lowerWick / rng >= 0.40;
+    const isBearWick = upperWick / rng >= 0.40;
+    const isChurnAbs = volRatio >= 1.9 && body / rng <= 0.35;
     const isHeavyAbs = isBullWick || isBearWick || isChurnAbs;
-    const isBigTrade = volRatio >= 2.15;
+    const isBigTrade = volRatio >= 2.2;
     if (!isHeavyAbs && !isBigTrade) continue;
 
     const fp = fpMap ? fpMap[String(b.ts)] : null;
-    const rawClusters = (clMap && Array.isArray(clMap[String(b.ts)])) ? clMap[String(b.ts)] : null;
     const fpMode = fp ? Number(fp[6]) : -1;
     const hasFullBarQv = (isCryA && !b.is_tape && b.qv > 0 && b.tbqv !== undefined);
     const hasRealOfV = (!isCryA && !b.is_tape && b.of_v > 0 && b.of_tbv !== undefined);
@@ -4877,10 +4861,8 @@ function _computeAbsorptionBubbles(bars, tf) {
     const ofUnit = b.of_unit || fInfoA.unit;
     let side = '';
     if (isBullWick && !isBearWick) {
-      // Passive limit buyers absorbed aggressive market sellers on the lower rejection wick
       side = 'bull';
     } else if (isBearWick && !isBullWick) {
-      // Passive limit sellers absorbed aggressive market buyers on the upper rejection wick (Rhea "Abso 240"!)
       side = 'bear';
     } else if (hasFullBarQv) {
       side = b.tbqv >= (b.qv - b.tbqv) ? 'bull' : 'bear';
@@ -4897,7 +4879,7 @@ function _computeAbsorptionBubbles(bars, tf) {
     const domWick = side === 'bull' ? lowerWick : upperWick;
     const wickPct = Math.round((domWick / rng) * 100);
     const qv = (isCryA && !b.is_tape && b.qv > 0) ? b.qv : 0;
-    const absFrac = (domWick / rng >= 0.38) ? (domWick / rng) : Math.max(0.35, Math.min(0.75, (1 - body / rng) * 0.72));
+    const absFrac = (domWick / rng >= 0.40) ? (domWick / rng) : Math.max(0.35, Math.min(0.75, (1 - body / rng) * 0.72));
     let absQv = qv * absFrac;
     let absVol = ofV * absFrac;
     let binAbsQv = 0;
@@ -4915,44 +4897,13 @@ function _computeAbsorptionBubbles(bars, tf) {
       if (isCryA) binAbsQv = fp[1];
     }
 
-    // Map real price-bin clusters onto [b.l, b.h] when available
-    let normClusters = null;
-    if (rawClusters && rawClusters.length) {
-      const sumClV = rawClusters.reduce((acc, c) => acc + Math.max(0, Number(c[1]) || 0), 0);
-      const clScale = (!isCryA && sumClV > 0 && ofV > 0 && sumClV > ofV * 1.15) ? (ofV / sumClV) : 1.0;
-      normClusters = rawClusters.map((c) => {
-        const pCl = isCryA ? Math.max(b.l, Math.min(b.h, Number(c[0]) || b.c)) : (b.l + Math.max(0, Math.min(1, Number(c[0]) || 0.5)) * rng);
-        const vtCl = Math.max(0, (Number(c[1]) || 0) * clScale);
-        const abCl = Math.max(0, (Number(c[2]) || 0) * clScale);
-        const bpCl = Math.max(0, (Number(c[3]) || 0) * clScale);
-        const spCl = Math.max(0, (Number(c[4]) || 0) * clScale);
-        return { p: pCl, v: vtCl, absV: abCl, buyV: bpCl, sellV: spCl };
-      });
-    }
-
     const kind = (isHeavyAbs && isBigTrade) ? 'both' : (isHeavyAbs ? 'abs' : 'big');
     let anchorP;
     let anchorSrc;
-    let primaryCl = null;
-    if (normClusters && normClusters.length) {
-      // On wick-rejection candles, anchor directly on the real price-bin cluster inside the rejection wick!
-      if (isHeavyAbs && isBearWick && !isBullWick) {
-        const wickBins = normClusters.filter((c) => c.p >= bodyHi - rng * 0.16);
-        primaryCl = (wickBins.length ? wickBins : normClusters).slice().sort((a, b2) => (b2.absV * 1.3 + b2.v) - (a.absV * 1.3 + a.v))[0];
-      } else if (isHeavyAbs && isBullWick && !isBearWick) {
-        const wickBins = normClusters.filter((c) => c.p <= bodyLo + rng * 0.16);
-        primaryCl = (wickBins.length ? wickBins : normClusters).slice().sort((a, b2) => (b2.absV * 1.3 + b2.v) - (a.absV * 1.3 + a.v))[0];
-      } else {
-        primaryCl = normClusters.slice().sort((a, b2) => (kind === 'big' ? (b2.v - a.v) : ((b2.absV * 1.25 + b2.v) - (a.absV * 1.25 + a.v))))[0];
-      }
-      anchorP = Math.max(b.l, Math.min(b.h, primaryCl.p));
-      anchorSrc = isCryA
-        ? (fpMode === 2 ? 'Binance Real 1s/Tick Price Bin' : 'Binance Real 1m Price Bin')
-        : (fpMode === 6 ? `${ofSym} Real ECN Tick Bin${b.of_ticks ? ` (${b.of_ticks} ticks)` : ''}` : `${ofSym} Real Sub-Bar Price Bin`);
-    } else if (fp && (fpMode === 2 || fpMode === 1) && isCryA) {
+    if (fp && (fpMode === 2 || fpMode === 1) && isCryA) {
       const rawP = (kind === 'big') ? fp[2] : fp[0];
       anchorP = Math.max(b.l, Math.min(b.h, rawP));
-      anchorSrc = fpMode === 2 ? 'Binance Real 1s/Tick Bin' : 'Binance Real 1m Bin';
+      anchorSrc = fpMode === 2 ? 'Binance aggTrades bin' : 'Binance 1s/1m real VWAP';
     } else if (fp && fpMode === 6) {
       const rawFrac = (kind === 'big') ? fp[2] : fp[0];
       anchorP = b.l + Math.max(0, Math.min(1, rawFrac)) * rng;
@@ -4961,13 +4912,17 @@ function _computeAbsorptionBubbles(bars, tf) {
       const rawFrac = (kind === 'big') ? fp[2] : fp[0];
       anchorP = b.l + Math.max(0, Math.min(1, rawFrac)) * rng;
       const subTag = (tf === 'd1' || tf === 'h4') ? '1h' : '1m';
-      anchorSrc = `${ofSym} Real ${subTag} Sub-Bar Bin`;
+      anchorSrc = `${ofSym} Real ${subTag} Sub-Bar VWAP`;
     } else if (!b.is_tape && b.of_vwap > 0) {
       anchorP = Math.max(b.l, Math.min(b.h, b.of_vwap));
       anchorSrc = b.of_ticks ? `${ofSym} Real ECN Tick VWAP (${b.of_ticks} ticks)` : `${ofSym} Real Sub-Bar VWAP`;
     } else if (isCryA && qv > 0 && b.tbv !== undefined && b.v > 0) {
       anchorP = Math.max(b.l, Math.min(b.h, qv / b.v));
       anchorSrc = 'Binance bar VWAP (qv/v)';
+    } else if (fp && fpMode === 0) {
+      const frac = (kind === 'big') ? fp[2] : fp[0];
+      anchorP = b.l + Math.max(0, Math.min(1, frac)) * rng;
+      anchorSrc = `${ofSym} 1m Vol Peak`;
     } else {
       anchorP = Math.max(b.l, Math.min(b.h, (b.h + b.l + b.c) / 3));
       anchorSrc = `${ofSym} Bar HLC3`;
@@ -4978,40 +4933,15 @@ function _computeAbsorptionBubbles(bars, tf) {
       if (side === 'bull' && bars[j].c < b.l) { status = 'BREAK'; endIdx = j; break; }
       if (side === 'bear' && bars[j].c > b.h) { status = 'BREAK'; endIdx = j; break; }
     }
-    const avgPrice = (isCryA && qv > 0 && ofV > 0) ? (qv / ofV) : b.c;
-    const primaryQty = primaryCl && normClusters.length >= 2 && primaryCl.v > 0
-      ? Math.max(primaryCl.v, (kind !== 'big' ? primaryCl.absV : primaryCl.v))
-      : ((kind === 'abs') ? Math.max(absVol, ofV * 0.42) : ofV);
     out.push({
-      idx: i, ts: b.ts, p: anchorP, anchorSrc, fpMode, levelP: side === 'bull' ? b.l : b.h, side, kind, status, endIdx, isLiveBar,
-      volRatio, avgV, avgQv, wickPct, isAbs: isHeavyAbs, isBig: isBigTrade, v: ofV, dispQty: primaryQty, absVol, qv, absQv, binAbsQv, tr: b.tr || 0,
-      ofSym, ofUnit, isCluster: false,
+      idx: i, ts: b.ts, p: anchorP, anchorSrc, fpMode, levelP: side === 'bull' ? b.l : b.h, side, kind, status, endIdx,
+      volRatio, avgV, avgQv, wickPct, isAbs: isHeavyAbs, isBig: isBigTrade, v: ofV, absVol, qv, absQv, binAbsQv, tr: b.tr || 0,
+      ofSym, ofUnit,
       buyQv: hasFullBarQv ? b.tbqv : 0,
       sellQv: hasFullBarQv ? Math.max(0, b.qv - b.tbqv) : 0,
-      buyV: hasRealOfV ? b.of_tbv : (hasFullBarQv && b.tbv !== undefined ? b.tbv : (primaryCl ? primaryCl.buyV : 0)),
-      sellV: hasRealOfV ? Math.max(0, b.of_v - b.of_tbv) : (hasFullBarQv && b.tbv !== undefined ? Math.max(0, ofV - b.tbv) : (primaryCl ? primaryCl.sellV : 0)),
+      buyV: hasRealOfV ? b.of_tbv : (hasFullBarQv && b.tbv !== undefined ? b.tbv : 0),
+      sellV: hasRealOfV ? Math.max(0, b.of_v - b.of_tbv) : (hasFullBarQv && b.tbv !== undefined ? Math.max(0, ofV - b.tbv) : 0),
     });
-
-    // Multi-level real footprint clusters along large high-volume candles (Rhea-style 104/121/190 stacked clusters!)
-    if (normClusters && normClusters.length >= 2 && volRatio >= 2.05) {
-      normClusters.forEach((cl) => {
-        if (primaryCl && Math.abs(cl.p - primaryCl.p) < rng * 0.22) return;
-        if (cl.v < avgV * 0.32) return;
-        const clSide = cl.buyV >= cl.sellV ? 'bull' : 'bear';
-        const clQv = isCryA ? (cl.v * avgPrice) : 0;
-        out.push({
-          idx: i, ts: b.ts, p: Math.max(b.l, Math.min(b.h, cl.p)), anchorSrc, fpMode, levelP: cl.p,
-          side: clSide, kind: cl.absV >= cl.v * 0.55 ? 'abs' : 'big', status: 'CLUSTER', endIdx: i, isLiveBar,
-          volRatio: cl.v / Math.max(avgV * 0.45, 1e-6), avgV, avgQv, wickPct,
-          isAbs: cl.absV >= cl.v * 0.55, isBig: true,
-          v: cl.v, dispQty: cl.v, absVol: cl.absV, qv: clQv, absQv: isCryA ? (cl.absV * avgPrice) : 0, binAbsQv: 0, tr: 0,
-          ofSym, ofUnit, isCluster: true,
-          buyQv: isCryA ? (cl.buyV * avgPrice) : 0,
-          sellQv: isCryA ? (cl.sellV * avgPrice) : 0,
-          buyV: cl.buyV, sellV: cl.sellV,
-        });
-      });
-    }
   }
   _ABS_CACHE = { dVer: SC.dataVer, ver: SC.barsVer, sym: SC.sym, tf, n: bn, endTs: bEnd, fpSig, data: out };
   return out;
@@ -7603,15 +7533,13 @@ function renderSuperChart(d) {
     }
   }
 
-  // Heavy Absorption & Big Trade Bubbles (Rhea-style compact glowing dots + crisp native quantity + zero overlapping text!)
+  // Heavy Absorption & Big Trade Bubbles (original style, REAL volume/absorption numbers printed INSIDE bubbles + clean HOLD rays)
   let _absVisCnt = 0, _bigVisCnt = 0, _absTotalVis = 0;
   let _absHoldCnt = 0, _absBreakCnt = 0;
   let _absStripItems = [];
   SC._drawnBubbles = [];
-  const _placedBubbleBoxes = [];
-  const _bubbleBoxCollides = (x0, x1, y0, y1) => _placedBubbleBoxes.some((bx) => !(x1 < bx.x0 || x0 > bx.x1 || y1 < bx.y0 || y0 > bx.y1));
   const _absAllRaw = _computeAbsorptionBubbles(bars, SC.tf);
-  SC._lastAbsLevels = _absAllRaw.filter((a) => !a.isCluster && a.status === 'HOLD' && (a.isAbs || a.isBig)).slice(-6).map((a) => ({
+  SC._lastAbsLevels = _absAllRaw.filter((a) => a.status === 'HOLD' && (a.isAbs || a.isBig)).slice(-6).map((a) => ({
     p: a.levelP,
     side: a.side,
     status: a.status,
@@ -7623,53 +7551,29 @@ function renderSuperChart(d) {
   const _showAnyBubble = (SC.showHeavyAbs || SC.showBigTrade);
   if (_showAnyBubble) {
     const absAll = _absAllRaw;
-    const filtered = absAll.filter((a) => {
-      if (a.isCluster && !SC.showBigTrade) return false;
-      return (SC.showHeavyAbs && a.isAbs) || (SC.showBigTrade && a.isBig);
-    });
+    const filtered = absAll.filter((a) => (SC.showHeavyAbs && a.isAbs) || (SC.showBigTrade && a.isBig));
     const absVis = filtered.filter((a) => a.idx >= startIdx && a.idx <= endIdx && a.p >= viewLo && a.p <= viewHi);
-    // Prioritize highest-volume institutional spikes first so they claim clean label space without overlap!
-    const rankedVis = absVis.slice().sort((a, b2) => ((b2.isCluster ? 0.85 : 1) * b2.volRatio) - ((a.isCluster ? 0.85 : 1) * a.volRatio));
-    const drawList = [];
-    ctx.save();
-    ctx.font = '700 8px JetBrains Mono, monospace';
-    rankedVis.forEach((a) => {
+    _absTotalVis = absVis.length;
+    const drawList = absVis;
+    _absVisCnt = drawList.filter((a) => a.isAbs).length;
+    _bigVisCnt = drawList.filter((a) => a.isBig).length;
+    _absHoldCnt = drawList.filter((a) => a.status === 'HOLD').length;
+    _absBreakCnt = drawList.filter((a) => a.status === 'BREAK').length;
+    _absStripItems = drawList.slice(-4).reverse();
+
+    const holdRaySet = new Set(drawList.filter((a) => a.status === 'HOLD').slice(-3).map((a) => a.idx));
+    drawList.forEach((a) => {
       const ax = xOfIdx(a.idx);
       const ay = yOfP(a.p);
-      if (ay < padT + 8 || ay > padT + ph - 8) return;
-      const showBigStyle = (SC.showBigTrade && a.isBig);
-      const qtyVal = (SC.showHeavyAbs && a.isAbs && !showBigStyle) ? a.absVol : (a.dispQty > 0 ? a.dispQty : a.v);
-      const bLbl = _fmtBubbleQty(qtyVal);
-      const tw = ctx.measureText(bLbl).width;
-      const hx = Math.max(6.5, tw * 0.5 + 2.2);
-      const hy = 6.2;
-      if (_bubbleBoxCollides(ax - hx, ax + hx, ay - hy, ay + hy)) return;
-      _placedBubbleBoxes.push({ x0: ax - hx, x1: ax + hx, y0: ay - hy, y1: ay + hy });
-      drawList.push({ a, ax, ay, bLbl, showBigStyle });
-    });
-    ctx.restore();
-    drawList.sort((x, y) => (x.a.idx - y.a.idx) || (x.ay - y.ay));
-
-    _absTotalVis = drawList.length;
-    _absVisCnt = drawList.filter((d0) => d0.a.isAbs).length;
-    _bigVisCnt = drawList.filter((d0) => d0.a.isBig).length;
-    _absHoldCnt = drawList.filter((d0) => d0.a.status === 'HOLD').length;
-    _absBreakCnt = drawList.filter((d0) => d0.a.status === 'BREAK').length;
-    _absStripItems = drawList.filter((d0) => !d0.a.isCluster).slice(-4).map((d0) => d0.a).reverse();
-
-    // Only draw subtle dashed support/resistance rays on the top 3 active unmitigated HOLD absorption levels (zero BREAK/HOLD box clutter!)
-    const holdRaySet = new Set(
-      drawList.filter((d0) => !d0.a.isCluster && d0.a.status === 'HOLD').slice(-3).map((d0) => d0.a.idx)
-    );
-    drawList.forEach(({ a, ax, ay, bLbl, showBigStyle }) => {
       const rayY = yOfP(a.levelP);
-      const showBoth = SC.showHeavyAbs && SC.showBigTrade && a.kind === 'both' && !a.isCluster;
+      const showBoth = SC.showHeavyAbs && SC.showBigTrade && a.kind === 'both';
+      const showBigStyle = (SC.showBigTrade && a.isBig);
       const r = showBoth
-        ? Math.max(6.8, Math.min(9.0, 5.2 + Math.sqrt(Math.min(6, a.volRatio)) * 1.3))
-        : (showBigStyle ? Math.max(6.0, Math.min(8.2, 4.6 + Math.sqrt(Math.min(6, a.volRatio)) * 1.2)) : Math.max(5.4, Math.min(7.6, 4.2 + Math.sqrt(Math.min(6, a.volRatio)) * 1.1)));
+        ? Math.max(7.2, Math.min(9.5, 5.5 + Math.sqrt(a.volRatio) * 1.4))
+        : (showBigStyle ? Math.max(6.2, Math.min(8.6, 4.8 + Math.sqrt(a.volRatio) * 1.3)) : Math.max(5.5, Math.min(7.8, 4.2 + Math.sqrt(a.volRatio) * 1.2)));
       const isBull = a.side === 'bull';
       ctx.save();
-      if (holdRaySet.has(a.idx) && !a.isCluster) {
+      if (holdRaySet.has(a.idx)) {
         const endI = Math.min(endIdx, Math.min(bars.length - 1, a.idx + 14));
         const rxEnd = Math.min(padL + pw - 52, Math.max(ax + r + 8, xOfIdx(endI)));
         if (rxEnd > ax + r + 4) {
@@ -7681,28 +7585,36 @@ function renderSuperChart(d) {
         }
       }
 
-      // Soft outer glow halo (Rhea-style translucent absorption glow)
-      ctx.beginPath();
-      ctx.arc(ax, ay, r + (showBigStyle ? 1.8 : 1.2), 0, Math.PI * 2);
-      ctx.fillStyle = isBull ? 'rgba(16, 185, 129, 0.22)' : 'rgba(239, 68, 68, 0.22)';
-      ctx.fill();
+      // Tight outer double ring for Big Trade
+      if (showBigStyle) {
+        ctx.beginPath();
+        ctx.arc(ax, ay, r + 1.5, 0, Math.PI * 2);
+        ctx.lineWidth = 0.85;
+        ctx.strokeStyle = isBull ? 'rgba(4, 120, 87, 0.68)' : 'rgba(185, 28, 28, 0.68)';
+        ctx.stroke();
+      }
 
-      // Crisp translucent micro-bubble + thin rim
+      // Compact translucent micro-bubble + thin crisp rim
       ctx.beginPath();
       ctx.arc(ax, ay, r, 0, Math.PI * 2);
-      ctx.fillStyle = isBull ? 'rgba(5, 150, 105, 0.82)' : 'rgba(220, 38, 38, 0.82)';
+      ctx.fillStyle = isBull ? 'rgba(5, 150, 105, 0.80)' : 'rgba(220, 38, 38, 0.80)';
       ctx.fill();
       ctx.lineWidth = 0.9;
       ctx.strokeStyle = isBull ? '#064e3b' : '#7f1d1d';
       ctx.stroke();
 
-      // Clean native unsigned quantity centered inside bubble (240, 435, 190, 1.4K — full USD notional in hover tooltip!)
-      ctx.font = showBoth ? '700 8.4px JetBrains Mono, monospace' : '700 7.9px JetBrains Mono, monospace';
+      // Original haloed REAL value centered on the bubble:
+      // BTC/ETH show exact Binance quote-USD notional ($2.6M, $969K); others show real contracts/shares/ticks
+      const useUsdB = a.qv > 0;
+      const bLbl = (SC.showHeavyAbs && a.isAbs && !showBigStyle)
+        ? (useUsdB ? _fmtUsdCompact(a.absQv) : _fmtVolShort(a.absVol))
+        : (useUsdB ? _fmtUsdCompact(a.qv) : _fmtVolShort(a.v));
+      ctx.font = showBoth ? '700 8.5px JetBrains Mono, monospace' : '700 8px JetBrains Mono, monospace';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.lineJoin = 'round';
-      ctx.lineWidth = 2.4;
-      ctx.strokeStyle = isBull ? 'rgba(6, 78, 59, 0.95)' : 'rgba(127, 29, 29, 0.95)';
+      ctx.lineWidth = 2.6;
+      ctx.strokeStyle = isBull ? 'rgba(6, 78, 59, 0.94)' : 'rgba(127, 29, 29, 0.94)';
       ctx.strokeText(bLbl, ax, ay);
       ctx.fillStyle = '#ffffff';
       ctx.fillText(bLbl, ax, ay);
@@ -7875,73 +7787,56 @@ function renderSuperChart(d) {
     }
     _recentDeltaItems = deltaItems.slice(-5);
     if (SC.showDeltaBT && barW >= 1.8 && deltaItems.length) {
-      const mags = deltaItems.map((x) => Math.abs(x.delta)).sort((a, b2) => a - b2);
-      const p55 = Math.max(mags[Math.floor(mags.length * 0.55)] || 0, 1e-6);
+      // Dedupe ONLY against a HEAVY ABS / BIG TRADE bubble on the SAME candle so EVERY visible candle ALWAYS has its own bubble!
+      const obsBubbles = SC.dedupeBT ? SC._drawnBubbles.slice() : [];
+      const mags = deltaItems.map((x) => Math.abs(x.hasRealQv ? x.deltaQv : x.delta)).sort((a, b2) => a - b2);
       const p90 = Math.max(mags[Math.floor(mags.length * 0.90)] || 1, 1e-6);
-      const avgMag = mags.reduce((s, v) => s + v, 0) / Math.max(1, mags.length);
-      // Record live delta info for top HUD readout before significance/collision filtering
-      const liveIt0 = deltaItems[deltaItems.length - 1];
-      if (liveIt0 && liveIt0.isLive) _liveDeltaInfo = liveIt0;
-
-      // Rank Delta bubbles by magnitude so real big delta candles claim clean text space first (zero $457 / -$17K pile-ups!)
-      const rankedDelta = deltaItems.slice().sort((a, b2) => Math.abs(b2.delta) - Math.abs(a.delta));
-      const pickedDelta = [];
-      ctx.save();
-      ctx.font = '700 7.8px JetBrains Mono, monospace';
-      rankedDelta.forEach((it) => {
+      deltaItems.forEach((it) => {
         const cx = xOfIdx(it.i);
         const cy = yOfP(it.anchorY);
-        if (cy < padT + 10 || cy > padT + ph - 10) return;
-        const magNative = Math.abs(it.delta);
-        // Filter out insignificant micro-noise bubbles (e.g. $457 on a 1s-old live candle or quiet inside bars when BIG TRADE/ABS is also active)
-        const minSig = _showAnyBubble ? Math.max(p55, avgMag * 0.72) : Math.max(avgMag * 0.35, 1e-6);
-        if (magNative < minSig) {
-          if (SC.dedupeBT) _dedupedBtCnt++;
-          return;
-        }
-        const norm = Math.min(1.6, magNative / p90);
+        if (cy < padT || cy > padT + ph) return;
+        const magVal = Math.abs(it.hasRealQv ? it.deltaQv : it.delta);
+        const norm = Math.min(1.6, magVal / p90);
         const r = it.isLive
-          ? Math.max(5.6, Math.min(8.4, 4.6 + Math.sqrt(norm) * 1.9))
-          : Math.max(barW < 3.2 ? 3.5 : 4.8, Math.min(7.8, 3.8 + Math.sqrt(norm) * 1.7));
-        const qtyTxt = _fmtBubbleQty(magNative);
-        const tw = (barW >= 3.0 || it.isLive) ? ctx.measureText(qtyTxt).width : r * 2;
-        const hx = Math.max(r + 1.5, tw * 0.5 + 2.5);
-        const hy = Math.max(r + 1.0, 6.2);
-        if (SC.dedupeBT && _bubbleBoxCollides(cx - hx, cx + hx, cy - hy, cy + hy)) {
-          _dedupedBtCnt++;
-          return;
+          ? Math.max(6.0, Math.min(9.5, 4.8 + Math.sqrt(norm) * 2.2))
+          : Math.max(barW < 3.2 ? 3.2 : 4.5, Math.min(8.2, 3.6 + Math.sqrt(norm) * 2.0));
+        if (it.isLive) _liveDeltaInfo = it;
+        if (SC.dedupeBT && !it.isLive && obsBubbles.length) {
+          const hitSameBar = obsBubbles.some((ob) => ob.a && ob.a.ts === it.b.ts && Math.abs(cy - ob.y) < (r + ob.r + 1));
+          if (hitSameBar) {
+            _dedupedBtCnt++;
+            return;
+          }
         }
-        _placedBubbleBoxes.push({ x0: cx - hx, x1: cx + hx, y0: cy - hy, y1: cy + hy });
-        pickedDelta.push({ it, cx, cy, r, qtyTxt });
-      });
-      ctx.restore();
-
-      pickedDelta.sort((a, b2) => a.it.i - b2.it.i).forEach(({ it, cx, cy, r, qtyTxt }) => {
         const isBuy = (it.hasRealQv ? it.deltaQv : it.delta) >= 0;
         ctx.save();
         if (it.isLive) {
+          // Compact live pulse halo around the moving candle's Delta bubble
           ctx.beginPath();
-          ctx.arc(cx, cy, r + 2.0, 0, Math.PI * 2);
-          ctx.fillStyle = isBuy ? 'rgba(37, 99, 235, 0.22)' : 'rgba(124, 58, 237, 0.22)';
+          ctx.arc(cx, cy, r + 2.2, 0, Math.PI * 2);
+          ctx.fillStyle = isBuy ? 'rgba(37, 99, 235, 0.22)' : 'rgba(185, 28, 28, 0.22)';
           ctx.fill();
         }
         ctx.beginPath();
         ctx.arc(cx, cy, r, 0, Math.PI * 2);
-        ctx.fillStyle = isBuy ? 'rgba(37, 99, 235, 0.78)' : 'rgba(109, 40, 217, 0.78)';
+        ctx.fillStyle = isBuy ? 'rgba(37, 99, 235, 0.78)' : 'rgba(24, 24, 34, 0.78)';
         ctx.fill();
-        ctx.lineWidth = it.isLive ? 1.15 : 0.85;
-        ctx.strokeStyle = isBuy ? '#1e3a8a' : '#4c1d95';
+        ctx.lineWidth = it.isLive ? 1.2 : 0.85;
+        ctx.strokeStyle = isBuy ? '#1e3a8a' : '#dc2626';
         ctx.stroke();
         if (barW >= 3.0 || it.isLive) {
-          ctx.font = it.isLive ? '700 8.2px JetBrains Mono, monospace' : '700 7.7px JetBrains Mono, monospace';
+          const sgnTxt = it.hasRealQv
+            ? ((isBuy ? '' : '-') + _fmtUsdCompact(Math.abs(it.deltaQv)))
+            : ((isBuy ? '' : '-') + _fmtVolShort(Math.abs(it.delta)));
+          ctx.font = it.isLive ? '700 8.5px JetBrains Mono, monospace' : '700 7.8px JetBrains Mono, monospace';
           ctx.textAlign = 'center';
           ctx.textBaseline = 'middle';
           ctx.lineJoin = 'round';
-          ctx.lineWidth = 2.3;
-          ctx.strokeStyle = isBuy ? 'rgba(15, 23, 42, 0.92)' : 'rgba(59, 7, 100, 0.92)';
-          ctx.strokeText(qtyTxt, cx, cy);
-          ctx.fillStyle = '#ffffff';
-          ctx.fillText(qtyTxt, cx, cy);
+          ctx.lineWidth = 2.4;
+          ctx.strokeStyle = isBuy ? 'rgba(15, 23, 42, 0.92)' : 'rgba(127, 29, 29, 0.92)';
+          ctx.strokeText(sgnTxt, cx, cy);
+          ctx.fillStyle = isBuy ? '#ffffff' : '#fecaca';
+          ctx.fillText(sgnTxt, cx, cy);
           ctx.textBaseline = 'alphabetic';
         }
         ctx.restore();

@@ -2776,12 +2776,17 @@ function connectStream(symbol, dte, opts = {}) {
     $('metaRight').textContent = `Opening live flow for ${sym} (${dte.toUpperCase()})…`;
   }
   if (reloadChart && typeof loadSuperChart === 'function') loadSuperChart(sym, SC.tf);
-  if (symChangedNow && typeof window.__onSymChanged === 'function') window.__onSymChanged(sym);
 
   let gotFirstFrame = false;
   const url = `/api/stream?symbol=${encodeURIComponent(sym)}&dte=${encodeURIComponent(dte)}&weight=${encodeURIComponent(WEIGHT_MODE)}`;
   const es = new EventSource(url);
   STREAM = es;
+  if (symChangedNow && typeof window.__onSymChanged === 'function') {
+    if (window._deskOpenTimer) clearTimeout(window._deskOpenTimer);
+    window._deskOpenTimer = setTimeout(() => {
+      if (SC.sym === sym && !PAUSED) window.__onSymChanged(sym);
+    }, 180);
+  }
 
   const _fmtMsTime = () => {
     const d = new Date();
@@ -3551,7 +3556,9 @@ async function _fetchCorrSnapshot() {
 
 function _startCorrSync() {
   if (SC.corrTimer) clearInterval(SC.corrTimer);
-  _fetchCorrSnapshot();
+  const age = SC.corrData && SC.corrData.ts ? (Date.now() / 1000 - SC.corrData.ts) : 999;
+  if (age > 25) _fetchCorrSnapshot();
+  else _renderCorrBar();
   SC.corrTimer = setInterval(() => {
     if (PAUSED || !SC.showCorr || document.hidden) return;
     _fetchCorrSnapshot();
@@ -5500,9 +5507,15 @@ async function loadSuperChart(sym, tf = SC.tf) {
     });
   }
   if (symChanged) {
-    _startVpRefsSync(symU);
-    _startCorrSync();
-    _startSkewSync();
+    if (SC._secTimer) clearTimeout(SC._secTimer);
+    if (SC.corrData) _renderCorrBar();
+    // Defer heavy secondary panels (30d VP refs, 1m IV skew, macro corr) behind critical-path SuperChart + SSE Stream!
+    SC._secTimer = setTimeout(() => {
+      if (seq !== SC.reqSeq || symU !== SC.sym || PAUSED) return;
+      _startVpRefsSync(symU);
+      _startCorrSync();
+      _startSkewSync();
+    }, 1400);
   }
   _SVP_CACHE.clear();
   _VWAP_CACHE = { ver: -1, sym: '', tf: '', key: '', n: 0, endTs: 0, data: null };
@@ -11171,9 +11184,11 @@ connectStream(initialSym, '0dte');
 
   let lastExtSym = '';
   let _extDelayTimer = null;
+  let _deskSwitchTs = 0;
   const _onSymChanged = (symNow) => {
     if (!symNow || symNow === lastExtSym) return;
     lastExtSym = symNow;
+    _deskSwitchTs = Date.now();
     if (_extDelayTimer) { clearTimeout(_extDelayTimer); _extDelayTimer = null; }
     ['futBody', 'emBody', 'snapBody', 'tapeBody', 'fpBody', 'domBody', 'optFlowBody'].forEach((id) => {
       const node = document.getElementById(id);
@@ -11184,21 +11199,21 @@ connectStream(initialSym, '0dte');
     _extDelayTimer = setTimeout(() => {
       if (SC.sym !== curS || PAUSED) return;
       loadFutures(); loadEmStats(); loadSnaps();
-    }, 650);
+    }, 1500);
   };
   window.__onSymChanged = _onSymChanged;
   setInterval(() => {
-    if (SC.sym && SC.sym !== lastExtSym) {
+    if (SC.sym && SC.sym !== lastExtSym && (Date.now() - _deskSwitchTs) > 300) {
       _onSymChanged(SC.sym);
-    } else if (!PAUSED && SC.sym && !_deskEs && !_deskReconnect) {
+    } else if (!PAUSED && SC.sym && !_deskEs && !_deskReconnect && (Date.now() - _deskSwitchTs) > 300) {
       _connectDeskEs(SC.sym);
     }
     evalAlerts();
   }, 500);
   document.getElementById('scL2Btn')?.addEventListener('click', () => { if (SC.showL2Walls) setTimeout(loadDepth, 50); });
-  // Fallback polls ONLY if /api/desk_stream SSE is disconnected
-  setInterval(() => { if (!_deskEsOk) { loadOrderflowDesk(); loadDepth(); } }, 5000);
-  setInterval(() => { loadFutures(); if (!_deskEsOk) { loadWatchlist(); loadOptionFlow(); } }, 15000);
+  // Fallback polls ONLY if /api/desk_stream SSE stays disconnected >8.5s after switching (no duplicate REST burst!)
+  setInterval(() => { if (!_deskEsOk && (Date.now() - _deskSwitchTs) > 8500) { loadOrderflowDesk(); loadDepth(); } }, 5000);
+  setInterval(() => { if ((Date.now() - _deskSwitchTs) > 8500) { loadFutures(); if (!_deskEsOk) { loadWatchlist(); loadOptionFlow(); } } }, 15000);
   setInterval(loadSnaps, 60000);
   setInterval(loadEmStats, 300000);
 

@@ -740,6 +740,8 @@ OANDA_MAP = {
     "ES": "SPX500_USD",
 }
 DTE_DAYS = {"0dte": 0.0, "2d": 2.0, "3d": 3.0, "1w": 7.0, "1m": 31.0}
+_INV_SQRT_2PI = 1.0 / math.sqrt(2.0 * math.pi)
+_EXP_CLOSE_CACHE: dict[object, float] = {}
 
 
 def gamma(s: float, k: float, t: float, iv: float) -> float:
@@ -747,7 +749,9 @@ def gamma(s: float, k: float, t: float, iv: float) -> float:
     iv = max(iv, 0.02)
     srt = iv * math.sqrt(t)
     d1 = (math.log(s / k) + 0.5 * iv * iv * t) / srt
-    return math.exp(-0.5 * d1 * d1) / math.sqrt(2 * math.pi) / (s * srt)
+    if d1 > 5.0 or d1 < -5.0:
+        return 0.0
+    return math.exp(-0.5 * d1 * d1) * _INV_SQRT_2PI / (s * srt)
 
 
 def bs_greeks_ext(s: float, k: float, t: float, iv: float) -> tuple[float, float, float, float, float]:
@@ -756,16 +760,14 @@ def bs_greeks_ext(s: float, k: float, t: float, iv: float) -> tuple[float, float
     iv = max(iv, 0.02)
     srt = iv * math.sqrt(t)
     d1 = (math.log(s / k) + 0.5 * iv * iv * t) / srt
+    if d1 > 5.0 or d1 < -5.0:
+        return 0.0, 0.0, 0.0, 0.0, 0.0
     d2 = d1 - srt
-    pdf = math.exp(-0.5 * d1 * d1) / math.sqrt(2.0 * math.pi)
+    pdf = math.exp(-0.5 * d1 * d1) * _INV_SQRT_2PI
     g = pdf / (s * srt)
-    # Vanna = dDelta/dVol = -pdf * d2 / iv; per 1% IV move (*0.01)
     vanna = (-pdf * d2 / iv) * 0.01
-    # Charm (r=0) = dDelta/dt (annualized) = pdf * d2 / (2*t); per calendar day (/365)
     charm = (pdf * d2 / (2.0 * t)) / 365.0
-    # Speed = dGamma/dS = -(g/S) * (d1/srt + 1); scaled per 1% spot move (* 0.01 * S)
     speed = -g * (d1 / srt + 1.0) * 0.01
-    # Zomma = dGamma/dVol = g * (d1*d2 - 1) / iv; per 1% IV move (*0.01)
     zomma = g * (d1 * d2 - 1.0) / iv * 0.01
     return g, vanna, charm, speed, zomma
 
@@ -2064,17 +2066,34 @@ def compute_em_stats(symbol: str) -> dict:
     """100% real causal historical EM respect stats using trailing 20-day Realized Volatility (RV20) on real D1 bars."""
     sym_u = symbol.upper().replace("/", "").strip()
     now_t = time.time()
+    ttl_em = 1800.0 if IS_CLOUD else 600.0
     with LOCK:
         hit = EM_STATS_CACHE.get(sym_u)
-    if hit and (now_t - hit[0]) < 600.0:
+    if hit and (now_t - hit[0]) < ttl_em:
         return hit[1]
+    bars: list[dict] = []
+    em_src = ""
     try:
-        res = fetch_superchart_candles(sym_u, "d1", tail_only=False)
+        if sym_u not in ("BTC", "ETH"):
+            yh_d1 = {"USTEC": "NQ=F", "NQ": "NQ=F", "NAS100": "NQ=F", "US500": "ES=F", "ES": "ES=F", "SPX": "^GSPC", "SPXW": "^GSPC", "XAUUSD": "GC=F", "XAU": "GC=F", "GOLD": "GC=F", "GC": "GC=F"}.get(sym_u, ALIASES.get(sym_u, (sym_u, None))[0])
+            enc_d1 = urllib.parse.quote(yh_d1, safe="")
+            d_raw = _yahoo_get_json(f"https://query1.finance.yahoo.com/v8/finance/chart/{enc_d1}?interval=1d&range=2y", get_yahoo_cookie_optional(), timeout=10)
+            r0 = d_raw["chart"]["result"][0]
+            q0 = (r0.get("indicators") or {}).get("quote", [{}])[0]
+            for t_i, hi, lo, cl in zip(r0.get("timestamp") or [], q0.get("high") or [], q0.get("low") or [], q0.get("close") or []):
+                if cl is not None and float(cl) > 0:
+                    cf = float(cl)
+                    bars.append({"ts": float(t_i), "h": float(hi) if hi else cf, "l": float(lo) if lo else cf, "c": cf})
+            if len(bars) >= 35:
+                em_src = f"Yahoo {yh_d1} D1 (2Y)"
+        if len(bars) < 35:
+            res = fetch_superchart_candles(sym_u, "d1", tail_only=False)
+            bars = res.get("bars") or []
+            em_src = str(res.get("source") or "")
     except Exception as e:
         if hit and hit[1]:
             return {**hit[1], "stale": True}
         return {"symbol": sym_u, "supported": False, "reason": f"D1 history unavailable: {e}"}
-    bars = res.get("bars") or []
     ann = math.sqrt(365.0) if sym_u in ("BTC", "ETH") else math.sqrt(252.0)
     win = 20
     if len(bars) < win + 15:
@@ -2137,7 +2156,7 @@ def compute_em_stats(symbol: str) -> dict:
         "prev_close": round(float(prev_b["c"]), 2),
         "today_move_vs_em_pct": used_pct,
         "today_range_vs_2em_pct": rng_used_pct,
-        "source": res.get("source", ""),
+        "source": em_src,
     }
     with LOCK:
         EM_STATS_CACHE[sym_u] = (now_t, out)
@@ -2207,7 +2226,10 @@ def _ny_dt(ts_sec: float) -> dt.datetime:
 
 
 def _us_exp_close_utc(exp_val) -> float:
-    """Convert YYYY-MM-DD or midnight-UTC exp_ts to exact 16:00 ET (20:00 UTC EDT / 21:00 UTC EST) timestamp."""
+    """Convert YYYY-MM-DD or midnight-UTC exp_ts to exact 16:00 ET (20:00 UTC EDT / 21:00 UTC EST) timestamp (memoized)."""
+    cached = _EXP_CLOSE_CACHE.get(exp_val)
+    if cached is not None:
+        return cached
     if isinstance(exp_val, str):
         d_obj = dt.datetime.strptime(exp_val[:10], "%Y-%m-%d").date()
     else:
@@ -2217,7 +2239,11 @@ def _us_exp_close_utc(exp_val) -> float:
         d_obj = dt.datetime.fromtimestamp(ts_f, dt.timezone.utc).date()
     noon_utc = dt.datetime(d_obj.year, d_obj.month, d_obj.day, 17, 0, tzinfo=dt.timezone.utc).timestamp()
     close_h_utc = 20 if _is_us_dst_utc(noon_utc) else 21
-    return dt.datetime(d_obj.year, d_obj.month, d_obj.day, close_h_utc, 0, tzinfo=dt.timezone.utc).timestamp()
+    val = dt.datetime(d_obj.year, d_obj.month, d_obj.day, close_h_utc, 0, tzinfo=dt.timezone.utc).timestamp()
+    if len(_EXP_CLOSE_CACHE) > 2048:
+        _EXP_CLOSE_CACHE.clear()
+    _EXP_CLOSE_CACHE[exp_val] = val
+    return val
 
 
 def _easter_date(yr: int) -> dt.date:
@@ -7028,13 +7054,23 @@ def compute_frame(
 
     # Net GEX profile vs hypothetical spot -> Gamma Flip (±12% scan; nearest-zero inflection if one-sided)
     lo, hi = S * 0.88, S * 1.12
+    sel_fast = []
+    for c in sel:
+        iv_c = max(eff_iv(c), 0.02)
+        t_c = max(eff_t(c), 1.0 / (365.0 * 24.0))
+        srt_c = iv_c * math.sqrt(t_c)
+        w_s = c_weight(c) * c["contract_mult"] * 0.01 * (1.0 if c["side"] == "C" else -1.0)
+        sel_fast.append((math.log(c["strike"]), 0.5 * iv_c * iv_c * t_c, srt_c, 1.0 / srt_c, w_s))
     prof = []
     for i in range(81):
         x = lo + (hi - lo) * i / 80
+        lx = math.log(x)
+        x_f = x * _INV_SQRT_2PI
         tot = 0.0
-        for c in sel:
-            g = gamma(x, c["strike"], eff_t(c), eff_iv(c)) * c_weight(c) * c["contract_mult"] * x * x * 0.01
-            tot += g if c["side"] == "C" else -g
+        for lk, h2t, srt_c, inv_srt, w_s in sel_fast:
+            d1 = (lx - lk + h2t) * inv_srt
+            if -5.0 < d1 < 5.0:
+                tot += math.exp(-0.5 * d1 * d1) * inv_srt * x_f * w_s
         prof.append((x, tot))
     flip = None
     for (x0, y0), (x1, y1) in zip(prof, prof[1:]):
@@ -7108,10 +7144,10 @@ def compute_frame(
     hm_ts_out = prev_hm_ts
     spot_moved = (
         prev_hm_spot is None
-        or abs(S - prev_hm_spot) / max(prev_hm_spot, 1e-6) >= 0.0003
+        or abs(S - prev_hm_spot) / max(prev_hm_spot, 1e-6) >= (0.0015 if IS_CLOUD else 0.0003)
     )
-    time_elapsed = prev_hm_ts is None or (now - prev_hm_ts) >= 2.5
-    if prev_hm is None or spot_moved or time_elapsed:
+    time_elapsed = prev_hm_ts is None or (now - prev_hm_ts) >= (20.0 if IS_CLOUD else 2.5)
+    if prev_hm is None or include_heatmap or spot_moved or time_elapsed:
         hm_changed = True
         hm_spot_out = S
         hm_ts_out = now
@@ -7122,7 +7158,7 @@ def compute_frame(
         hm_hi = min(S * 1.10, max(S * 1.035, S + 2.3 * em, call_wall + 0.5 * em))
         if hm_hi <= hm_lo:
             hm_lo, hm_hi = S * 0.965, S * 1.035
-        n_t, n_p = 40, 64
+        n_t, n_p = (24, 42) if IS_CLOUD else (40, 64)
         hm_prices = [hm_lo + (hm_hi - hm_lo) * j / (n_p - 1) for j in range(n_p)]
         near = [c for c in sel if hm_lo * 0.96 <= c["strike"] <= hm_hi * 1.04] or sel
         # Aggregate by (strike, side) so equal Call/Put OI across different expirations do NOT cancel!
@@ -7135,11 +7171,12 @@ def compute_frame(
             slot = agg_map.setdefault((k_c, c["side"]), [0.0, 0.0])  # [w_abs, iv_w]
             slot[0] += w
             slot[1] += w * eff_iv(c)
-        agg_near = [
-            (k_c, slot[1] / slot[0], slot[0] if side == "C" else -slot[0])
+        agg_near_fast = [
+            (math.log(k_c), max(slot[1] / slot[0], 0.02), 0.5 * (max(slot[1] / slot[0], 0.02) ** 2), slot[0] if side == "C" else -slot[0])
             for (k_c, side), slot in agg_map.items()
             if slot[0] > 0
         ]
+        hm_log_p = [(p, math.log(p)) for p in hm_prices]
 
         # Strike-calibrated Black-Scholes tau decay from left (broad blend) to right (sharp pin hotspots)
         near_ks = sorted(k for k in strikes if S * 0.97 <= k <= S * 1.03)
@@ -7159,24 +7196,34 @@ def compute_frame(
         hm_cols = []
         hm_charm_cols = []
         hm_vanna_cols = []
+        inv_2pi = _INV_SQRT_2PI
+        _exp = math.exp
         for ti in range(n_t):
             u = ti / max(n_t - 1, 1)
             ts = t_start + (sf_t_end - t_start) * u
             tau_u = tau_start * ((tau_end / tau_start) ** (u ** 1.25))
+            t_eff = max(tau_u, 1.0 / (365.0 * 24.0))
+            rt = math.sqrt(t_eff)
+            inv_2t_365 = 100.0 / (730.0 * t_eff)
             amp = (tau_u / tau_mid) ** 0.42
+            # Precompute per-strike constants for this tau slice
+            k_slice = [(lk, h2 * t_eff, iv_a * rt, 1.0 / (iv_a * rt), 1.0 / iv_a, w_net) for lk, iv_a, h2, w_net in agg_near_fast]
             col = []
             col_ch = []
             col_vn = []
-            for p in hm_prices:
-                p2 = p * p
+            for p, lp in hm_log_p:
                 tot = 0.0
                 t_ch = 0.0
                 t_vn = 0.0
-                for k_c, iv_avg, w_net in agg_near:
-                    g_u, v_u, ch_u, _, _ = bs_greeks_ext(p, k_c, tau_u, iv_avg)
-                    tot += g_u * w_net * p2
-                    t_ch += ch_u * w_net * p * 100.0
-                    t_vn += v_u * w_net * p * 100.0
+                for lk, h2t, srt, inv_srt, inv_iv, w_net in k_slice:
+                    d1 = (lp - lk + h2t) * inv_srt
+                    if -4.6 < d1 < 4.6:
+                        pdf = _exp(-0.5 * d1 * d1) * inv_2pi
+                        d2 = d1 - srt
+                        pw = pdf * w_net * p
+                        tot += pw * inv_srt
+                        t_ch += pw * d2 * inv_2t_365
+                        t_vn -= pw * d2 * inv_iv
                 col.append(tot * amp)
                 col_ch.append(t_ch * amp)
                 col_vn.append(t_vn * amp)
@@ -8157,7 +8204,7 @@ def _fetch_yahoo_hist_prefix(sym_u: str, tf_l: str, tf_sec: int, yh_iv: str) -> 
     elif tf_l in ("h4", "h1"):
         q_str = "interval=60m&range=730d"
     elif tf_l in ("m30", "m15", "m5"):
-        q_str = f"interval={yh_iv}&range=60d"
+        q_str = f"interval={yh_iv}&range={'14d' if (IS_CLOUD and tf_l == 'm5') else '60d'}"
     else:
         q_str = "interval=1m&range=7d"
 
@@ -10065,7 +10112,7 @@ def _fetch_tv_calendar_events() -> list[dict]:
         "Origin": "https://www.tradingview.com",
         "Referer": "https://www.tradingview.com/",
     })
-    with urllib.request.urlopen(req, timeout=8) as r:
+    with urllib.request.urlopen(req, timeout=12) as r:
         rows = (json.loads(r.read().decode("utf-8")) or {}).get("result") or []
 
     imp_map = {1: ("high", "ĐỎ", "RED"), 0: ("medium", "CAM", "ORANGE"), -1: ("low", "VÀNG", "YELLOW")}
@@ -10519,7 +10566,22 @@ def fetch_forex_factory_news(force: bool = False) -> dict:
                 NEWS_CACHE["ts"] = now_t
                 NEWS_CACHE["data"] = out_fb
             return out_fb
-        raise RuntimeError(f"Forex Factory feed unavailable: {'; '.join(err_notes)}")
+        # Never return HTTP 500 on transient cold-start feed hiccups; return clean retrying payload
+        return {
+            "events": [],
+            "headlines": list(hl_items or []),
+            "counts": {"high": 0, "medium": 0, "low": 0, "holiday": 0, "total": 0, "ff": 0, "ff_this": 0, "ff_next": 0, "upcoming": 0, "tv_added": 0, "headlines": len(hl_items or [])},
+            "source": "Syncing macro calendar…",
+            "stale": True,
+            "note": "; ".join(err_notes),
+            "updated": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+            "ff_updated": "--",
+            "tv_updated": "--",
+            "hl_updated": "--",
+            "active_window": False,
+            "next_refresh_sec": 30,
+            "updated_ts": now_t,
+        }
 
     events: list[dict] = []
     seen_ff_ev: set[tuple[float, str, str]] = set()

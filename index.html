@@ -10780,12 +10780,15 @@ connectStream(initialSym, '0dte');
       loadDepth();
     });
   }
+  let depInFlight = false;
   const loadDepth = async () => {
-    if (PAUSED || document.hidden || !SC.sym) return;
+    if (PAUSED || document.hidden || !SC.sym || depInFlight) return;
     const symQ = SC.sym, seq = ++depSeq;
+    depInFlight = true;
     try {
+      const sig = window._SYM_AC ? window._SYM_AC.signal : undefined;
       const ep = _domUseHl ? `/api/hl_l2?symbol=${encodeURIComponent(symQ)}` : `/api/depth?symbol=${encodeURIComponent(symQ)}`;
-      const r = await fetch(ep);
+      const r = await fetch(ep, sig ? { signal: sig } : undefined);
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       const j = await r.json();
       if (seq !== depSeq || symQ !== SC.sym) return;
@@ -10793,24 +10796,30 @@ connectStream(initialSym, '0dte');
       renderDomLadder(j);
       if (SC.showL2Walls) scheduleSuperChart();
     } catch (e) {
+      if (e && e.name === 'AbortError') return;
       if (seq === depSeq && symQ === SC.sym && !SC.depthData) {
         const el = document.getElementById('domBody');
         if (el) el.innerHTML = `<div class="dk-note" style="color:#be123c;">L2 depth unavailable (${_ffEsc(e.message || 'error')}) — retrying</div>`;
       }
+    } finally {
+      depInFlight = false;
     }
   };
 
-  let tapeSeq = 0, ofSeq = 0;
+  let tapeSeq = 0, ofSeq = 0, tapeInFlight = false, ofInFlight = false;
   const loadOrderflowDesk = async () => {
-    if (PAUSED || document.hidden || !SC.sym) return;
+    if (PAUSED || document.hidden || !SC.sym || tapeInFlight) return;
     const symQ = SC.sym, seq = ++tapeSeq;
+    tapeInFlight = true;
     try {
-      const r = await fetch(`/api/tape?symbol=${encodeURIComponent(symQ)}`);
+      const sig = window._SYM_AC ? window._SYM_AC.signal : undefined;
+      const r = await fetch(`/api/tape?symbol=${encodeURIComponent(symQ)}`, sig ? { signal: sig } : undefined);
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       const j = await r.json();
       if (seq !== tapeSeq || symQ !== SC.sym) return;
       renderTapeAndFp(j);
     } catch (e) {
+      if (e && e.name === 'AbortError') return;
       if (seq === tapeSeq && symQ === SC.sym) {
         const tb = document.getElementById('tapeBody');
         const fb = document.getElementById('fpBody');
@@ -10818,31 +10827,41 @@ connectStream(initialSym, '0dte');
         if (tb && /Loading/.test(tb.textContent)) tb.innerHTML = msg;
         if (fb && /Loading/.test(fb.textContent)) fb.innerHTML = msg;
       }
+    } finally {
+      tapeInFlight = false;
     }
   };
 
   const loadOptionFlow = async () => {
-    if (PAUSED || document.hidden || !SC.sym) return;
+    if (PAUSED || document.hidden || !SC.sym || ofInFlight) return;
     const symQ = SC.sym, seq = ++ofSeq;
+    ofInFlight = true;
     try {
-      const r = await fetch(`/api/option_flow?symbol=${encodeURIComponent(symQ)}`);
+      const sig = window._SYM_AC ? window._SYM_AC.signal : undefined;
+      const r = await fetch(`/api/option_flow?symbol=${encodeURIComponent(symQ)}`, sig ? { signal: sig } : undefined);
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       const j = await r.json();
       if (seq !== ofSeq || symQ !== SC.sym) return;
       renderOptionFlow(j);
     } catch (e) {
+      if (e && e.name === 'AbortError') return;
       if (seq === ofSeq && symQ === SC.sym) {
         const el = document.getElementById('optFlowBody');
         if (el && /Loading/.test(el.textContent)) el.innerHTML = `<div class="dk-note" style="color:#be123c;">Option flow unavailable (${_ffEsc(e.message || 'error')}) — retrying</div>`;
       }
+    } finally {
+      ofInFlight = false;
     }
   };
 
+  let emInFlight = false, snapInFlight = false;
   const loadEmStats = async () => {
-    if (PAUSED || document.hidden || !SC.sym) return;
+    if (PAUSED || document.hidden || !SC.sym || emInFlight) return;
     const symQ = SC.sym, seq = ++emSeq;
+    emInFlight = true;
     try {
-      const r = await fetch(`/api/em_stats?symbol=${encodeURIComponent(symQ)}`);
+      const sig = window._SYM_AC ? window._SYM_AC.signal : undefined;
+      const r = await fetch(`/api/em_stats?symbol=${encodeURIComponent(symQ)}`, sig ? { signal: sig } : undefined);
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       const j = await r.json();
       if (seq !== emSeq || symQ !== SC.sym) return;
@@ -10854,10 +10873,13 @@ connectStream(initialSym, '0dte');
         `<div>Close in ±0.5σ: <b style="color:#047857;">${j.close_in_05_pct}%</b> · ±1σ: <b style="color:#047857;">${j.close_in_10_pct}%</b> · H/L inside ±1σ: <b>${j.hl_in_10_pct}%</b> · Revisit Prev Close: <b style="color:#b45309;">${j.revisit_prev_close_pct}%</b></div>` +
         `<div style="color:#64748b;font-size:11px;margin-top:4px;">${_ffEsc(j.basis)}</div>`;
     } catch (e) {
+      if (e && e.name === 'AbortError') return;
       if (seq === emSeq && symQ === SC.sym && !SC.emStatsData) {
         const el = document.getElementById('emBody');
         if (el) el.innerHTML = `<span style="color:#be123c;">EM stats unavailable (${_ffEsc(e.message || 'error')}) — retrying</span>`;
       }
+    } finally {
+      emInFlight = false;
     }
   };
 
@@ -10880,19 +10902,24 @@ connectStream(initialSym, '0dte');
     el.innerHTML = dHtml + `<table class="dk-tbl"><thead><tr><th>Time</th><th>Spot</th><th>CW</th><th>PW</th><th>ZG</th><th>Net GEX</th><th>Max Pain</th></tr></thead><tbody>${rows}</tbody></table>`;
   };
   const loadSnaps = async () => {
-    if (PAUSED || document.hidden || !SC.sym) return;
+    if (PAUSED || document.hidden || !SC.sym || snapInFlight) return;
     const symQ = SC.sym, seq = ++snapSeq;
+    snapInFlight = true;
     try {
-      const r = await fetch(`/api/snapshots?symbol=${encodeURIComponent(symQ)}`);
+      const sig = window._SYM_AC ? window._SYM_AC.signal : undefined;
+      const r = await fetch(`/api/snapshots?symbol=${encodeURIComponent(symQ)}`, sig ? { signal: sig } : undefined);
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       const j = await r.json();
       if (seq !== snapSeq || symQ !== SC.sym) return;
       renderSnaps(j);
     } catch (e) {
+      if (e && e.name === 'AbortError') return;
       if (seq === snapSeq && symQ === SC.sym) {
         const el = document.getElementById('snapBody');
         if (el && /Loading/.test(el.textContent)) el.innerHTML = `<span style="color:#be123c;">Snapshots unavailable (${_ffEsc(e.message || 'error')})</span>`;
       }
+    } finally {
+      snapInFlight = false;
     }
   };
   document.getElementById('snapTakeBtn')?.addEventListener('click', async () => {
@@ -10987,16 +11014,22 @@ connectStream(initialSym, '0dte');
   window.__closeDeskStream = _closeDeskEs;
 
   let lastExtSym = '';
+  let _extDelayTimer = null;
   setInterval(() => {
     if (SC.sym && SC.sym !== lastExtSym) {
       lastExtSym = SC.sym;
+      if (_extDelayTimer) { clearTimeout(_extDelayTimer); _extDelayTimer = null; }
       ['futBody', 'emBody', 'snapBody', 'tapeBody', 'fpBody', 'domBody', 'optFlowBody'].forEach((id) => {
         const node = document.getElementById(id);
         if (node) node.innerHTML = `<div class="dk-note">Loading ${_ffEsc(SC.sym)}…</div>`;
       });
       _connectDeskEs(SC.sym);
-      // Let /api/desk_stream push initial tape/depth/option_flow/watchlist (no duplicate REST burst!)
-      loadFutures(); loadEmStats(); loadSnaps();
+      // Debounce secondary analytical panels so rapid symbol switching never floods cloud CPU
+      const curS = SC.sym;
+      _extDelayTimer = setTimeout(() => {
+        if (SC.sym !== curS || PAUSED) return;
+        loadFutures(); loadEmStats(); loadSnaps();
+      }, 900);
     } else if (!PAUSED && SC.sym && !_deskEs && !_deskReconnect) {
       _connectDeskEs(SC.sym);
     }

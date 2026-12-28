@@ -3258,9 +3258,9 @@ def fetch_yahoo_quotes(symbols: list[str]) -> dict[str, dict]:
         return {}
     enc = urllib.parse.quote(",".join(symbols), safe=",")
     for attempt in range(2):
-        cookie_hdr, crumb = get_yahoo_session(force=(attempt == 1))
-        url = f"https://query2.finance.yahoo.com/v7/finance/quote?symbols={enc}&crumb={urllib.parse.quote(crumb)}"
         try:
+            cookie_hdr, crumb = get_yahoo_session(force=(attempt == 1))
+            url = f"https://query2.finance.yahoo.com/v7/finance/quote?symbols={enc}&crumb={urllib.parse.quote(crumb)}"
             data = _yahoo_get_json(url, cookie_hdr, timeout=3)
             rows = (data.get("quoteResponse") or {}).get("result") or []
             return {str(r.get("symbol")): r for r in rows if r.get("symbol")}
@@ -3881,27 +3881,139 @@ def fetch_tradier_contracts(ticker: str, max_expirations: int = 10) -> tuple[flo
     return None
 
 
+_CBOE_OPT_SYM_RE = re.compile(r"^([A-Z0-9]+?)(\d{6})([CP])(\d{8})$")
+
+
+def fetch_cboe_contracts(ticker: str, max_expirations: int = 10) -> tuple[float, list[dict], int] | None:
+    """Official Cboe OPRA options chain via global CDN (1 gzip request, real IV/OI/Vol/Bid/Ask, zero 429 on cloud IPs)."""
+    raw_t = str(ticker or "").strip().upper()
+    idx_map = {
+        "^SPX": "_SPX", "^GSPC": "_SPX", "SPX": "_SPX", "SPXW": "_SPX",
+        "^NDX": "_NDX", "NDX": "_NDX",
+        "^RUT": "_RUT", "RUT": "_RUT",
+        "^VIX": "_VIX", "VIX": "_VIX",
+    }
+    cboe_sym = idx_map.get(raw_t, raw_t.lstrip("^"))
+    url = f"https://cdn.cboe.com/api/global/delayed_quotes/options/{urllib.parse.quote(cboe_sym, safe='_')}.json"
+    req = urllib.request.Request(url, headers={
+        "User-Agent": eng.UA,
+        "Accept": "*/*",
+        "Referer": "https://www.cboe.com/delayed_quotes/",
+        "Origin": "https://www.cboe.com",
+        "Accept-Encoding": "gzip",
+    })
+    try:
+        with urllib.request.urlopen(req, timeout=14) as resp:
+            raw = resp.read()
+            if (resp.headers.get("Content-Encoding") or "").lower() == "gzip":
+                raw = gzip.decompress(raw)
+        payload = json.loads(raw.decode("utf-8"))
+        data = payload.get("data") or {}
+        spot = float(data.get("current_price") or data.get("last_trade_price") or data.get("close") or data.get("prev_day_close") or 0.0)
+        opts = data.get("options") or []
+        if spot <= 0.0 or not opts:
+            return None
+        now_ts = time.time()
+        parsed_by_exp: dict[int, list[dict]] = {}
+        for c in opts:
+            opt_s = str(c.get("option") or "").strip().upper()
+            m = _CBOE_OPT_SYM_RE.match(opt_s)
+            if not m:
+                continue
+            root, ymd, cp, strike_raw = m.group(1), m.group(2), m.group(3), m.group(4)
+            # Exclude non-standard binary/event roots (e.g. B1SPY, B1QQQ, B1GLD, B1VDA)
+            if len(root) >= 2 and root[0] == "B" and root[1].isdigit():
+                continue
+            try:
+                yy = 2000 + int(ymd[0:2])
+                mm = int(ymd[2:4])
+                dd = int(ymd[4:6])
+                exp_ts = int(dt.datetime(yy, mm, dd, 0, 0, tzinfo=dt.timezone.utc).timestamp())
+            except Exception:
+                continue
+            exp_close = _us_exp_close_utc(exp_ts)
+            if exp_close < now_ts - 600.0:
+                continue
+            strike = int(strike_raw) / 1000.0
+            if strike <= 0.0 or strike < spot * 0.65 or strike > spot * 1.35:
+                continue
+            oi = float(c.get("open_interest") or 0.0)
+            vol = float(c.get("volume") or 0.0)
+            iv = float(c.get("iv") or 0.0)
+            if (oi <= 0.0 and vol <= 0.0) or iv <= 0.005 or iv > 4.0:
+                continue
+            bid_p = float(c.get("bid") or 0.0)
+            ask_p = float(c.get("ask") or 0.0)
+            last_p = float(c.get("last_trade_price") or c.get("theo") or 0.0)
+            mid_p = (bid_p + ask_p) * 0.5 if (bid_p > 0.0 and ask_p > 0.0) else (last_p if last_p > 0.0 else 0.0)
+            t_years = max((exp_close - now_ts) / (365.0 * 86400.0), 1.0 / (365.0 * 24.0))
+            dte_days = max((exp_close - now_ts) / 86400.0, 1.0 / 24.0)
+            parsed_by_exp.setdefault(exp_ts, []).append({
+                "strike": strike,
+                "side": cp,
+                "sgn": 1.0 if cp == "C" else -1.0,
+                "oi": oi,
+                "volume": vol,
+                "iv": iv,
+                "last": last_p,
+                "bid": bid_p,
+                "ask": ask_p,
+                "mid": mid_p,
+                "t_years": t_years,
+                "dte_days": dte_days,
+                "exp_ts": exp_ts,
+                "contract_mult": 100.0,
+                "is_yahoo": False,
+            })
+        if not parsed_by_exp:
+            return None
+        chosen_exps = sorted(parsed_by_exp.keys())[:max_expirations]
+        contracts: list[dict] = []
+        for e_ts in chosen_exps:
+            contracts.extend(parsed_by_exp[e_ts])
+        if not contracts:
+            return None
+        return spot, contracts, len(chosen_exps)
+    except Exception:
+        return None
+
+
 def fetch_yahoo_contracts_fast(ticker: str, max_expirations: int = 10) -> tuple[float, list[dict], int]:
-    """Parallel Yahoo Finance options chain fetcher (~4-5x faster than sequential)."""
+    """Parallel OPRA options chain fetcher (Tradier -> Cboe CDN on cloud / Yahoo locally -> Cboe fallback)."""
     tradier_res = fetch_tradier_contracts(ticker, max_expirations=max_expirations)
     if tradier_res:
         return tradier_res
+
+    is_cloud = bool(os.environ.get("RENDER") or os.environ.get("SPACE_ID") or os.environ.get("CLOUD_PUBLIC") == "1")
+    if is_cloud:
+        cboe_res = fetch_cboe_contracts(ticker, max_expirations=max_expirations)
+        if cboe_res:
+            return cboe_res
 
     enc = urllib.parse.quote(ticker, safe="")
     first = None
     cookie_hdr = ""
     crumb = ""
-    for attempt in range(2):
-        cookie_hdr, crumb = get_yahoo_session(force=(attempt == 1))
-        base_url = f"https://query2.finance.yahoo.com/v7/finance/options/{enc}?crumb={urllib.parse.quote(crumb)}"
-        try:
-            first = _yahoo_get_json(base_url, cookie_hdr, timeout=10)
-            break
-        except urllib.error.HTTPError as e:
-            if e.code in (401, 403) and attempt == 0:
-                continue
-            raise
+    try:
+        for attempt in range(2):
+            cookie_hdr, crumb = get_yahoo_session(force=(attempt == 1))
+            base_url = f"https://query2.finance.yahoo.com/v7/finance/options/{enc}?crumb={urllib.parse.quote(crumb)}"
+            try:
+                first = _yahoo_get_json(base_url, cookie_hdr, timeout=10)
+                break
+            except urllib.error.HTTPError as e:
+                if e.code in (401, 403) and attempt == 0:
+                    continue
+                raise
+    except Exception:
+        cboe_res = fetch_cboe_contracts(ticker, max_expirations=max_expirations)
+        if cboe_res:
+            return cboe_res
+        raise
     if not first:
+        cboe_res = fetch_cboe_contracts(ticker, max_expirations=max_expirations)
+        if cboe_res:
+            return cboe_res
         return eng.fetch_yahoo_contracts(ticker, max_expirations=max_expirations)
 
     res0 = first["optionChain"]["result"][0]
@@ -10052,6 +10164,48 @@ def fetch_forex_factory_news(force: bool = False) -> dict:
             pass
         return u_map
 
+    def _parse_ff_xml_rows(raw_xml: bytes) -> tuple[list[dict], dict[tuple[str, str], str]]:
+        rows_x: list[dict] = []
+        u_map: dict[tuple[str, str], str] = {}
+        try:
+            root = ET.fromstring(raw_xml)
+        except ET.ParseError:
+            root = ET.fromstring(raw_xml.decode("windows-1252", "replace"))
+        ny_tz = ZoneInfo("America/New_York")
+        for ev in root.findall("event"):
+            tt = (ev.findtext("title") or "").strip()
+            cc = (ev.findtext("country") or "").strip().upper()
+            dd = (ev.findtext("date") or "").strip()
+            tm = (ev.findtext("time") or "").strip().lower()
+            imp = (ev.findtext("impact") or "Low").strip()
+            fc = (ev.findtext("forecast") or "").strip()
+            pv = (ev.findtext("previous") or "").strip()
+            uu = (ev.findtext("url") or "").strip()
+            if not tt or not cc or not dd:
+                continue
+            if uu:
+                u_map[(tt.lower(), cc)] = uu
+            try:
+                base_d = dt.datetime.strptime(dd, "%m-%d-%Y")
+                hh, mn = 0, 0
+                m_t = re.match(r"^(\d{1,2}):(\d{2})(am|pm)$", tm)
+                if m_t:
+                    hh = int(m_t.group(1)) % 12 + (12 if m_t.group(3) == "pm" else 0)
+                    mn = int(m_t.group(2))
+                ev_dt = base_d.replace(hour=hh, minute=mn, tzinfo=ny_tz)
+                iso_dt = ev_dt.isoformat()
+            except Exception:
+                continue
+            rows_x.append({
+                "title": tt,
+                "country": cc,
+                "date": iso_dt,
+                "impact": imp,
+                "forecast": fc,
+                "previous": pv,
+            })
+        return rows_x, u_map
+
     def _pull_ff():
         req_hdrs = dict(headers)
         if ff_rows is not None:
@@ -10070,6 +10224,17 @@ def fetch_forex_factory_news(force: bool = False) -> dict:
         except urllib.error.HTTPError as he:
             if he.code == 304 and ff_rows is not None:
                 return True, ff_rows, ff_urls, ff_etag, ff_last_mod
+            # Fallback to official Forex Factory XML feed if JSON endpoint rate-limits cloud IP
+            try:
+                rx = urllib.request.Request("https://nfs.faireconomy.media/ff_calendar_thisweek.xml", headers=headers)
+                with urllib.request.urlopen(rx, timeout=8) as r2:
+                    raw_xml = r2.read()
+                    lmod2 = str(r2.headers.get("Last-Modified") or "").strip()
+                rows_x, u_map2 = _parse_ff_xml_rows(raw_xml)
+                if rows_x:
+                    return False, rows_x, u_map2, "", lmod2
+            except Exception:
+                pass
             raise
 
     def _pull_ff_nextweek():
@@ -10166,6 +10331,71 @@ def fetch_forex_factory_news(force: bool = False) -> dict:
         except Exception:
             pass
     if ff_rows is None:
+        # Seamless live fallback to real TradingView Economic Calendar when Forex Factory rate-limits shared cloud IPs
+        tv_fb = list(tv_events or [])
+        if tv_fb or (hl_items or []):
+            events_fb: list[dict] = []
+            for te in tv_fb:
+                tone, inv = _ff_actual_tone(te["title"], te.get("actual", ""), te.get("forecast", ""))
+                events_fb.append({
+                    "title": te["title"],
+                    "country": te["country"],
+                    "date": te["date"],
+                    "ts": te["ts"],
+                    "impact": te["impact"],
+                    "impact_vi": te["impact_vi"],
+                    "impact_en": te["impact_en"],
+                    "actual": te.get("actual", ""),
+                    "forecast": te.get("forecast", ""),
+                    "previous": te.get("previous", ""),
+                    "url": te.get("url", "https://www.tradingview.com/economic-calendar/"),
+                    "src": "TV",
+                    "week": "this",
+                    "actual_tone": tone,
+                    "inverse": inv,
+                })
+            events_fb.sort(key=lambda x: (x["ts"], {"high": 0, "medium": 1, "low": 2, "holiday": 3}.get(x["impact"], 4)))
+            active_now_fb = any(e["impact"] in ("high", "medium") and -600.0 <= (e["ts"] - now_t) <= 600.0 for e in events_fb)
+            upcoming_fb = sum(1 for e in events_fb if e["impact"] != "holiday" and e["ts"] >= now_t - 300)
+            fmt_hm = lambda t: dt.datetime.fromtimestamp(t, dt.timezone.utc).strftime("%H:%M UTC") if t > 0 else "--"
+            out_fb = {
+                "events": events_fb,
+                "headlines": list(hl_items or []),
+                "counts": {
+                    "high": sum(1 for e in events_fb if e["impact"] == "high"),
+                    "medium": sum(1 for e in events_fb if e["impact"] == "medium"),
+                    "low": sum(1 for e in events_fb if e["impact"] == "low"),
+                    "holiday": 0,
+                    "total": len(events_fb),
+                    "ff": 0,
+                    "ff_this": 0,
+                    "ff_next": 0,
+                    "upcoming": upcoming_fb,
+                    "tv_added": len(events_fb),
+                    "headlines": len(hl_items or []),
+                },
+                "source": "TradingView Economic Calendar (Live · FF cloud IP cooldown)",
+                "stale": False,
+                "note": "; ".join(err_notes),
+                "updated": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+                "ff_updated": "--",
+                "ff_not_modified": False,
+                "ff_last_mod_raw": "",
+                "ff_last_mod_ts": 0.0,
+                "ff_version": "",
+                "ff_changed_at": "",
+                "ff_new_count": 0,
+                "ff_nextweek_available": False,
+                "tv_updated": fmt_hm(tv_ts),
+                "hl_updated": fmt_hm(hl_ts),
+                "active_window": active_now_fb,
+                "next_refresh_sec": 60 if active_now_fb else int(TV_HL_CACHE_TTL),
+                "updated_ts": now_t,
+            }
+            with LOCK:
+                NEWS_CACHE["ts"] = now_t
+                NEWS_CACHE["data"] = out_fb
+            return out_fb
         raise RuntimeError(f"Forex Factory feed unavailable: {'; '.join(err_notes)}")
 
     events: list[dict] = []

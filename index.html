@@ -757,6 +757,15 @@
   .hm-g-up { color: #34d399; }
   .hm-g-dn { color: #f87171; }
   .hm-g-fl { color: #94a3b8; }
+  .hm-bal-track { display: inline-flex; width: 44px; height: 6px; border-radius: 999px; overflow: hidden; background: #1e293b; border: 1px solid rgba(255,255,255,0.08); }
+  .hm-bal-g { display: block; height: 100%; background: linear-gradient(90deg, #16a34a, #34d399); width: 50%; transition: width .16s linear; }
+  .hm-bal-r { display: block; height: 100%; background: linear-gradient(90deg, #f87171, #dc2626); width: 50%; transition: width .16s linear; }
+  .hm-live-pill {
+    font-family: 'JetBrains Mono', monospace; font-size: 9.6px; font-weight: 700;
+    color: #34d399; background: rgba(16, 185, 129, 0.14); border: 1px solid rgba(52, 211, 153, 0.42);
+    padding: 2px 7px; border-radius: 999px; white-space: nowrap;
+  }
+  .hm-live-pill.is-off { color: #94a3b8; background: rgba(148, 163, 184, 0.10); border-color: rgba(148, 163, 184, 0.25); }
   .hm-legend { display: inline-flex; align-items: center; gap: 6px; color: #94a3b8; font-size: 9.5px; }
   .hm-grad-bar {
     width: 120px; height: 8px; border-radius: 999px; border: 1px solid rgba(255,255,255,0.16);
@@ -2258,6 +2267,7 @@
         <span id="hmSym" class="hm-sym">USTEC</span>
         <span id="hmQuote" class="hm-quote">Bid — · Ask —</span>
         <span id="hmSrcBadge" class="hm-src-badge" title="Real live orderbook feed source">Connecting live L2…</span>
+        <span id="hmPerfBadge" class="hm-live-pill is-off" title="Live WebSocket frame rate and update speed">● SYNCING</span>
         <button id="hmModeNative" class="hm-btn active" type="button" title="Real deep L2 matching-engine book (cTrader LP when active · Binance 1000-lvl BTC/ETH · Hyperliquid HIP-3 TradFi perps)">BOOKMAP L2</button>
         <button id="hmModeHl" class="hm-btn" type="button" title="Native TradFi venues (Cboe 4-Venue Equities · Swissquote 9T + Dukascopy ECN)">CBOE / ECN</button>
       </div>
@@ -2289,8 +2299,8 @@
     </div>
     <div class="hm-gauges">
       <div class="hm-g-group">
-        <span class="hm-gauge">BOOK <b id="hmGbook" class="hm-g-fl">—</b></span>
-        <span class="hm-gauge">VOLUME <b id="hmGvol" class="hm-g-fl">—</b></span>
+        <span class="hm-gauge">BOOK <span class="hm-bal-track"><i id="hmBookBarG" class="hm-bal-g"></i><i id="hmBookBarR" class="hm-bal-r"></i></span> <b id="hmGbook" class="hm-g-fl">—</b></span>
+        <span class="hm-gauge">VOLUME <span class="hm-bal-track"><i id="hmVolBarG" class="hm-bal-g"></i><i id="hmVolBarR" class="hm-bal-r"></i></span> <b id="hmGvol" class="hm-g-fl">—</b></span>
         <span class="hm-gauge">ABSORPTION <b id="hmGabs" class="hm-g-fl">—</b></span>
         <span class="hm-gauge">TAPE PACE <b id="hmGpace" class="hm-g-fl">—</b></span>
       </div>
@@ -11936,25 +11946,46 @@ connectStream(initialSym, '0dte');
   }
 })();
 
-// ---------- Dedicated Real-Time Liquidity Heatmap Chart (Bookmap / Chartyflow Style — Pixel-Faithful) ----------
+// ---------- Dedicated Real-Time Liquidity Heatmap Chart (60 FPS Browser-Direct WS Bookmap Engine) ----------
+const _HM_HL_MAP = {
+  BTC: 'BTC', ETH: 'ETH',
+  USTEC: 'xyz:XYZ100', NAS100: 'xyz:XYZ100', NQ: 'xyz:XYZ100', NDX: 'xyz:XYZ100', QQQ: 'xyz:XYZ100',
+  US500: 'xyz:SP500', ES: 'xyz:SP500', SPX: 'xyz:SP500', SPXW: 'xyz:SP500', SPY: 'xyz:SP500',
+  XAUUSD: 'xyz:GOLD', XAU: 'xyz:GOLD', GOLD: 'xyz:GOLD', GC: 'xyz:GOLD',
+  XAGUSD: 'xyz:SILVER', XAG: 'xyz:SILVER',
+  NVDA: 'xyz:NVDA', AAPL: 'xyz:AAPL', TSLA: 'xyz:TSLA',
+  EURUSD: 'xyz:EUR', CL: 'xyz:CL',
+};
+const _HM_BIN_MAP = { BTC: 'BTCUSDT', ETH: 'ETHUSDT' };
+
 const HM = {
-  sym: '', mode: 'auto', winSec: 120, cut: 0.25, contrast: 1.4,
+  sym: '', mode: 'auto', winSec: 120, cut: 0.22, contrast: 1.55,
   showBubbles: true, showBa: true, showVwap: true, showPullStack: true, showSvp: true, showCvd: true,
-  full: false, data: null, loading: false, reqSeq: 0, timer: 0, rafId: 0, dirty: false,
-  yLo: 0, yHi: 0, yAuto: true, hoverX: -1, hoverY: -1, drag: null, prevMid: 0, midDir: 0,
+  full: false, data: null, loading: false, reqSeq: 0, timer: 0, loopId: 0,
+  yLo: 0, yHi: 0, yAuto: true, ySnap: true, hoverX: -1, hoverY: -1, drag: null, prevMid: 0, midDir: 0,
   _geom: null,
+  // Browser-direct WebSocket state
+  ws: null, wsGen: 0, wsKind: '', wsLive: false, wsRetryMs: 1500, wsRetryTimer: 0, wsPingTimer: 0, wsResyncTimer: 0,
+  wsEvents: [], wsRate: 0, fpsFrames: 0, fpsLastT: 0, fps: 0, lastUiT: 0, lastSlicePushMs: 0,
+  // Binance 1,000-level diff book state
+  binBids: new Map(), binAsks: new Map(), binSnapId: 0, binSynced: false, binBuf: [], binPendingTr: [], binStep: 2,
+  // Hyperliquid fine + wide merged book state
+  hlFine: null, hlWide: null, hlCoin: '',
+  // Live rolling trades, snapshots & client-side 15s Pull/Stack
+  latestBids: [], latestAsks: [], liveTrades: [], seenTrIds: new Set(), bookHist: [], pullStackLive: [],
+  tapeTimes: [], lastPollMs: 0,
 };
 
 const _HM_LUT = (() => {
   const stops = [
-    [0.00, [7, 13, 22]],
-    [0.16, [10, 37, 64]],
-    [0.32, [14, 77, 146]],
-    [0.48, [6, 182, 212]],
-    [0.66, [234, 179, 8]],
-    [0.80, [249, 115, 22]],
+    [0.00, [5, 9, 17]],
+    [0.14, [11, 30, 59]],
+    [0.28, [16, 78, 139]],
+    [0.46, [6, 182, 212]],
+    [0.64, [234, 179, 8]],
+    [0.79, [249, 115, 22]],
     [0.92, [239, 68, 68]],
-    [1.00, [153, 27, 27]],
+    [1.00, [255, 241, 214]],
   ];
   const lut = new Array(256);
   for (let i = 0; i < 256; i++) {
@@ -11964,10 +11995,7 @@ const _HM_LUT = (() => {
       if (t >= stops[k][0] && t <= stops[k + 1][0]) { s0 = stops[k]; s1 = stops[k + 1]; break; }
     }
     const f = (t - s0[0]) / Math.max(1e-6, s1[0] - s0[0]);
-    const r = Math.round(s0[1][0] + (s1[1][0] - s0[1][0]) * f);
-    const g = Math.round(s0[1][1] + (s1[1][1] - s0[1][1]) * f);
-    const b = Math.round(s0[1][2] + (s1[1][2] - s0[1][2]) * f);
-    lut[i] = `rgb(${r},${g},${b})`;
+    lut[i] = `rgb(${Math.round(s0[1][0] + (s1[1][0] - s0[1][0]) * f)},${Math.round(s0[1][1] + (s1[1][1] - s0[1][1]) * f)},${Math.round(s0[1][2] + (s1[1][2] - s0[1][2]) * f)})`;
   }
   return lut;
 })();
@@ -11977,12 +12005,14 @@ function _hmColor(norm) {
   return _HM_LUT[Math.round(v * 255)];
 }
 
-function scheduleLiqHeatmap() {
-  if (HM.rafId) return;
-  HM.rafId = requestAnimationFrame(() => {
-    HM.rafId = 0;
-    renderLiqHeatmap();
-  });
+function _hmDefaultStep(symU, mid) {
+  if (symU === 'BTC') return 2;
+  if (symU === 'ETH') return 0.25;
+  if (mid >= 10000) return 1;
+  if (mid >= 1000) return 0.5;
+  if (mid >= 100) return 0.1;
+  if (mid >= 10) return 0.02;
+  return 0.001;
 }
 
 function _hmFmtSpan(sec) {
@@ -11991,16 +12021,441 @@ function _hmFmtSpan(sec) {
   return `${s}s`;
 }
 
+function scheduleLiqHeatmap() {
+  // Continuous 60 FPS loop already renders every frame; ensure loop is alive.
+  if (!HM.loopId) _startHmLoop();
+}
+
+function _hmMarkWsEvent(now = Date.now()) {
+  HM.wsEvents.push(now);
+  if (HM.wsEvents.length > 600) HM.wsEvents.splice(0, HM.wsEvents.length - 600);
+}
+
+function _hmPruneRates(now) {
+  const cut5 = now - 5000;
+  while (HM.wsEvents.length && HM.wsEvents[0] < cut5) HM.wsEvents.shift();
+  HM.wsRate = HM.wsEvents.length / 5;
+  const cut10 = now - 10000;
+  while (HM.tapeTimes.length && HM.tapeTimes[0] < cut10) HM.tapeTimes.shift();
+}
+
+function _hmSetBar(gId, rId, pct) {
+  const gEl = document.getElementById(gId);
+  const rEl = document.getElementById(rId);
+  if (!gEl || !rEl) return;
+  const clamped = Math.max(-100, Math.min(100, Number(pct) || 0));
+  const buyShare = 50 + clamped * 0.5;
+  gEl.style.width = `${buyShare.toFixed(1)}%`;
+  rEl.style.width = `${(100 - buyShare).toFixed(1)}%`;
+}
+
+function _hmEnsureLiveData(symU, modeEff, sourceLabel, step) {
+  if (!HM.data || HM.data.symbol !== symU || HM.data.mode_effective !== modeEff) {
+    HM.data = {
+      supported: true,
+      symbol: symU,
+      mode: 'auto',
+      mode_effective: modeEff,
+      source: sourceLabel,
+      step: step || _hmDefaultStep(symU, 100),
+      uniform_lots: false,
+      market_closed_hist: false,
+      mid: 0, best_bid: 0, best_ask: 0,
+      recorded_span_sec: 0,
+      slices: [],
+      coarse_slices: [],
+      price_hist: [],
+      live_book: { bids: [], asks: [] },
+      pull_stack: [],
+      gauges: { book_pct: 0, vol_pct: 0, abs_pct: 0, abs_bias: 0, tape_pace: 0, vwap: 0 },
+      updated: '',
+    };
+  }
+  return HM.data;
+}
+
+function _hmBucketBinanceMap(rawMap, isBid, mid, step) {
+  if (!rawMap.size || !(mid > 0)) return [];
+  const halfSpan = mid * 0.0045;
+  const lo = mid - halfSpan;
+  const hi = mid + halfSpan;
+  const bk = new Map();
+  rawMap.forEach((q, p) => {
+    if (!(q > 0) || p < lo || p > hi) return;
+    const bp = isBid ? Math.floor(p / step) * step : Math.ceil(p / step) * step;
+    bk.set(bp, (bk.get(bp) || 0) + q);
+  });
+  const rows = Array.from(bk.entries());
+  rows.sort((a, b) => (isBid ? b[0] - a[0] : a[0] - b[0]));
+  return rows.slice(0, 64);
+}
+
+function _hmBestFromMap(rawMap, isBid) {
+  let best = isBid ? 0 : Infinity;
+  rawMap.forEach((q, p) => {
+    if (!(q > 0)) return;
+    if (isBid ? p > best : p < best) best = p;
+  });
+  return isBid ? best : (best === Infinity ? 0 : best);
+}
+
+function _hmComputePullStack(now, bids, asks) {
+  HM.bookHist.push({ t: now, b: new Map(bids), a: new Map(asks) });
+  const cut = now - 32000;
+  while (HM.bookHist.length > 2 && HM.bookHist[0].t < cut) HM.bookHist.shift();
+  const target = now - 15000;
+  let ref = HM.bookHist[0];
+  for (let i = 0; i < HM.bookHist.length; i++) {
+    if (HM.bookHist[i].t <= target) ref = HM.bookHist[i];
+    else break;
+  }
+  if (!ref || now - ref.t < 2000) return [];
+  const out = [];
+  const diffSide = (curArr, oldMap) => {
+    const seen = new Set();
+    curArr.forEach(([p, q]) => {
+      seen.add(p);
+      const d = q - (oldMap.get(p) || 0);
+      if (Math.abs(d) > 1e-6) out.push({ p, d });
+    });
+    oldMap.forEach((oq, p) => {
+      if (!seen.has(p) && oq > 1e-6) out.push({ p, d: -oq });
+    });
+  };
+  diffSide(bids, ref.b);
+  diffSide(asks, ref.a);
+  return out;
+}
+
+function _hmUpdateLiveStats(now, d) {
+  const winCut = now - Math.min(HM.winSec, 300) * 1000;
+  let bv = 0, sv = 0, vn = 0, vd = 0;
+  let minP = Infinity, maxP = -Infinity;
+  for (let i = HM.liveTrades.length - 1; i >= 0; i--) {
+    const tr = HM.liveTrades[i];
+    if (tr[0] < winCut) break;
+    const p = tr[1], q = tr[2];
+    if (tr[3]) bv += q; else sv += q;
+    vn += p * q; vd += q;
+    if (p < minP) minP = p;
+    if (p > maxP) maxP = p;
+  }
+  // If live WS just booted, blend stats from recent server slices so gauges aren't blank
+  if (vd <= 0 && Array.isArray(d.slices) && d.slices.length) {
+    const tailStart = Math.max(0, d.slices.length - 60);
+    for (let i = tailStart; i < d.slices.length; i++) {
+      const s = d.slices[i];
+      if (s.t < winCut) continue;
+      bv += s.bv || 0; sv += s.sv || 0;
+      const tv = (s.bv || 0) + (s.sv || 0);
+      vn += (s.m || 0) * tv; vd += tv;
+    }
+  }
+  const bTot = HM.latestBids.reduce((a, r) => a + (Number(r[1]) || 0), 0);
+  const aTot = HM.latestAsks.reduce((a, r) => a + (Number(r[1]) || 0), 0);
+  const g = d.gauges || (d.gauges = {});
+  if (bTot + aTot > 0) g.book_pct = Math.round(((bTot - aTot) / (bTot + aTot)) * 1000) / 10;
+  if (bv + sv > 0) {
+    g.vol_pct = Math.round(((bv - sv) / (bv + sv)) * 1000) / 10;
+    const effRatio = (maxP > minP && d.mid > 0) ? Math.min(1, ((maxP - minP) / d.mid) / 0.002) : 0;
+    g.abs_pct = Math.round(Math.max(0, Math.min(100, (1 - effRatio * 0.85) * 100)));
+    g.abs_bias = Math.round(((sv - bv) / (bv + sv)) * 1000) / 10; // heavy sell absorbed -> positive bias
+  }
+  if (vd > 0) g.vwap = vn / vd;
+  _hmPruneRates(now);
+  g.tape_pace = Math.round((HM.tapeTimes.length / 10) * 10) / 10;
+}
+
+function _hmPushLiveSlice(bids, asks, bb, ba, force = false) {
+  if (!bids.length || !asks.length || !(bb > 0) || !(ba > 0)) return;
+  const now = Date.now();
+  const minGap = HM.wsKind === 'binance' ? 180 : 250;
+  if (!force && now - HM.lastSlicePushMs < minGap) return;
+  HM.lastSlicePushMs = now;
+  const mid = (bb + ba) * 0.5;
+  const modeEff = HM.wsKind === 'binance' ? 'binance' : 'hl';
+  const srcLabel = HM.wsKind === 'binance'
+    ? `Binance Direct WS 100ms · 1,000-lvl (${_HM_BIN_MAP[HM.sym]})`
+    : `Hyperliquid HIP-3 Direct WS (${HM.hlCoin})`;
+  const step = HM.wsKind === 'binance' ? HM.binStep : _hmDefaultStep(HM.sym, mid);
+  const d = _hmEnsureLiveData(HM.sym, modeEff, srcLabel, step);
+  d.source = srcLabel;
+  d.step = step;
+
+  // Flush pending trades into this slice
+  const trs = HM.binPendingTr.splice(0, HM.binPendingTr.length);
+  let bv = 0, sv = 0;
+  for (let i = 0; i < trs.length; i++) {
+    if (trs[i][3]) bv += trs[i][2]; else sv += trs[i][2];
+  }
+
+  HM.latestBids = bids;
+  HM.latestAsks = asks;
+  const sl = { t: now, m: mid, bb, ba, b: bids, a: asks, bv, sv, tr: trs };
+  const arr = d.slices || (d.slices = []);
+  if (arr.length && now - arr[arr.length - 1].t < 90 && !trs.length) {
+    arr[arr.length - 1] = sl;
+  } else {
+    arr.push(sl);
+    if (arr.length > 520) arr.shift();
+  }
+  if (HM.prevMid > 0 && mid !== HM.prevMid) HM.midDir = mid > HM.prevMid ? 1 : -1;
+  HM.prevMid = mid;
+  d.mid = mid;
+  d.best_bid = bb;
+  d.best_ask = ba;
+  d.live_book = {
+    bids: bids.map((r) => [r[0], r[1], 'L2']),
+    asks: asks.map((r) => [r[0], r[1], 'L2']),
+  };
+  if (arr.length >= 2) {
+    d.recorded_span_sec = Math.max(d.recorded_span_sec || 0, Math.round((arr[arr.length - 1].t - arr[0].t) / 1000));
+  }
+  HM.pullStackLive = _hmComputePullStack(now, bids, asks);
+  d.pull_stack = HM.pullStackLive;
+  d.updated = new Date(now).toLocaleTimeString('en-GB', { timeZone: 'Asia/Ho_Chi_Minh', hour12: false });
+  _hmUpdateLiveStats(now, d);
+}
+
+function _hmRecordTrade(tMs, px, q, isBuy, trId, isLive = true) {
+  if (!(px > 0) || !(q > 0)) return;
+  const key = trId ? `${trId}` : `${tMs}:${px}:${q}:${isBuy ? 1 : 0}`;
+  if (HM.seenTrIds.has(key)) return;
+  HM.seenTrIds.add(key);
+  if (HM.seenTrIds.size > 4000) {
+    const it = HM.seenTrIds.values();
+    for (let i = 0; i < 1000; i++) HM.seenTrIds.delete(it.next().value);
+  }
+  const tup = [tMs, px, q, isBuy ? 1 : 0];
+  if (isLive) HM.binPendingTr.push(tup);
+  HM.liveTrades.push(tup);
+  if (HM.liveTrades.length > 3500) HM.liveTrades.splice(0, HM.liveTrades.length - 3500);
+  if (isLive) HM.tapeTimes.push(Date.now());
+}
+
+function _hmCloseDirectWs() {
+  HM.wsGen++;
+  HM.wsLive = false;
+  HM.wsKind = '';
+  if (HM.wsRetryTimer) { clearTimeout(HM.wsRetryTimer); HM.wsRetryTimer = 0; }
+  if (HM.wsPingTimer) { clearInterval(HM.wsPingTimer); HM.wsPingTimer = 0; }
+  if (HM.wsResyncTimer) { clearInterval(HM.wsResyncTimer); HM.wsResyncTimer = 0; }
+  if (HM.ws) {
+    try { HM.ws.onopen = HM.ws.onmessage = HM.ws.onerror = HM.ws.onclose = null; HM.ws.close(); } catch {}
+    HM.ws = null;
+  }
+}
+
+async function _hmSyncBinanceSnapshot(gen, pairU) {
+  if (gen !== HM.wsGen) return;
+  try {
+    const r = await fetch(`https://data-api.binance.vision/api/v3/depth?symbol=${pairU}&limit=1000`);
+    if (!r.ok || gen !== HM.wsGen) return;
+    const j = await r.json();
+    if (gen !== HM.wsGen || !j || !Array.isArray(j.bids)) return;
+    const snapId = Number(j.lastUpdateId) || 0;
+    const bMap = new Map();
+    const aMap = new Map();
+    j.bids.forEach(([p, q]) => { const qn = Number(q); if (qn > 0) bMap.set(Number(p), qn); });
+    j.asks.forEach(([p, q]) => { const qn = Number(q); if (qn > 0) aMap.set(Number(p), qn); });
+    // Replay buffered @depth@100ms diff events strictly per Binance protocol
+    const buf = HM.binBuf.slice();
+    HM.binBuf = [];
+    let lastU = snapId;
+    for (let i = 0; i < buf.length; i++) {
+      const ev = buf[i];
+      if (ev.u <= snapId) continue;
+      if (ev.U > lastU + 1 && lastU !== snapId) break;
+      ev.b.forEach(([p, q]) => { const pn = Number(p), qn = Number(q); if (qn <= 0) bMap.delete(pn); else bMap.set(pn, qn); });
+      ev.a.forEach(([p, q]) => { const pn = Number(p), qn = Number(q); if (qn <= 0) aMap.delete(pn); else aMap.set(pn, qn); });
+      lastU = ev.u;
+    }
+    HM.binBids = bMap;
+    HM.binAsks = aMap;
+    HM.binSnapId = lastU;
+    HM.binSynced = true;
+    const bb = _hmBestFromMap(bMap, true), ba = _hmBestFromMap(aMap, false);
+    if (bb > 0 && ba > 0) {
+      const mid = (bb + ba) * 0.5;
+      _hmPushLiveSlice(_hmBucketBinanceMap(bMap, true, mid, HM.binStep), _hmBucketBinanceMap(aMap, false, mid, HM.binStep), bb, ba, true);
+    }
+  } catch {}
+}
+
+function _hmMergeHlBooks() {
+  const f = HM.hlFine;
+  if (!f || !f.bids.length || !f.asks.length) return null;
+  const fB = f.bids.map((lv) => [Number(lv.px), Number(lv.sz)]).filter((r) => r[0] > 0 && r[1] > 0).sort((a, b) => b[0] - a[0]);
+  const fA = f.asks.map((lv) => [Number(lv.px), Number(lv.sz)]).filter((r) => r[0] > 0 && r[1] > 0).sort((a, b) => a[0] - b[0]);
+  if (!fB.length || !fA.length) return null;
+  const minFineB = fB[fB.length - 1][0];
+  const maxFineA = fA[fA.length - 1][0];
+  const bids = fB.slice(0, 20);
+  const asks = fA.slice(0, 20);
+  if (HM.hlWide) {
+    HM.hlWide.bids.forEach((lv) => {
+      const p = Number(lv.px), q = Number(lv.sz);
+      if (p > 0 && q > 0 && p < minFineB) bids.push([p, q]);
+    });
+    HM.hlWide.asks.forEach((lv) => {
+      const p = Number(lv.px), q = Number(lv.sz);
+      if (p > 0 && q > 0 && p > maxFineA) asks.push([p, q]);
+    });
+    bids.sort((a, b) => b[0] - a[0]);
+    asks.sort((a, b) => a[0] - b[0]);
+  }
+  return { bids: bids.slice(0, 48), asks: asks.slice(0, 48), bb: fB[0][0], ba: fA[0][0] };
+}
+
+function _hmConnectDirectWs(symU, modeL) {
+  _hmCloseDirectWs();
+  if (modeL === 'ecn') return;
+  const gen = HM.wsGen;
+  const binPairU = _HM_BIN_MAP[symU];
+  const hlCoin = _HM_HL_MAP[symU];
+  if (!binPairU && !hlCoin) return;
+
+  if (binPairU) {
+    HM.wsKind = 'binance';
+    HM.binStep = symU === 'BTC' ? 2 : 0.25;
+    HM.binSynced = false;
+    HM.binBuf = [];
+    const pairL = binPairU.toLowerCase();
+    const ws = new WebSocket(`wss://data-stream.binance.vision/stream?streams=${pairL}@aggTrade/${pairL}@depth@100ms`);
+    HM.ws = ws;
+    const maybeFlushBin = (force = false) => {
+      if (!HM.binSynced) return;
+      if (!force && Date.now() - HM.lastSlicePushMs < 150) return;
+      const bb = _hmBestFromMap(HM.binBids, true), ba = _hmBestFromMap(HM.binAsks, false);
+      if (bb > 0 && ba > 0) {
+        const mid = (bb + ba) * 0.5;
+        _hmPushLiveSlice(_hmBucketBinanceMap(HM.binBids, true, mid, HM.binStep), _hmBucketBinanceMap(HM.binAsks, false, mid, HM.binStep), bb, ba, true);
+      }
+    };
+    ws.onopen = () => {
+      if (gen !== HM.wsGen) return;
+      HM.wsLive = true;
+      HM.wsRetryMs = 1500;
+      _hmSyncBinanceSnapshot(gen, binPairU);
+    };
+    ws.onmessage = (ev) => {
+      if (gen !== HM.wsGen) return;
+      let msg;
+      try { msg = JSON.parse(ev.data); } catch { return; }
+      const d = msg && msg.data;
+      if (!d) return;
+      _hmMarkWsEvent();
+      if (d.e === 'aggTrade') {
+        _hmRecordTrade(Number(d.T) || Date.now(), Number(d.p), Number(d.q), d.m === false, `b:${d.a}`);
+        maybeFlushBin(false);
+      } else if (d.e === 'depthUpdate') {
+        if (!HM.binSynced) {
+          HM.binBuf.push(d);
+          if (HM.binBuf.length > 250) HM.binBuf.shift();
+          return;
+        }
+        if (d.u <= HM.binSnapId) return;
+        if (d.U > HM.binSnapId + 1) {
+          HM.binSynced = false;
+          HM.binBuf = [d];
+          _hmSyncBinanceSnapshot(gen, binPairU);
+          return;
+        }
+        d.b.forEach(([p, q]) => { const pn = Number(p), qn = Number(q); if (qn <= 0) HM.binBids.delete(pn); else HM.binBids.set(pn, qn); });
+        d.a.forEach(([p, q]) => { const pn = Number(p), qn = Number(q); if (qn <= 0) HM.binAsks.delete(pn); else HM.binAsks.set(pn, qn); });
+        HM.binSnapId = d.u;
+        maybeFlushBin(false);
+      }
+    };
+    const schedReconnect = () => {
+      if (gen !== HM.wsGen) return;
+      HM.wsLive = false;
+      const delay = HM.wsRetryMs;
+      HM.wsRetryMs = Math.min(10000, Math.round(delay * 1.6));
+      if (!HM.wsRetryTimer) HM.wsRetryTimer = setTimeout(() => { HM.wsRetryTimer = 0; if (gen === HM.wsGen) _hmConnectDirectWs(HM.sym, HM.mode); }, delay);
+    };
+    ws.onerror = () => {};
+    ws.onclose = schedReconnect;
+    return;
+  }
+
+  // Hyperliquid HIP-3 / Perps Direct WS
+  HM.wsKind = 'hl';
+  HM.hlCoin = hlCoin;
+  HM.hlFine = null;
+  HM.hlWide = null;
+  const ws = new WebSocket('wss://api.hyperliquid.xyz/ws');
+  HM.ws = ws;
+  ws.onopen = () => {
+    if (gen !== HM.wsGen) return;
+    HM.wsLive = true;
+    HM.wsRetryMs = 1500;
+    ws.send(JSON.stringify({ method: 'subscribe', subscription: { type: 'l2Book', coin: hlCoin } }));
+    ws.send(JSON.stringify({ method: 'subscribe', subscription: { type: 'l2Book', coin: hlCoin, nSigFigs: 4 } }));
+    ws.send(JSON.stringify({ method: 'subscribe', subscription: { type: 'trades', coin: hlCoin } }));
+    HM.wsPingTimer = setInterval(() => {
+      if (gen === HM.wsGen && ws.readyState === WebSocket.OPEN) {
+        try { ws.send(JSON.stringify({ method: 'ping' })); } catch {}
+      }
+    }, 25000);
+  };
+  ws.onmessage = (ev) => {
+    if (gen !== HM.wsGen) return;
+    let msg;
+    try { msg = JSON.parse(ev.data); } catch { return; }
+    const ch = msg && msg.channel;
+    if (!ch || ch === 'subscriptionResponse' || ch === 'pong') return;
+    _hmMarkWsEvent();
+    if (ch === 'l2Book' && msg.data && Array.isArray(msg.data.levels)) {
+      const lv = msg.data.levels;
+      if (!Array.isArray(lv[0]) || !Array.isArray(lv[1])) return;
+      // Classify fine vs wide book: fine has tighter spread/range between top & 20th level
+      const isWide = (() => {
+        if (lv[0].length < 2) return false;
+        const p0 = Number(lv[0][0].px), pLast = Number(lv[0][lv[0].length - 1].px);
+        const rel = p0 > 0 ? Math.abs(p0 - pLast) / p0 : 0;
+        if (HM.hlFine && HM.hlFine.rel > 0) return rel > HM.hlFine.rel * 1.9;
+        return rel > 0.008;
+      })();
+      const p0 = lv[0].length ? Number(lv[0][0].px) : 0;
+      const pLast = lv[0].length ? Number(lv[0][lv[0].length - 1].px) : 0;
+      const obj = { bids: lv[0].slice(0, 24), asks: lv[1].slice(0, 24), rel: p0 > 0 ? Math.abs(p0 - pLast) / p0 : 0 };
+      if (isWide) HM.hlWide = obj; else HM.hlFine = obj;
+      const merged = _hmMergeHlBooks();
+      if (merged) _hmPushLiveSlice(merged.bids, merged.asks, merged.bb, merged.ba, true);
+    } else if (ch === 'trades' && Array.isArray(msg.data)) {
+      let pushed = false;
+      msg.data.forEach((tr) => {
+        if (!tr) return;
+        _hmRecordTrade(Number(tr.time) || Date.now(), Number(tr.px), Number(tr.sz), tr.side === 'B', tr.tid ? `h:${tr.tid}` : '');
+        pushed = true;
+      });
+      if (pushed) {
+        const merged = _hmMergeHlBooks();
+        if (merged) _hmPushLiveSlice(merged.bids, merged.asks, merged.bb, merged.ba, true);
+      }
+    }
+  };
+  ws.onerror = () => {};
+  ws.onclose = () => {
+    if (gen !== HM.wsGen) return;
+    HM.wsLive = false;
+    const delay = HM.wsRetryMs;
+    HM.wsRetryMs = Math.min(10000, Math.round(delay * 1.6));
+    if (!HM.wsRetryTimer) HM.wsRetryTimer = setTimeout(() => { HM.wsRetryTimer = 0; if (gen === HM.wsGen) _hmConnectDirectWs(HM.sym, HM.mode); }, delay);
+  };
+}
+
 function _hmUpdateGaugesAndMeta(d) {
   if (!d) return;
   const g = d.gauges || {};
+  const now = Date.now();
+  _hmPruneRates(now);
   const setG = (id, val, suffix = '%') => {
     const el = document.getElementById(id);
     if (!el) return;
     if (val === null || val === undefined || !Number.isFinite(Number(val))) {
-      el.textContent = '—';
-      el.className = 'hm-g-fl';
-      return;
+      el.textContent = '—'; el.className = 'hm-g-fl'; return;
     }
     const n = Number(val);
     el.textContent = `${n > 0 && suffix === '%' ? '+' : ''}${n.toFixed(1)}${suffix}`;
@@ -12008,25 +12463,39 @@ function _hmUpdateGaugesAndMeta(d) {
   };
   setG('hmGbook', g.book_pct, '%');
   setG('hmGvol', g.vol_pct, '%');
+  _hmSetBar('hmBookBarG', 'hmBookBarR', g.book_pct);
+  _hmSetBar('hmVolBarG', 'hmVolBarR', g.vol_pct);
   const absEl = document.getElementById('hmGabs');
   if (absEl) {
-    const ap = Number(g.abs_pct || 0);
-    const ab = Number(g.abs_bias || 0);
+    const ap = Number(g.abs_pct || 0), ab = Number(g.abs_bias || 0);
     absEl.textContent = `${ap.toFixed(0)}%${ab > 2 ? ' ▲' : (ab < -2 ? ' ▼' : '')}`;
     absEl.className = ab > 2 ? 'hm-g-up' : (ab < -2 ? 'hm-g-dn' : 'hm-g-fl');
   }
   const pEl = document.getElementById('hmGpace');
   if (pEl) {
-    pEl.textContent = `${Number(g.tape_pace || 0).toFixed(1)} t/s`;
-    pEl.className = Number(g.tape_pace || 0) >= 2 ? 'hm-g-up' : 'hm-g-fl';
+    const tp = Number(g.tape_pace || 0);
+    pEl.textContent = `${tp.toFixed(1)} t/s`;
+    pEl.className = tp >= 2 ? 'hm-g-up' : 'hm-g-fl';
+  }
+  const perf = document.getElementById('hmPerfBadge');
+  if (perf) {
+    if (HM.wsLive) {
+      perf.className = 'hm-live-pill';
+      perf.textContent = `● WS LIVE ${HM.fps || 60}fps · ${HM.wsRate.toFixed(1)}/s`;
+      perf.title = `Browser-direct ${HM.wsKind === 'binance' ? 'Binance 100ms' : 'Hyperliquid HIP-3'} WebSocket (zero server hop)`;
+    } else if (HM.mode === 'ecn') {
+      perf.className = 'hm-live-pill is-off';
+      perf.textContent = `● ECN POLL ${HM.fps || 0}fps`;
+    } else {
+      perf.className = 'hm-live-pill is-off';
+      perf.textContent = `● SYNCING ${HM.fps || 0}fps`;
+    }
   }
   const qEl = document.getElementById('hmQuote');
   if (qEl) {
-    if (d.best_bid > 0 && d.best_ask > 0) {
-      qEl.textContent = `Bid ${fmtP(d.best_bid)} · Ask ${fmtP(d.best_ask)} · Mid ${fmtP(d.mid)}`;
-    } else {
-      qEl.textContent = 'Bid — · Ask —';
-    }
+    qEl.textContent = (d.best_bid > 0 && d.best_ask > 0)
+      ? `Bid ${fmtP(d.best_bid)} · Ask ${fmtP(d.best_ask)} · Mid ${fmtP(d.mid)}`
+      : 'Bid — · Ask —';
   }
   const sBadge = document.getElementById('hmSrcBadge');
   if (sBadge) {
@@ -12043,39 +12512,25 @@ function _hmUpdateGaugesAndMeta(d) {
 }
 
 function _hmAppendLiveSlice(symU, sl, depthObj, obModeEff) {
-  if (!HM.data || HM.sym !== symU || !sl || !sl.t) return;
+  // Prefer direct browser WS whenever live so slower Render SSE never rolls data back
+  if (HM.wsLive || !HM.data || HM.sym !== symU || !sl || !sl.t) return;
   if (HM.mode === 'ecn') return;
   if (obModeEff && HM.data.mode_effective && obModeEff !== HM.data.mode_effective) return;
   const arr = HM.data.slices || (HM.data.slices = []);
-  if (arr.length && arr[arr.length - 1].t === sl.t) {
-    arr[arr.length - 1] = sl;
-  } else if (!arr.length || sl.t > arr[arr.length - 1].t) {
+  if (arr.length && arr[arr.length - 1].t === sl.t) arr[arr.length - 1] = sl;
+  else if (!arr.length || sl.t > arr[arr.length - 1].t) {
     arr.push(sl);
-    if (arr.length > 420) arr.shift();
+    if (arr.length > 520) arr.shift();
   }
   if (HM.prevMid > 0 && sl.m !== HM.prevMid) HM.midDir = sl.m > HM.prevMid ? 1 : -1;
   HM.prevMid = sl.m;
   HM.data.mid = sl.m;
   HM.data.best_bid = sl.bb;
   HM.data.best_ask = sl.ba;
-  if (arr.length >= 2) {
-    HM.data.recorded_span_sec = Math.max(HM.data.recorded_span_sec || 0, Math.round((arr[arr.length - 1].t - arr[0].t) / 1000));
-  }
   if (sl.b && sl.b.length >= 4 && sl.a && sl.a.length >= 4) {
-    HM.data.live_book = {
-      bids: sl.b.map((r) => [r[0], r[1], 'L2']),
-      asks: sl.a.map((r) => [r[0], r[1], 'L2']),
-    };
-    const bTot = sl.b.reduce((a, x) => a + (Number(x[1]) || 0), 0);
-    const aTot = sl.a.reduce((a, x) => a + (Number(x[1]) || 0), 0);
-    if (HM.data.gauges && (bTot + aTot) > 0) {
-      HM.data.gauges.book_pct = Math.round(((bTot - aTot) / (bTot + aTot)) * 1000) / 10;
-    }
-  }
-  HM.dirty = true;
-  if (HM.full || VISIBLE_PANELS.has('liq-heatmap') || VISIBLE_PANELS.size === 0) {
-    _hmUpdateGaugesAndMeta(HM.data);
-    scheduleLiqHeatmap();
+    HM.latestBids = sl.b;
+    HM.latestAsks = sl.a;
+    HM.data.live_book = { bids: sl.b.map((r) => [r[0], r[1], 'L2']), asks: sl.a.map((r) => [r[0], r[1], 'L2']) };
   }
 }
 
@@ -12090,11 +12545,23 @@ async function loadLiqHeatmap(sym, mode = HM.mode) {
   document.getElementById('hmModeHl')?.classList.toggle('active', modeL === 'ecn');
   if (changed) {
     HM.yAuto = true;
+    HM.ySnap = true;
     HM.data = null;
     HM.prevMid = 0;
     HM.midDir = 0;
+    HM.liveTrades = [];
+    HM.seenTrIds.clear();
+    HM.bookHist = [];
+    HM.pullStackLive = [];
+    HM.latestBids = [];
+    HM.latestAsks = [];
+    HM.binPendingTr = [];
+    HM.tapeTimes = [];
+    HM.wsEvents = [];
+    HM.lastSlicePushMs = 0;
     const hud = document.getElementById('hmHud');
-    if (hud) hud.textContent = `Loading ${symU} ${modeL === 'ecn' ? 'native Cboe / ECN book' : 'real live Bookmap L2'}…`;
+    if (hud) hud.textContent = `Connecting ${symU} ${modeL === 'ecn' ? 'native Cboe / ECN book' : 'direct Exchange WS L2'}…`;
+    _hmConnectDirectWs(symU, modeL);
     scheduleLiqHeatmap();
   }
   const seq = ++HM.reqSeq;
@@ -12104,15 +12571,46 @@ async function loadLiqHeatmap(sym, mode = HM.mode) {
     if (!r.ok) return;
     const j = await r.json();
     if (seq !== HM.reqSeq || HM.sym !== symU || HM.mode !== modeL) return;
-    if (HM.prevMid > 0 && j.mid !== HM.prevMid) HM.midDir = j.mid > HM.prevMid ? 1 : -1;
-    HM.prevMid = j.mid || HM.prevMid;
-    HM.data = j;
     HM.loading = false;
-    _hmUpdateGaugesAndMeta(j);
-    scheduleLiqHeatmap();
+    // If direct WS already populated fresher live data, ONLY prepend older server history!
+    if (HM.wsLive && HM.data && Array.isArray(HM.data.slices) && HM.data.slices.length) {
+      const firstLiveT = HM.data.slices[0].t;
+      const older = (j.slices || []).filter((s) => s.t < firstLiveT - 200);
+      if (older.length) {
+        HM.data.slices = older.concat(HM.data.slices).slice(-520);
+      }
+      if (Array.isArray(j.coarse_slices) && j.coarse_slices.length) HM.data.coarse_slices = j.coarse_slices;
+      if (Array.isArray(j.price_hist) && j.price_hist.length) HM.data.price_hist = j.price_hist;
+      if (!HM.pullStackLive.length && Array.isArray(j.pull_stack)) HM.data.pull_stack = j.pull_stack;
+      HM.data.recorded_span_sec = Math.max(HM.data.recorded_span_sec || 0, Number(j.recorded_span_sec) || 0);
+      if (j.source && (!HM.data.source || HM.data.source.startsWith('Connecting'))) HM.data.source = j.source;
+    } else {
+      if (HM.prevMid > 0 && j.mid !== HM.prevMid) HM.midDir = j.mid > HM.prevMid ? 1 : -1;
+      HM.prevMid = j.mid || HM.prevMid;
+      HM.data = j;
+      if (j.live_book && Array.isArray(j.live_book.bids)) HM.latestBids = j.live_book.bids.map((x) => [x[0], x[1]]);
+      if (j.live_book && Array.isArray(j.live_book.asks)) HM.latestAsks = j.live_book.asks.map((x) => [x[0], x[1]]);
+      // Seed liveTrades once from server slice prints without inflating live TAPE PACE
+      if (Array.isArray(j.slices)) {
+        j.slices.forEach((s) => {
+          (s.tr || []).forEach((tr) => _hmRecordTrade(tr[0], Number(tr[1]), Number(tr[2]), Boolean(tr[3]), '', false));
+        });
+      }
+    }
+    _hmUpdateGaugesAndMeta(HM.data);
   } catch {
     if (seq === HM.reqSeq) HM.loading = false;
   }
+}
+
+function _hmNiceStep(raw) {
+  if (!(raw > 0)) return 1;
+  const pow = Math.pow(10, Math.floor(Math.log10(raw)));
+  const n = raw / pow;
+  if (n <= 1.5) return pow;
+  if (n <= 3.5) return 2.5 * pow;
+  if (n <= 7.5) return 5 * pow;
+  return 10 * pow;
 }
 
 function renderLiqHeatmap() {
@@ -12131,7 +12629,7 @@ function renderLiqHeatmap() {
   }
   const ctx = cv.getContext('2d');
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.fillStyle = '#070d16';
+  ctx.fillStyle = '#050911';
   ctx.fillRect(0, 0, cw, ch);
 
   const hud = document.getElementById('hmHud');
@@ -12139,56 +12637,59 @@ function renderLiqHeatmap() {
   if (!d || !d.supported || !Array.isArray(d.slices) || !d.slices.length) {
     if (hud) {
       hud.textContent = HM.loading
-        ? `Loading ${HM.sym} real Bookmap L2…`
+        ? `Connecting ${HM.sym} real Exchange WS L2…`
         : (d && d.reason ? d.reason : `No live L2 heatmap data for ${HM.sym || 'symbol'} right now.`);
     }
     ctx.fillStyle = '#64748b';
     ctx.font = '600 12px JetBrains Mono, monospace';
     ctx.textAlign = 'center';
-    ctx.fillText(HM.loading ? `Syncing live L2 orderbook for ${HM.sym}…` : 'Awaiting live orderbook snapshots', cw / 2, ch / 2);
+    ctx.fillText(HM.loading ? `Connecting live WebSocket orderbook for ${HM.sym}…` : 'Awaiting live orderbook snapshots', cw / 2, ch / 2);
     return;
   }
 
-  // Pick fine (1s) or coarse (10s) real observed tier without ever inventing missing history
+  const now = Date.now();
   const fineSl = d.slices || [];
   const coarseSl = d.coarse_slices || [];
   const latestT = fineSl[fineSl.length - 1].t;
-  const winStart = latestT - HM.winSec * 1000;
-  const winEnd = latestT;
+  // Continuous 60 FPS wall-clock scrolling in live mode!
+  const winEnd = (HM.mode !== 'ecn' && !d.market_closed_hist) ? Math.max(now, latestT) : latestT;
+  const winStart = winEnd - HM.winSec * 1000;
   const winSpanMs = Math.max(1000, winEnd - winStart);
   const srcAll = (HM.winSec >= 600 && coarseSl.length > fineSl.length * 0.5 && coarseSl[0].t < fineSl[0].t) ? coarseSl : fineSl;
   let slices = srcAll.filter((s) => s.t >= winStart - 15000);
   if (!slices.length) slices = [fineSl[fineSl.length - 1]];
 
-  // Right-side columns layout (Price | BOOK | PULL/STK | SVP)
+  // Right-side columns layout (PRICE | BOOK | PULL/STK | SVP)
   const axisW = 70;
-  const bookW = 76;
-  const psW = HM.showPullStack ? 60 : 0;
-  const svpW = HM.showSvp ? 68 : 0;
+  const bookW = 78;
+  const psW = HM.showPullStack ? 62 : 0;
+  const svpW = HM.showSvp ? 70 : 0;
   const rightTotal = axisW + bookW + psW + svpW;
   const plotW = Math.max(160, cw - rightTotal);
   const padT = 18;
   const padB = 20;
-  const cvdH = HM.showCvd ? 76 : 0;
+  const cvdH = HM.showCvd ? 78 : 0;
   const cvdGap = HM.showCvd ? 6 : 0;
   const plotH = Math.max(160, ch - padT - padB - cvdH - cvdGap);
   const cvdTop = padT + plotH + cvdGap;
 
-  // Exact Bookmap split: 82% historical timeline | 18% live resting book strip
+  // Bookmap split: 82% historical scrolling timeline | 18% live resting book strip
   const liveDivX = Math.floor(plotW * 0.82);
   const xOfT = (tMs) => ((tMs - winStart) / winSpanMs) * liveDivX;
 
   const liveB = (d.live_book && d.live_book.bids) || [];
   const liveA = (d.live_book && d.live_book.asks) || [];
+  const curMid = d.mid || slices[slices.length - 1].m || 100;
+  const step = d.step || _hmDefaultStep(HM.sym, curMid);
 
-  // Auto-fit price range to active price + near L2 walls (keeps Bookmap centered on price!)
+  // Tight Bookmap Auto-Y zoom (centers cleanly on price + inner walls, NEVER flattens into 400pt ruler!)
   if (HM.yAuto || !(HM.yHi > HM.yLo)) {
     let lo = Infinity, hi = -Infinity;
     slices.forEach((s) => {
       if (s.bb > 0 && s.bb < lo) lo = s.bb;
       if (s.ba > 0 && s.ba > hi) hi = s.ba;
     });
-    if (d.price_hist && d.price_hist.length && slices.length < 25) {
+    if (d.price_hist && d.price_hist.length && slices.length < 15) {
       d.price_hist.forEach((r) => {
         if (r[0] >= winStart && r[1] > 0) {
           if (r[1] < lo) lo = r[1];
@@ -12196,35 +12697,31 @@ function renderLiqHeatmap() {
         }
       });
     }
-    if (!(hi > lo)) {
-      const m = d.mid || 100;
-      lo = m * 0.9985; hi = m * 1.0015;
+    if (!(hi > lo)) { lo = curMid * 0.9992; hi = curMid * 1.0008; }
+    const rawRange = Math.max(0, hi - lo);
+    const minSpan = Math.max(step * 24, curMid * 0.0012);
+    const maxSpan = Math.max(minSpan * 1.4, curMid * 0.0032);
+    const span = Math.min(maxSpan, Math.max(minSpan, rawRange * 1.85));
+    let center = (lo + hi) * 0.5;
+    if (Math.abs(curMid - center) > span * 0.30) center = curMid;
+    const tLo = center - span * 0.5;
+    const tHi = center + span * 0.5;
+    if (HM.ySnap || !(HM.yHi > HM.yLo)) {
+      HM.yLo = tLo; HM.yHi = tHi; HM.ySnap = false;
+    } else {
+      HM.yLo += (tLo - HM.yLo) * 0.18;
+      HM.yHi += (tHi - HM.yHi) * 0.18;
     }
-    const mid = (lo + hi) * 0.5;
-    const minSpan = Math.max(hi - lo, mid * 0.0016, (d.step || 0.01) * 18);
-    // Expand moderately to reveal real inner+outer resting walls
-    let wLo = lo - minSpan * 0.65;
-    let wHi = hi + minSpan * 0.65;
-    const maxAllowed = mid * 0.0075;
-    if (liveB.length) {
-      const nearB = liveB.filter((r) => mid - r[0] <= maxAllowed);
-      if (nearB.length) wLo = Math.min(wLo, nearB[nearB.length - 1][0] - (d.step || 0.01) * 2);
-    }
-    if (liveA.length) {
-      const nearA = liveA.filter((r) => r[0] - mid <= maxAllowed);
-      if (nearA.length) wHi = Math.max(wHi, nearA[nearA.length - 1][0] + (d.step || 0.01) * 2);
-    }
-    HM.yLo = wLo;
-    HM.yHi = wHi;
     HM.yAuto = true;
   }
   const yLo = HM.yLo, yHi = HM.yHi, ySpan = Math.max(yHi - yLo, 1e-6);
   const yOfP = (p) => padT + (1 - (p - yLo) / ySpan) * plotH;
   const pOfY = (y) => yHi - ((y - padT) / plotH) * ySpan;
 
-  // Gather visible resting order sizes for Bookmap percentile noise-floor (CUT) + wall gain (GAIN)
+  // Adaptive Bookmap thermal intensity scaling (CUT noise floor + GAIN contrast)
   const visQs = [];
-  for (let i = 0; i < slices.length; i++) {
+  const sampleStep = slices.length > 140 ? Math.ceil(slices.length / 120) : 1;
+  for (let i = 0; i < slices.length; i += sampleStep) {
     const s = slices[i];
     for (let k = 0; k < s.b.length; k++) if (s.b[k][0] >= yLo && s.b[k][0] <= yHi && s.b[k][1] > 0) visQs.push(s.b[k][1]);
     for (let k = 0; k < s.a.length; k++) if (s.a[k][0] >= yLo && s.a[k][0] <= yHi && s.a[k][1] > 0) visQs.push(s.a[k][1]);
@@ -12233,23 +12730,23 @@ function renderLiqHeatmap() {
   liveA.forEach(([p, q]) => { if (p >= yLo && p <= yHi && q > 0) visQs.push(q); });
   visQs.sort((a, b) => a - b);
   const maxQ = visQs.length ? visQs[visQs.length - 1] : 1;
-  const p99Q = visQs.length ? visQs[Math.floor(visQs.length * 0.99)] : maxQ;
+  const p98Q = visQs.length ? visQs[Math.floor(visQs.length * 0.985)] : maxQ;
   const lowCut = visQs.length ? visQs[Math.floor(visQs.length * Math.min(0.85, HM.cut))] : 0;
-  const hiCut = Math.max(lowCut * 1.1 + 1e-9, (p99Q / Math.max(0.35, HM.contrast)));
+  const hiCut = Math.max(lowCut * 1.15 + 1e-9, p98Q / Math.max(0.35, HM.contrast));
   const _hmNorm = (q) => {
-    if (d.uniform_lots) return 0.24; // fixed-lot ECN quote hairline, never solid slab!
+    if (d.uniform_lots) return 0.24;
     if (q <= lowCut) return 0;
     const lin = Math.max(0, Math.min(1, (q - lowCut) / Math.max(hiCut - lowCut, 1e-9)));
-    return Math.pow(lin, 0.78);
+    return Math.pow(lin, 0.65);
   };
 
-  // Clip main heatmap plot area
+  // Clip main heatmap area
   ctx.save();
   ctx.beginPath();
   ctx.rect(0, padT, plotW, plotH);
   ctx.clip();
 
-  // Subtle horizontal price grid + vertical time grid
+  // Subtle price & time gridlines
   const stepP = _hmNiceStep(ySpan / 8);
   ctx.strokeStyle = 'rgba(148, 163, 184, 0.08)';
   ctx.lineWidth = 1;
@@ -12257,7 +12754,7 @@ function renderLiqHeatmap() {
     const yy = Math.round(yOfP(p)) + 0.5;
     ctx.beginPath(); ctx.moveTo(0, yy); ctx.lineTo(plotW, yy); ctx.stroke();
   }
-  const tGridStep = HM.winSec <= 120 ? 15000 : (HM.winSec <= 300 ? 60000 : 120000);
+  const tGridStep = HM.winSec <= 60 ? 10000 : (HM.winSec <= 120 ? 15000 : (HM.winSec <= 300 ? 30000 : 120000));
   ctx.setLineDash([2, 4]);
   for (let tm = Math.ceil(winStart / tGridStep) * tGridStep; tm < winEnd; tm += tGridStep) {
     const gx = Math.round(xOfT(tm)) + 0.5;
@@ -12267,24 +12764,27 @@ function renderLiqHeatmap() {
   }
   ctx.setLineDash([]);
 
-  // Thin crisp Bookmap horizontal wall thickness (NO bloated slabs, NO zebra stripes!)
+  // Crisp exact-tick Bookmap band thickness
   const bandH = d.uniform_lots
     ? 1.5
-    : Math.max(2.0, Math.min(5.5, (Math.max(d.step || 0.01, ySpan / 95) / ySpan) * plotH * 0.92));
+    : Math.max(2.2, Math.min(7.0, (Math.max(step, ySpan / 85) / ySpan) * plotH * 0.90));
 
-  // 1. Historical real recorded L2 liquidity trails (strictly from real observed snapshots!)
+  // 1. Historical scrolling L2 liquidity trails (column-coalesced for effortless 60 FPS!)
+  let prevDrawnX0 = -999;
   for (let i = 0; i < slices.length; i++) {
     const s = slices[i];
     const x0 = Math.max(0, Math.floor(xOfT(s.t)));
     const nextT = i + 1 < slices.length ? slices[i + 1].t : winEnd;
     const x1 = Math.min(liveDivX, Math.ceil(xOfT(nextT)));
-    const w = Math.max(1, x1 - x0);
     if (x1 <= 0 || x0 >= liveDivX) continue;
+    if (x1 - x0 <= 1 && x0 === prevDrawnX0 && i + 1 < slices.length) continue;
+    prevDrawnX0 = x0;
+    const w = Math.max(1, x1 - x0);
     for (let k = 0; k < s.b.length; k++) {
       const p = s.b[k][0], q = s.b[k][1];
       if (p < yLo || p > yHi) continue;
       const nrm = _hmNorm(q);
-      if (nrm < 0.05) continue;
+      if (nrm < 0.04) continue;
       ctx.fillStyle = d.uniform_lots ? 'rgba(56, 189, 248, 0.22)' : _hmColor(nrm);
       ctx.fillRect(x0, yOfP(p) - bandH * 0.5, w, bandH);
     }
@@ -12292,25 +12792,25 @@ function renderLiqHeatmap() {
       const p = s.a[k][0], q = s.a[k][1];
       if (p < yLo || p > yHi) continue;
       const nrm = _hmNorm(q);
-      if (nrm < 0.05) continue;
+      if (nrm < 0.04) continue;
       ctx.fillStyle = d.uniform_lots ? 'rgba(248, 113, 113, 0.22)' : _hmColor(nrm);
       ctx.fillRect(x0, yOfP(p) - bandH * 0.5, w, bandH);
     }
   }
 
-  // Carry latest real live book cleanly across the 18% right-hand live market strip
+  // Carry latest real live resting book across the 18% right-hand live market strip
   const liveStripW = Math.max(1, plotW - liveDivX);
-  const _drawLiveLevel = ([p, q], isBid) => {
+  const drawStripLvl = ([p, q], isBid) => {
     if (p < yLo || p > yHi || q <= 0) return;
     const nrm = _hmNorm(q);
-    if (nrm < 0.05) return;
-    ctx.fillStyle = d.uniform_lots ? (isBid ? 'rgba(56, 189, 248, 0.26)' : 'rgba(248, 113, 113, 0.26)') : _hmColor(nrm);
+    if (nrm < 0.04) return;
+    ctx.fillStyle = d.uniform_lots ? (isBid ? 'rgba(56, 189, 248, 0.28)' : 'rgba(248, 113, 113, 0.28)') : _hmColor(nrm);
     ctx.fillRect(liveDivX, yOfP(p) - bandH * 0.5, liveStripW, bandH);
   };
-  liveB.forEach((r) => _drawLiveLevel(r, true));
-  liveA.forEach((r) => _drawLiveLevel(r, false));
+  liveB.forEach((r) => drawStripLvl(r, true));
+  liveA.forEach((r) => drawStripLvl(r, false));
 
-  // If recorder just started (boot gap on left), show real 1m exchange price line (NO fake resting walls!)
+  // If recorder just started (boot gap on left), show real 1m exchange price line (NO fake walls!)
   if (d.price_hist && d.price_hist.length && slices[0].t > winStart + 10000) {
     const firstRecT = slices[0].t;
     ctx.save();
@@ -12321,8 +12821,7 @@ function renderLiqHeatmap() {
     let started = false;
     d.price_hist.forEach((r) => {
       if (r[0] < winStart - 60000 || r[0] > firstRecT) return;
-      const x = Math.max(0, xOfT(r[0]));
-      const y = yOfP(r[1]);
+      const x = Math.max(0, xOfT(r[0])), y = yOfP(r[1]);
       if (!started) { ctx.moveTo(x, y); started = true; } else ctx.lineTo(x, y);
     });
     if (started) {
@@ -12333,39 +12832,41 @@ function renderLiqHeatmap() {
   }
 
   // 2. Vertical dashed live-market divider (Bookmap 82%)
-  ctx.strokeStyle = 'rgba(255, 255, 255, 0.42)';
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.48)';
   ctx.lineWidth = 1;
   ctx.setLineDash([4, 4]);
   ctx.beginPath(); ctx.moveTo(liveDivX + 0.5, padT); ctx.lineTo(liveDivX + 0.5, padT + plotH); ctx.stroke();
   ctx.setLineDash([]);
 
-  // 3. Stepped Best Bid (green) & Best Offer (red) lines
+  // 3. Stepped Best Bid (green) & Best Ask (red) + faint spread shading
   if (HM.showBa) {
-    ctx.lineWidth = 1.1;
-    ctx.strokeStyle = 'rgba(34, 197, 94, 0.85)';
+    ctx.lineWidth = 1.15;
+    ctx.strokeStyle = 'rgba(34, 197, 94, 0.90)';
     ctx.beginPath();
     slices.forEach((s, i) => {
       const x = Math.max(0, xOfT(s.t)), y = yOfP(s.bb);
       if (i === 0) ctx.moveTo(x, y); else { ctx.lineTo(x, yOfP(slices[i - 1].bb)); ctx.lineTo(x, y); }
     });
+    ctx.lineTo(liveDivX, yOfP(slices[slices.length - 1].bb));
     ctx.lineTo(plotW, yOfP(d.best_bid || slices[slices.length - 1].bb));
     ctx.stroke();
 
-    ctx.strokeStyle = 'rgba(239, 68, 68, 0.85)';
+    ctx.strokeStyle = 'rgba(239, 68, 68, 0.90)';
     ctx.beginPath();
     slices.forEach((s, i) => {
       const x = Math.max(0, xOfT(s.t)), y = yOfP(s.ba);
       if (i === 0) ctx.moveTo(x, y); else { ctx.lineTo(x, yOfP(slices[i - 1].ba)); ctx.lineTo(x, y); }
     });
+    ctx.lineTo(liveDivX, yOfP(slices[slices.length - 1].ba));
     ctx.lineTo(plotW, yOfP(d.best_ask || slices[slices.length - 1].ba));
     ctx.stroke();
   }
 
-  // Optional magenta VWAP line
+  // Optional magenta VWAP
   if (HM.showVwap) {
     let vn = 0, vd = 0;
-    ctx.strokeStyle = 'rgba(217, 70, 239, 0.88)';
-    ctx.lineWidth = 1.25;
+    ctx.strokeStyle = 'rgba(217, 70, 239, 0.90)';
+    ctx.lineWidth = 1.3;
     ctx.beginPath();
     let vStarted = false;
     slices.forEach((s) => {
@@ -12378,72 +12879,91 @@ function renderLiqHeatmap() {
     ctx.stroke();
   }
 
-  // 4. Crisp spatially-clustered Bookmap 3D spherical Volume Dots (zero caterpillar!)
+  // 4. Bookmap 3D glossy split Buy/Sell spherical Volume Dots + SVP aggregation
   const svpRowMap = new Map();
   const rowPx = 12;
   const _binRow = (y) => Math.floor((y - padT) / rowPx) * rowPx + padT + rowPx * 0.5;
   const dotClusters = new Map();
+  const addPrint = (tm, px, q, isBuy) => {
+    if (!(q > 0) || !(px > 0) || tm < winStart - 1000) return;
+    const yy = yOfP(px);
+    if (yy >= padT && yy <= padT + plotH) {
+      const ry = _binRow(yy);
+      const sr = svpRowMap.get(ry) || [0, 0];
+      if (isBuy) sr[0] += q; else sr[1] += q;
+      svpRowMap.set(ry, sr);
+    }
+    if (!HM.showBubbles) return;
+    const xx = xOfT(tm);
+    if (xx < -12 || xx > liveDivX + 8) return;
+    const cxKey = `${Math.floor(xx / 13)}:${Math.floor(yy / 10)}`;
+    const cl = dotClusters.get(cxKey) || { b: 0, s: 0, pv: 0, q: 0, t: tm };
+    if (isBuy) cl.b += q; else cl.s += q;
+    cl.pv += px * q; cl.q += q; if (tm > cl.t) cl.t = tm;
+    dotClusters.set(cxKey, cl);
+  };
+  // Read directly from slices (live WS flushes every trade into s.tr in <150ms — zero Set GC at 60 FPS!)
   for (let i = 0; i < slices.length; i++) {
     const s = slices[i];
     const trs = s.tr || [];
-    const addPrint = (tm, px, q, isBuy) => {
-      if (!(q > 0) || !(px > 0)) return;
-      const yy = yOfP(px);
-      if (yy >= padT && yy <= padT + plotH) {
-        const ry = _binRow(yy);
-        const sr = svpRowMap.get(ry) || [0, 0];
-        if (isBuy) sr[0] += q; else sr[1] += q;
-        svpRowMap.set(ry, sr);
-      }
-      if (!HM.showBubbles) return;
-      const xx = xOfT(tm);
-      if (xx < -10 || xx > liveDivX + 6) return;
-      const cxKey = `${Math.floor(xx / 14)}:${Math.floor(yy / 10)}`;
-      const cl = dotClusters.get(cxKey) || { b: 0, s: 0, pv: 0, q: 0, t: tm };
-      if (isBuy) cl.b += q; else cl.s += q;
-      cl.pv += px * q; cl.q += q; if (tm > cl.t) cl.t = tm;
-      dotClusters.set(cxKey, cl);
-    };
     if (trs.length) {
-      for (let k = 0; k < trs.length; k++) addPrint(trs[k][0], Number(trs[k][1]), Number(trs[k][2]), Boolean(trs[k][3]));
+      for (let k = 0; k < trs.length; k++) {
+        addPrint(trs[k][0], Number(trs[k][1]), Number(trs[k][2]), Boolean(trs[k][3]));
+      }
     } else if (!d.uniform_lots && ((s.bv || 0) + (s.sv || 0)) > 0) {
       if (s.bv > 0) addPrint(s.t, s.m, s.bv, true);
       if (s.sv > 0) addPrint(s.t, s.m, s.sv, false);
     }
   }
+
   if (HM.showBubbles && dotClusters.size) {
-    const cArr = Array.from(dotClusters.values()).map((c) => ({ x: xOfT(c.t), p: c.pv / c.q, q: c.q, isBuy: c.b >= c.s }));
+    const cArr = Array.from(dotClusters.values()).map((c) => ({ x: xOfT(c.t), p: c.pv / c.q, q: c.q, b: c.b, s: c.s }));
     const qs = cArr.map((c) => c.q).sort((a, b) => a - b);
     const p96 = Math.max(qs[Math.floor(qs.length * 0.96)] || 1, 1e-6);
     cArr.sort((a, b) => a.q - b.q);
     cArr.forEach((c) => {
       const y = yOfP(c.p);
-      if (y < padT - 14 || y > padT + plotH + 14) return;
-      const r = Math.max(3.0, Math.min(15.5, 3.0 + Math.sqrt(Math.min(1.6, c.q / p96)) * 9.8));
-      const grad = ctx.createRadialGradient(c.x - r * 0.32, y - r * 0.32, r * 0.1, c.x, y, r);
-      if (c.isBuy) {
-        grad.addColorStop(0, 'rgba(134, 239, 172, 0.94)');
-        grad.addColorStop(0.55, 'rgba(22, 163, 74, 0.80)');
-        grad.addColorStop(1, 'rgba(6, 78, 59, 0.85)');
+      if (y < padT - 16 || y > padT + plotH + 16) return;
+      const r = Math.max(3.2, Math.min(16.0, 3.2 + Math.sqrt(Math.min(1.65, c.q / p96)) * 10.2));
+      const bRatio = c.b / Math.max(c.q, 1e-9);
+      const isMixed = bRatio > 0.14 && bRatio < 0.86 && r >= 5.2;
+      if (isMixed) {
+        // Real pie-split Bookmap 3D sphere (proportional aggressive buy vs sell!)
+        const splitAng = -Math.PI * 0.5 + bRatio * Math.PI * 2;
+        ctx.beginPath(); ctx.moveTo(c.x, y); ctx.arc(c.x, y, r, -Math.PI * 0.5, splitAng); ctx.closePath();
+        ctx.fillStyle = 'rgba(22, 163, 74, 0.86)'; ctx.fill();
+        ctx.beginPath(); ctx.moveTo(c.x, y); ctx.arc(c.x, y, r, splitAng, Math.PI * 1.5); ctx.closePath();
+        ctx.fillStyle = 'rgba(220, 38, 38, 0.86)'; ctx.fill();
+        // Glossy specular overlay
+        const sg = ctx.createRadialGradient(c.x - r * 0.34, y - r * 0.34, r * 0.05, c.x, y, r);
+        sg.addColorStop(0, 'rgba(255,255,255,0.42)');
+        sg.addColorStop(0.55, 'rgba(255,255,255,0.03)');
+        sg.addColorStop(1, 'rgba(0,0,0,0.42)');
+        ctx.beginPath(); ctx.arc(c.x, y, r, 0, Math.PI * 2); ctx.fillStyle = sg; ctx.fill();
       } else {
-        grad.addColorStop(0, 'rgba(252, 165, 165, 0.94)');
-        grad.addColorStop(0.55, 'rgba(220, 38, 38, 0.80)');
-        grad.addColorStop(1, 'rgba(127, 29, 29, 0.85)');
+        const isBuy = c.b >= c.s;
+        const grad = ctx.createRadialGradient(c.x - r * 0.32, y - r * 0.32, r * 0.08, c.x, y, r);
+        if (isBuy) {
+          grad.addColorStop(0, 'rgba(134, 239, 172, 0.96)');
+          grad.addColorStop(0.52, 'rgba(22, 163, 74, 0.82)');
+          grad.addColorStop(1, 'rgba(6, 78, 59, 0.88)');
+        } else {
+          grad.addColorStop(0, 'rgba(252, 165, 165, 0.96)');
+          grad.addColorStop(0.52, 'rgba(220, 38, 38, 0.82)');
+          grad.addColorStop(1, 'rgba(127, 29, 29, 0.88)');
+        }
+        ctx.beginPath(); ctx.arc(c.x, y, r, 0, Math.PI * 2); ctx.fillStyle = grad; ctx.fill();
       }
-      ctx.beginPath();
-      ctx.arc(c.x, y, r, 0, Math.PI * 2);
-      ctx.fillStyle = grad;
-      ctx.fill();
-      ctx.lineWidth = 0.7;
-      ctx.strokeStyle = c.isBuy ? '#bbf7d0' : '#fecaca';
+      ctx.lineWidth = 0.75;
+      ctx.strokeStyle = c.b >= c.s ? 'rgba(187, 247, 208, 0.88)' : 'rgba(254, 202, 202, 0.88)';
       ctx.stroke();
-      if (r >= 8.5) {
+      if (r >= 7.8) {
         ctx.font = '700 8px JetBrains Mono, monospace';
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
         ctx.lineJoin = 'round';
-        ctx.lineWidth = 2.1;
-        ctx.strokeStyle = c.isBuy ? 'rgba(6, 78, 59, 0.92)' : 'rgba(127, 29, 29, 0.92)';
+        ctx.lineWidth = 2.2;
+        ctx.strokeStyle = 'rgba(5, 9, 17, 0.92)';
         ctx.strokeText(_fmtVolShort(c.q), c.x, y + 0.5);
         ctx.fillStyle = '#ffffff';
         ctx.fillText(_fmtVolShort(c.q), c.x, y + 0.5);
@@ -12451,21 +12971,46 @@ function renderLiqHeatmap() {
     });
   }
 
-  // Crisp white Last Price line ON TOP + horizontal dashed live extension
+  // Crisp white Last Price line ON TOP + live dashed extension to price axis
   ctx.strokeStyle = '#ffffff';
-  ctx.lineWidth = 1.4;
+  ctx.lineWidth = 1.45;
   ctx.beginPath();
   slices.forEach((s, i) => {
     const x = Math.max(0, xOfT(s.t)), y = yOfP(s.m);
     if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
   });
+  ctx.lineTo(liveDivX, yOfP(curMid));
   ctx.stroke();
-  const lastY = yOfP(d.mid || slices[slices.length - 1].m);
-  ctx.strokeStyle = 'rgba(255, 255, 255, 0.75)';
+  const lastY = yOfP(curMid);
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.78)';
   ctx.lineWidth = 1;
   ctx.setLineDash([3, 3]);
-  ctx.beginPath(); ctx.moveTo(Math.max(0, xOfT(slices[slices.length - 1].t)), lastY); ctx.lineTo(plotW, lastY); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(liveDivX, lastY); ctx.lineTo(plotW, lastY); ctx.stroke();
   ctx.setLineDash([]);
+
+  // Bottom-right circular IMBAL radial gauge dial (Chartyflow / Bookmap style!)
+  const bookImb = Number((d.gauges || {}).book_pct || 0);
+  if (plotW > 260 && plotH > 200) {
+    const gx = plotW - 36, gy = padT + plotH - 36, gr = 24;
+    ctx.beginPath(); ctx.arc(gx, gy, gr + 3, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(5, 9, 17, 0.80)'; ctx.fill();
+    ctx.strokeStyle = 'rgba(30, 41, 59, 0.9)'; ctx.lineWidth = 1; ctx.stroke();
+    ctx.beginPath(); ctx.arc(gx, gy, gr - 2, -Math.PI * 0.5, Math.PI * 1.5);
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.16)'; ctx.lineWidth = 4; ctx.stroke();
+    const frac = Math.min(1, Math.abs(bookImb) / 100);
+    const startA = -Math.PI * 0.5;
+    const endA = bookImb >= 0 ? startA + frac * Math.PI * 2 : startA - frac * Math.PI * 2;
+    ctx.beginPath(); ctx.arc(gx, gy, gr - 2, startA, endA, bookImb < 0);
+    ctx.strokeStyle = bookImb >= 0 ? '#22c55e' : '#ef4444'; ctx.lineWidth = 4; ctx.stroke();
+    ctx.font = '700 8px JetBrains Mono, monospace';
+    ctx.fillStyle = bookImb >= 0 ? '#34d399' : '#f87171';
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText(`${bookImb > 0 ? '+' : ''}${bookImb.toFixed(0)}%`, gx, gy - 2);
+    ctx.font = '600 6.5px JetBrains Mono, monospace';
+    ctx.fillStyle = '#94a3b8';
+    ctx.fillText('IMBAL', gx, gy + 7);
+    ctx.textBaseline = 'alphabetic';
+  }
   ctx.restore();
 
   // 5. Right-side columns header (PRICE | BOOK | PULL/STK | SVP)
@@ -12474,7 +13019,7 @@ function renderLiqHeatmap() {
   const xBook = cx; cx += bookW;
   const xPs = cx; cx += psW;
   const xSvp = cx;
-  ctx.fillStyle = '#09111d';
+  ctx.fillStyle = '#08101c';
   ctx.fillRect(plotW, 0, rightTotal, ch);
   ctx.strokeStyle = '#1b283b';
   ctx.lineWidth = 1;
@@ -12493,7 +13038,15 @@ function renderLiqHeatmap() {
   if (psW) ctx.fillText('PULL/STK', xPs + psW / 2, 12);
   if (svpW) ctx.fillText('SVP', xSvp + svpW / 2, 12);
 
-  // Price axis ticks
+  // Subtle horizontal grid ticks across right panel
+  ctx.strokeStyle = 'rgba(148, 163, 184, 0.06)';
+  for (let p = Math.ceil(yLo / stepP) * stepP; p <= yHi; p += stepP) {
+    const yy = Math.round(yOfP(p)) + 0.5;
+    if (yy < padT || yy > padT + plotH) continue;
+    ctx.beginPath(); ctx.moveTo(plotW, yy); ctx.lineTo(cw, yy); ctx.stroke();
+  }
+
+  // Price axis labels
   ctx.textAlign = 'right';
   ctx.fillStyle = '#94a3b8';
   ctx.font = '600 9.5px JetBrains Mono, monospace';
@@ -12508,7 +13061,7 @@ function renderLiqHeatmap() {
     ctx.fillStyle = '#ffffff';
     ctx.font = '700 9.5px JetBrains Mono, monospace';
     ctx.textAlign = 'center';
-    ctx.fillText(fmtP(d.mid), xAxis + axisW / 2, lastY + 3.2);
+    ctx.fillText(fmtP(curMid), xAxis + axisW / 2, lastY + 3.2);
   }
 
   // BOOK (COB) row-bucketed bars
@@ -12527,31 +13080,37 @@ function renderLiqHeatmap() {
   });
   const maxBookQ = Math.max(...bookAskRows.values(), ...bookBidRows.values(), 1e-6);
   const barH = rowPx - 2;
-  ctx.font = '700 8.5px JetBrains Mono, monospace';
+  ctx.font = '700 8.2px JetBrains Mono, monospace';
   ctx.textBaseline = 'middle';
-  bookAskRows.forEach((q, ry) => {
-    if ((bookBidRows.get(ry) || 0) > q) return;
-    const bw = Math.max(3, (q / maxBookQ) * (bookW - 6));
-    ctx.fillStyle = 'rgba(220, 38, 38, 0.80)';
-    ctx.fillRect(xBook + 2, ry - barH / 2, bw, barH);
-    ctx.fillStyle = '#f8fafc';
-    ctx.textAlign = 'left';
-    ctx.fillText(_fmtVolShort(q), xBook + 5, ry);
-  });
-  bookBidRows.forEach((q, ry) => {
-    if ((bookAskRows.get(ry) || 0) >= q) return;
-    const bw = Math.max(3, (q / maxBookQ) * (bookW - 6));
-    ctx.fillStyle = 'rgba(22, 163, 74, 0.80)';
-    ctx.fillRect(xBook + 2, ry - barH / 2, bw, barH);
-    ctx.fillStyle = '#f8fafc';
-    ctx.textAlign = 'left';
-    ctx.fillText(_fmtVolShort(q), xBook + 5, ry);
+  const allBookRows = new Set([...bookAskRows.keys(), ...bookBidRows.keys()]);
+  allBookRows.forEach((ry) => {
+    const aq = bookAskRows.get(ry) || 0, bq = bookBidRows.get(ry) || 0;
+    if (aq > 0 && bq > 0) {
+      const ha = Math.max(2, barH * 0.48);
+      ctx.fillStyle = 'rgba(220, 38, 38, 0.85)';
+      ctx.fillRect(xBook + 2, ry - ha, Math.max(3, (aq / maxBookQ) * (bookW - 6)), ha);
+      ctx.fillStyle = 'rgba(22, 163, 74, 0.85)';
+      ctx.fillRect(xBook + 2, ry, Math.max(3, (bq / maxBookQ) * (bookW - 6)), ha);
+      ctx.fillStyle = '#f8fafc'; ctx.textAlign = 'left';
+      ctx.fillText(_fmtVolShort(aq + bq), xBook + 5, ry);
+    } else if (aq > 0) {
+      ctx.fillStyle = 'rgba(220, 38, 38, 0.82)';
+      ctx.fillRect(xBook + 2, ry - barH / 2, Math.max(3, (aq / maxBookQ) * (bookW - 6)), barH);
+      ctx.fillStyle = '#f8fafc'; ctx.textAlign = 'left';
+      ctx.fillText(_fmtVolShort(aq), xBook + 5, ry);
+    } else if (bq > 0) {
+      ctx.fillStyle = 'rgba(22, 163, 74, 0.82)';
+      ctx.fillRect(xBook + 2, ry - barH / 2, Math.max(3, (bq / maxBookQ) * (bookW - 6)), barH);
+      ctx.fillStyle = '#f8fafc'; ctx.textAlign = 'left';
+      ctx.fillText(_fmtVolShort(bq), xBook + 5, ry);
+    }
   });
 
-  // PULL / STACK row-bucketed delta bars (live book vs ~15-30s ago)
-  if (psW && Array.isArray(d.pull_stack) && d.pull_stack.length) {
+  // PULL / STACK delta bars (real live client-side 15s diff or server fallback)
+  const psSrc = HM.pullStackLive.length ? HM.pullStackLive : (d.pull_stack || []);
+  if (psW && Array.isArray(psSrc) && psSrc.length) {
     const psRows = new Map();
-    d.pull_stack.forEach((r) => {
+    psSrc.forEach((r) => {
       const yy = yOfP(r.p);
       if (yy < padT || yy > padT + plotH) return;
       const ry = _binRow(yy);
@@ -12561,42 +13120,47 @@ function renderLiqHeatmap() {
     const midPsX = xPs + psW / 2;
     ctx.strokeStyle = 'rgba(148, 163, 184, 0.25)';
     ctx.beginPath(); ctx.moveTo(midPsX, padT); ctx.lineTo(midPsX, padT + plotH); ctx.stroke();
-    ctx.font = '700 7.6px JetBrains Mono, monospace';
+    ctx.font = '700 7.4px JetBrains Mono, monospace';
     psRows.forEach((dq, ry) => {
       if (Math.abs(dq) < 0.01) return;
       const bw = Math.max(2, (Math.abs(dq) / maxPs) * (psW / 2 - 4));
       if (dq >= 0) {
-        ctx.fillStyle = 'rgba(16, 185, 129, 0.78)';
+        ctx.fillStyle = 'rgba(16, 185, 129, 0.80)';
         ctx.fillRect(midPsX, ry - 4, bw, 8);
-        ctx.fillStyle = '#a7f3d0';
-        ctx.textAlign = 'left';
+        ctx.fillStyle = '#a7f3d0'; ctx.textAlign = 'left';
         ctx.fillText(`+${_fmtVolShort(dq)}`, midPsX + 2, ry);
       } else {
-        ctx.fillStyle = 'rgba(239, 68, 68, 0.78)';
+        ctx.fillStyle = 'rgba(239, 68, 68, 0.80)';
         ctx.fillRect(midPsX - bw, ry - 4, bw, 8);
-        ctx.fillStyle = '#fecaca';
-        ctx.textAlign = 'right';
+        ctx.fillStyle = '#fecaca'; ctx.textAlign = 'right';
         ctx.fillText(`-${_fmtVolShort(Math.abs(dq))}`, midPsX - 2, ry);
       }
     });
   }
 
-  // SVP column computed strictly from visible real trades (p95-scaled so outliers never crush bars!)
+  // SVP column computed strictly from visible real trades (gold POC border!)
   if (svpW && svpRowMap.size) {
-    const tots = Array.from(svpRowMap.values(), (v) => v[0] + v[1]).sort((a, b) => a - b);
+    const entries = Array.from(svpRowMap.entries());
+    const tots = entries.map(([, v]) => v[0] + v[1]).sort((a, b) => a - b);
     const svpScale = Math.max(tots[Math.floor(tots.length * 0.95)] || tots[tots.length - 1] || 1, 1e-6);
+    let pocRy = -1, pocTot = 0;
+    entries.forEach(([ry, v]) => { const t = v[0] + v[1]; if (t > pocTot) { pocTot = t; pocRy = ry; } });
     ctx.font = '600 7.4px JetBrains Mono, monospace';
-    svpRowMap.forEach(([bv, sv], ry) => {
+    entries.forEach(([ry, [bv, sv]]) => {
       const tot = bv + sv;
       if (tot <= 0) return;
-      const wTot = Math.max(2, Math.min(1, tot / svpScale) * (svpW - 6));
+      const wTot = Math.max(3, Math.min(1, tot / svpScale) * (svpW - 6));
       const wB = wTot * (bv / tot);
-      ctx.fillStyle = 'rgba(16, 185, 129, 0.78)';
+      ctx.fillStyle = 'rgba(16, 185, 129, 0.80)';
       ctx.fillRect(xSvp + 2, ry - 4, wB, 8);
-      ctx.fillStyle = 'rgba(239, 68, 68, 0.78)';
+      ctx.fillStyle = 'rgba(239, 68, 68, 0.80)';
       ctx.fillRect(xSvp + 2 + wB, ry - 4, Math.max(0, wTot - wB), 8);
-      if (tot >= svpScale * 0.45) {
-        ctx.fillStyle = '#e2e8f0';
+      if (ry === pocRy) {
+        ctx.strokeStyle = 'rgba(250, 204, 21, 0.90)'; ctx.lineWidth = 1;
+        ctx.strokeRect(xSvp + 1.5, ry - 4.5, wTot + 1, 9);
+      }
+      if (tot >= svpScale * 0.40 || ry === pocRy) {
+        ctx.fillStyle = ry === pocRy ? '#fef08a' : '#e2e8f0';
         ctx.textAlign = 'left';
         ctx.fillText(_fmtVolShort(tot), xSvp + 4, ry);
       }
@@ -12604,9 +13168,9 @@ function renderLiqHeatmap() {
   }
   ctx.textBaseline = 'alphabetic';
 
-  // 6. Bottom thin Volume bars + green/red CVD line (Bookmap Video 1 style!)
+  // 6. Bottom scrolling Volume bars + green/red CVD line
   if (HM.showCvd && cvdH > 24) {
-    ctx.fillStyle = '#050a12';
+    ctx.fillStyle = '#040810';
     ctx.fillRect(0, cvdTop, plotW, cvdH);
     ctx.strokeStyle = '#1b283b';
     ctx.beginPath(); ctx.moveTo(0, cvdTop + 0.5); ctx.lineTo(plotW, cvdTop + 0.5); ctx.stroke();
@@ -12630,38 +13194,44 @@ function renderLiqHeatmap() {
     }
     const cSpan = Math.max(cHi - cLo, 1e-6);
     const bw = Math.max(2, Math.min(6, (liveDivX / nBins) - 1));
+    const cvdTopPad = 18, cvdBotPad = 6, cvdPlotH = Math.max(20, cvdH - cvdTopPad - cvdBotPad);
     for (let i = 0; i < nBins; i++) {
       if (volBins[i] <= 0) continue;
       const bx = (i + 0.5) * (liveDivX / nBins) - bw * 0.5;
-      const bh = (volBins[i] / maxBar) * (cvdH - 18);
-      ctx.fillStyle = dlBins[i] >= 0 ? 'rgba(34, 197, 94, 0.50)' : 'rgba(239, 68, 68, 0.50)';
+      const bh = (volBins[i] / maxBar) * (cvdPlotH - 2);
+      ctx.fillStyle = dlBins[i] >= 0 ? 'rgba(34, 197, 94, 0.55)' : 'rgba(239, 68, 68, 0.55)';
       ctx.fillRect(bx, cvdTop + cvdH - bh - 2, bw, bh);
     }
-    // Zero dashed baseline
     if (cLo < 0 && cHi > 0) {
-      const y0 = cvdTop + 10 + (1 - (0 - cLo) / cSpan) * (cvdH - 20);
-      ctx.strokeStyle = 'rgba(148, 163, 184, 0.28)';
+      const y0 = cvdTop + cvdTopPad + (1 - (0 - cLo) / cSpan) * cvdPlotH;
+      ctx.strokeStyle = 'rgba(148, 163, 184, 0.30)';
       ctx.setLineDash([3, 3]);
       ctx.beginPath(); ctx.moveTo(0, y0); ctx.lineTo(liveDivX, y0); ctx.stroke();
       ctx.setLineDash([]);
     }
-    // CVD line colored green when >= 0, red when < 0
-    ctx.lineWidth = 1.5;
+    ctx.lineWidth = 1.6;
     for (let i = 1; i < nBins; i++) {
       const x0 = (i - 0.5) * (liveDivX / nBins);
       const x1 = (i + 0.5) * (liveDivX / nBins);
-      const y0 = cvdTop + 10 + (1 - (cumArr[i - 1] - cLo) / cSpan) * (cvdH - 20);
-      const y1 = cvdTop + 10 + (1 - (cumArr[i] - cLo) / cSpan) * (cvdH - 20);
+      const y0 = cvdTop + cvdTopPad + (1 - (cumArr[i - 1] - cLo) / cSpan) * cvdPlotH;
+      const y1 = cvdTop + cvdTopPad + (1 - (cumArr[i] - cLo) / cSpan) * cvdPlotH;
       ctx.strokeStyle = cumArr[i] >= 0 ? '#22c55e' : '#ef4444';
       ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1); ctx.stroke();
     }
+    const cvdLbl = `CVD ${cum >= 0 ? '+' : ''}${_fmtVolShort(cum)}`;
     ctx.font = '700 8.5px JetBrains Mono, monospace';
+    const cvdTw = ctx.measureText(cvdLbl).width;
+    ctx.fillStyle = 'rgba(4, 8, 16, 0.90)';
+    ctx.fillRect(5, cvdTop + 2, cvdTw + 8, 13);
+    ctx.strokeStyle = cum >= 0 ? 'rgba(52, 211, 153, 0.45)' : 'rgba(248, 113, 113, 0.45)';
+    ctx.lineWidth = 0.8;
+    ctx.strokeRect(5.5, cvdTop + 2.5, cvdTw + 7, 12);
     ctx.fillStyle = cum >= 0 ? '#34d399' : '#f87171';
     ctx.textAlign = 'left';
-    ctx.fillText(`CVD ${cum >= 0 ? '+' : ''}${_fmtVolShort(cum)}`, 8, cvdTop + 12);
+    ctx.fillText(cvdLbl, 9, cvdTop + 11.5);
   }
 
-  // Honest wall-clock time axis along bottom edge
+  // Honest wall-clock time axis
   ctx.font = '600 9px JetBrains Mono, monospace';
   ctx.fillStyle = '#64748b';
   ctx.textAlign = 'center';
@@ -12673,7 +13243,7 @@ function renderLiqHeatmap() {
 
   HM._geom = { plotW, plotH, padT, liveDivX, winStart, winSpanMs, slices, yLo, yHi, yOfP, pOfY, xOfT };
 
-  // Interactive crosshair + Bookmap data tooltip
+  // Interactive crosshair + Bookmap tooltip
   const tip = document.getElementById('hmTip');
   if (HM.hoverX >= 0 && HM.hoverX < plotW && HM.hoverY >= padT && HM.hoverY <= padT + plotH) {
     ctx.strokeStyle = 'rgba(226, 232, 240, 0.35)';
@@ -12687,24 +13257,22 @@ function renderLiqHeatmap() {
     if (tip) {
       const hp = pOfY(HM.hoverY);
       const tHover = HM.hoverX >= liveDivX ? winEnd : winStart + (HM.hoverX / liveDivX) * winSpanMs;
-      let sl = slices[slices.length - 1];
-      let bestDt = 1e15;
+      let sl = slices[slices.length - 1], bestDt = 1e15;
       for (let i = 0; i < slices.length; i++) {
         const dt = Math.abs(slices[i].t - tHover);
         if (dt < bestDt) { bestDt = dt; sl = slices[i]; }
       }
-      const tol = Math.max(d.step || 0.01, ySpan / 40);
+      const tol = Math.max(step, ySpan / 40);
       const bSrc = HM.hoverX >= liveDivX ? liveB : sl.b;
       const aSrc = HM.hoverX >= liveDivX ? liveA : sl.a;
       const nearB = bSrc.find((r) => Math.abs(r[0] - hp) <= tol);
       const nearA = aSrc.find((r) => Math.abs(r[0] - hp) <= tol);
       const tStr = new Date(HM.hoverX >= liveDivX ? winEnd : sl.t).toLocaleTimeString('en-GB', { timeZone: 'Asia/Ho_Chi_Minh', hour12: false });
-      const lines = [
+      tip.innerHTML = [
         `<b>${tStr} VN</b> · Price ${fmtP(hp)}`,
         `Resting: ${nearB ? `<span style="color:#34d399">BID ${_fmtVolShort(nearB[1])}</span>` : ''}${nearB && nearA ? ' · ' : ''}${nearA ? `<span style="color:#f87171">ASK ${_fmtVolShort(nearA[1])}</span>` : ''}${!nearB && !nearA ? '—' : ''}`,
         `Slice Flow: <span style="color:#34d399">B ${_fmtVolShort(sl.bv)}</span> / <span style="color:#f87171">S ${_fmtVolShort(sl.sv)}</span>`,
-      ];
-      tip.innerHTML = lines.join('<br/>');
+      ].join('<br/>');
       tip.style.display = 'block';
       tip.style.left = `${Math.min(cw - 210, Math.max(8, HM.hoverX + 14))}px`;
       tip.style.top = `${Math.min(ch - 70, Math.max(8, HM.hoverY - 26))}px`;
@@ -12716,20 +13284,38 @@ function renderLiqHeatmap() {
   if (hud) {
     const recS = d.recorded_span_sec || 0;
     const effTag = d.mode_effective === 'hl' ? 'HIP-3 PERP L2' : (d.mode_effective === 'binance' ? 'BINANCE 1000-LVL' : (d.mode_effective === 'ctrader' ? 'CTRADER LP L2' : 'CBOE / ECN'));
+    const wsTag = HM.wsLive ? ` · WS ${HM.wsRate.toFixed(1)}/s` : '';
     const lotWarn = d.uniform_lots ? ' · Fixed-lot ECN quotes (switch to BOOKMAP L2 for full depth)' : '';
     const warmTxt = (!d.uniform_lots && recS < HM.winSec * 0.85) ? ` · Live L2 buffer ${_hmFmtSpan(recS)}/${_hmFmtSpan(HM.winSec)} (recording…)` : '';
-    hud.textContent = `${d.symbol} · ${effTag}${warmTxt}${lotWarn} · VWAP ${fmtP((d.gauges || {}).vwap || d.mid)}`;
+    hud.textContent = `${d.symbol} · ${effTag}${wsTag}${warmTxt}${lotWarn} · VWAP ${fmtP((d.gauges || {}).vwap || curMid)}`;
   }
 }
 
-function _hmNiceStep(raw) {
-  if (!(raw > 0)) return 1;
-  const pow = Math.pow(10, Math.floor(Math.log10(raw)));
-  const n = raw / pow;
-  if (n <= 1.5) return pow;
-  if (n <= 3.5) return 2.5 * pow;
-  if (n <= 7.5) return 5 * pow;
-  return 10 * pow;
+function _startHmLoop() {
+  if (HM.loopId) return;
+  const tick = (ts) => {
+    HM.loopId = requestAnimationFrame(tick);
+    if (PAUSED || document.hidden) return;
+    if (!HM.full && VISIBLE_PANELS.size > 0 && !VISIBLE_PANELS.has('liq-heatmap')) return;
+    const now = Date.now();
+    // 1.0s flat keep-alive slice during quiet Hyperliquid pauses so trails keep gliding smoothly
+    if (HM.wsLive && HM.latestBids.length && HM.latestAsks.length && now - HM.lastSlicePushMs >= 1000) {
+      _hmPushLiveSlice(HM.latestBids, HM.latestAsks, HM.latestBids[0][0], HM.latestAsks[0][0], true);
+    }
+    HM.fpsFrames++;
+    if (!HM.fpsLastT) HM.fpsLastT = ts;
+    else if (ts - HM.fpsLastT >= 500) {
+      HM.fps = Math.round((HM.fpsFrames * 1000) / (ts - HM.fpsLastT));
+      HM.fpsFrames = 0;
+      HM.fpsLastT = ts;
+    }
+    renderLiqHeatmap();
+    if (HM.data && now - HM.lastUiT >= 180) {
+      HM.lastUiT = now;
+      _hmUpdateGaugesAndMeta(HM.data);
+    }
+  };
+  HM.loopId = requestAnimationFrame(tick);
 }
 
 (() => {
@@ -12739,27 +13325,20 @@ function _hmNiceStep(raw) {
   document.getElementById('hmModeHl')?.addEventListener('click', () => loadLiqHeatmap(HM.sym || SC.sym, 'ecn'));
   document.querySelectorAll('[data-hmwin]').forEach((b) => {
     b.addEventListener('click', () => {
-      HM.winSec = Number(b.dataset.hmwin) || 300;
+      HM.winSec = Number(b.dataset.hmwin) || 120;
       document.querySelectorAll('[data-hmwin]').forEach((x) => x.classList.toggle('active', x === b));
       HM.yAuto = true;
-      scheduleLiqHeatmap();
+      HM.ySnap = true;
     });
   });
-  document.getElementById('hmCut')?.addEventListener('input', (e) => {
-    HM.cut = Number(e.target.value) || 0;
-    scheduleLiqHeatmap();
-  });
-  document.getElementById('hmContrast')?.addEventListener('input', (e) => {
-    HM.contrast = Number(e.target.value) || 1.2;
-    scheduleLiqHeatmap();
-  });
+  document.getElementById('hmCut')?.addEventListener('input', (e) => { HM.cut = Number(e.target.value) || 0; });
+  document.getElementById('hmContrast')?.addEventListener('input', (e) => { HM.contrast = Number(e.target.value) || 1.4; });
   const bindT = (id, key, cls) => {
     const el = document.getElementById(id);
     if (!el) return;
     el.addEventListener('click', () => {
       HM[key] = !HM[key];
       el.className = HM[key] ? `hm-btn ${cls}` : 'hm-btn';
-      scheduleLiqHeatmap();
     });
   };
   bindT('hmBubBtn', 'showBubbles', 'active-green');
@@ -12771,14 +13350,14 @@ function _hmNiceStep(raw) {
   document.getElementById('hmZoomIn')?.addEventListener('click', () => {
     if (!(HM.yHi > HM.yLo)) return;
     const mid = (HM.yLo + HM.yHi) * 0.5, h = (HM.yHi - HM.yLo) * 0.4;
-    HM.yAuto = false; HM.yLo = mid - h; HM.yHi = mid + h; scheduleLiqHeatmap();
+    HM.yAuto = false; HM.yLo = mid - h; HM.yHi = mid + h;
   });
   document.getElementById('hmZoomOut')?.addEventListener('click', () => {
     if (!(HM.yHi > HM.yLo)) return;
     const mid = (HM.yLo + HM.yHi) * 0.5, h = (HM.yHi - HM.yLo) * 0.65;
-    HM.yAuto = false; HM.yLo = mid - h; HM.yHi = mid + h; scheduleLiqHeatmap();
+    HM.yAuto = false; HM.yLo = mid - h; HM.yHi = mid + h;
   });
-  document.getElementById('hmFitBtn')?.addEventListener('click', () => { HM.yAuto = true; scheduleLiqHeatmap(); });
+  document.getElementById('hmFitBtn')?.addEventListener('click', () => { HM.yAuto = true; HM.ySnap = true; });
   document.getElementById('hmFullBtn')?.addEventListener('click', () => {
     HM.full = !HM.full;
     if (HM.full && SC.full) {
@@ -12806,32 +13385,34 @@ function _hmNiceStep(raw) {
       HM.yLo = HM.drag.startLo + dp;
       HM.yHi = HM.drag.startHi + dp;
     }
-    scheduleLiqHeatmap();
   });
-  cv.addEventListener('mouseleave', () => { HM.hoverX = -1; HM.hoverY = -1; HM.drag = null; scheduleLiqHeatmap(); });
+  cv.addEventListener('mouseleave', () => { HM.hoverX = -1; HM.hoverY = -1; HM.drag = null; });
   cv.addEventListener('mousedown', (e) => {
     const r = cv.getBoundingClientRect();
     HM.drag = { startY: e.clientY - r.top, startLo: HM.yLo, startHi: HM.yHi };
   });
   window.addEventListener('mouseup', () => { HM.drag = null; });
-  cv.addEventListener('dblclick', () => { HM.yAuto = true; scheduleLiqHeatmap(); });
+  cv.addEventListener('dblclick', () => { HM.yAuto = true; HM.ySnap = true; });
   cv.addEventListener('wheel', (e) => {
     if (!(HM.yHi > HM.yLo)) return;
     e.preventDefault();
     const f = e.deltaY > 0 ? 1.15 : 0.87;
     const mid = (HM.yLo + HM.yHi) * 0.5, h = (HM.yHi - HM.yLo) * 0.5 * f;
     HM.yAuto = false; HM.yLo = mid - h; HM.yHi = mid + h;
-    scheduleLiqHeatmap();
   }, { passive: false });
-  if ('ResizeObserver' in window && cv.parentElement) {
-    new ResizeObserver(() => { if (HM.full || VISIBLE_PANELS.has('liq-heatmap')) scheduleLiqHeatmap(); }).observe(cv.parentElement);
-  }
-  setTimeout(() => { if (SC.sym) loadLiqHeatmap(SC.sym, HM.mode); }, 1400);
+  _startHmLoop();
+  // Connect immediately (no 1.4s delay!)
+  setTimeout(() => { if (SC.sym) loadLiqHeatmap(SC.sym, HM.mode); }, 250);
+  // Fallback REST poll ONLY when direct WS isn't live or on ECN mode
   HM.timer = setInterval(() => {
     if (PAUSED || document.hidden || !HM.sym) return;
+    if (HM.wsLive && HM.mode !== 'ecn') return;
     if (!HM.full && VISIBLE_PANELS.size > 0 && !VISIBLE_PANELS.has('liq-heatmap')) return;
+    const now = Date.now();
+    if (HM.mode !== 'ecn' && now - HM.lastPollMs < 12000) return;
+    HM.lastPollMs = now;
     loadLiqHeatmap(HM.sym, HM.mode);
-  }, 3000);
+  }, 5000);
 })();
 </script>
 <div id="feedsModal" style="display:none;position:fixed;inset:0;z-index:9999;background:rgba(4,7,14,0.72);backdrop-filter:blur(4px);align-items:center;justify-content:center;">

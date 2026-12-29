@@ -245,6 +245,13 @@ TF_TO_TV_IV: dict[str, str] = {
 }
 WS_TRADES: dict[str, collections.deque] = {"BTC": collections.deque(maxlen=400), "ETH": collections.deque(maxlen=400)}
 WS_DEPTH_RAW: dict[str, dict] = {}
+OB_HEATMAP_MAX_LEN = 140 if IS_CLOUD else 240
+OB_HEATMAP_MAX_KEYS = 4 if IS_CLOUD else 8
+OB_HEATMAP_MIN_INTERVAL = 0.50 if IS_CLOUD else 0.25
+OB_HEATMAP_HIST: dict[str, collections.deque] = {}
+OB_HEATMAP_META: dict[str, dict] = {}
+OB_HEATMAP_SEED_LOCK = threading.Lock()
+BINANCE_DEEP_L2_CACHE: dict[str, tuple[float, list, list]] = {}
 TRADFI_QUOTES: dict[str, dict] = {}
 TRADFI_TAPE: dict[str, collections.deque] = collections.defaultdict(lambda: collections.deque(maxlen=300))
 TRADFI_TAPE_SEQ: dict[str, int] = collections.defaultdict(int)
@@ -1965,6 +1972,637 @@ def fetch_orderbook_walls(symbol: str) -> dict:
         "reason": f"No live L1/L2 bid-ask book for {sym_u} right now (cash index / closed session; full CME/TotalView L2 requires paid license).",
         "bids": [],
         "asks": [],
+    }
+
+
+def _ob_price_step(mid: float) -> float:
+    if mid >= 20000:
+        return 1.0
+    if mid >= 5000:
+        return 0.25
+    if mid >= 1000:
+        return 0.10
+    if mid >= 100:
+        return 0.05
+    if mid >= 10:
+        return 0.01
+    return 0.001
+
+
+def _ob_price_prec(step: float) -> int:
+    if step >= 1.0:
+        return 1
+    if step >= 0.1:
+        return 2
+    if step >= 0.01:
+        return 2
+    return 4
+
+
+def _record_ob_heatmap_slice(
+    hkey: str,
+    ts_ms: int,
+    mid: float,
+    best_bid: float,
+    best_ask: float,
+    bids_pairs: list,
+    asks_pairs: list,
+    buy_vol: float,
+    sell_vol: float,
+    trades_list: list,
+    source: str,
+    unit_mode: str,
+    force: bool = False,
+) -> dict | None:
+    if not (mid > 0 and best_bid > 0 and best_ask >= best_bid):
+        return None
+    now_s = float(ts_ms) / 1000.0
+    b_clean = [[round(float(p), 4), round(float(q), 3)] for p, q in bids_pairs[:25] if float(p) > 0 and float(q) > 0]
+    a_clean = [[round(float(p), 4), round(float(q), 3)] for p, q in asks_pairs[:25] if float(p) > 0 and float(q) > 0]
+    if not b_clean and not a_clean:
+        return None
+    tr_clean = []
+    for t_row in (trades_list or [])[:12]:
+        if len(t_row) >= 4:
+            tr_clean.append([int(t_row[0]), round(float(t_row[1]), 4), round(float(t_row[2]), 3), 1 if t_row[3] else 0])
+    sl = {
+        "t": int(ts_ms),
+        "m": round(float(mid), 4),
+        "bb": round(float(best_bid), 4),
+        "ba": round(float(best_ask), 4),
+        "b": b_clean,
+        "a": a_clean,
+        "bv": round(max(0.0, float(buy_vol)), 3),
+        "sv": round(max(0.0, float(sell_vol)), 3),
+        "tr": tr_clean,
+    }
+    with LOCK:
+        meta = OB_HEATMAP_META.get(hkey)
+        if not force and meta and (now_s - float(meta.get("last_s") or 0.0)) < OB_HEATMAP_MIN_INTERVAL:
+            return None
+        dq = OB_HEATMAP_HIST.get(hkey)
+        if dq is None:
+            if len(OB_HEATMAP_HIST) >= OB_HEATMAP_MAX_KEYS:
+                oldest_k = min(
+                    OB_HEATMAP_HIST.keys(),
+                    key=lambda k: float((OB_HEATMAP_META.get(k) or {}).get("touch_s") or 0.0),
+                )
+                OB_HEATMAP_HIST.pop(oldest_k, None)
+                OB_HEATMAP_META.pop(oldest_k, None)
+            dq = collections.deque(maxlen=OB_HEATMAP_MAX_LEN)
+            OB_HEATMAP_HIST[hkey] = dq
+        if dq and dq[-1]["t"] == sl["t"]:
+            dq[-1] = sl
+        elif dq and sl["t"] < dq[-1]["t"]:
+            return None
+        else:
+            dq.append(sl)
+        OB_HEATMAP_META[hkey] = {
+            "last_s": now_s,
+            "touch_s": time.time(),
+            "source": source,
+            "unit_mode": unit_mode,
+        }
+    return sl
+
+
+def _fetch_binance_deep_buckets(sym_u: str) -> tuple[list[tuple[float, float]], list[tuple[float, float]]]:
+    """Cached real 1,000-level Binance L2 depth bucketed across full price range (BTC $2, ETH $0.25)."""
+    now_t = time.time()
+    ttl = 6.0 if IS_CLOUD else 4.0
+    with LOCK:
+        hit = BINANCE_DEEP_L2_CACHE.get(sym_u)
+    if hit and (now_t - hit[0]) < ttl:
+        return hit[1], hit[2]
+    try:
+        dep_raw = eng.fetch_json(f"https://data-api.binance.vision/api/v3/depth?symbol={sym_u}USDT&limit=1000", timeout=6)
+    except Exception:
+        return (hit[1], hit[2]) if hit else ([], [])
+    bids_raw = (dep_raw or {}).get("bids") or []
+    asks_raw = (dep_raw or {}).get("asks") or []
+    if not bids_raw or not asks_raw:
+        return (hit[1], hit[2]) if hit else ([], [])
+    step = 2.0 if sym_u == "BTC" else 0.25
+    b_map: dict[float, float] = {}
+    a_map: dict[float, float] = {}
+    for p_s, q_s in bids_raw:
+        p, q = float(p_s), float(q_s)
+        if p > 0 and q > 0:
+            bk = round(math.floor(p / step) * step, 2)
+            b_map[bk] = b_map.get(bk, 0.0) + q
+    for p_s, q_s in asks_raw:
+        p, q = float(p_s), float(q_s)
+        if p > 0 and q > 0:
+            ak = round(math.ceil(p / step) * step, 2)
+            a_map[ak] = a_map.get(ak, 0.0) + q
+    b_list = sorted(b_map.items(), key=lambda kv: -kv[0])[:25]
+    a_list = sorted(a_map.items(), key=lambda kv: kv[0])[:25]
+    with LOCK:
+        BINANCE_DEEP_L2_CACHE[sym_u] = (now_t, b_list, a_list)
+    return b_list, a_list
+
+
+def _seed_ob_heatmap_crypto(sym_u: str, hkey: str) -> tuple[bool, str]:
+    """Seed real Binance aggTrades + 1,000-level bucketed L2 resting walls (zero fake levels)."""
+    try:
+        agg_raw = eng.fetch_json(f"https://data-api.binance.vision/api/v3/aggTrades?symbol={sym_u}USDT&limit=500", timeout=6)
+    except Exception:
+        return False, ""
+    if not isinstance(agg_raw, list) or not agg_raw:
+        return False, ""
+    bids_all, asks_all = _fetch_binance_deep_buckets(sym_u)
+    if not bids_all or not asks_all:
+        return False, ""
+    trades = []
+    for x in agg_raw:
+        px = float(x.get("p") or 0.0)
+        qty = float(x.get("q") or 0.0)
+        ts_ms = int(x.get("T") or 0)
+        if px > 0 and qty > 0 and ts_ms > 0:
+            trades.append((ts_ms, px, qty, 0 if bool(x.get("m")) else 1))
+    if not trades:
+        return False, ""
+    trades.sort(key=lambda r: r[0])
+    t0, t1 = trades[0][0], trades[-1][0]
+    span_ms = max(1000, t1 - t0)
+    bucket_ms = max(2000, int(span_ms / 60))
+    buckets: dict[int, list[tuple[int, float, float, int]]] = {}
+    for tr in trades:
+        bk = (tr[0] // bucket_ms) * bucket_ms
+        buckets.setdefault(bk, []).append(tr)
+    slices_new: list[dict] = []
+    src_lbl = f"Binance Vision {sym_u}USDT 1000-lvl L2 + aggTrades"
+    for bk in sorted(buckets.keys()):
+        rows = buckets[bk]
+        last_px = rows[-1][1]
+        lo_p = min(r[1] for r in rows)
+        hi_p = max(r[1] for r in rows)
+        bb = min(last_px, lo_p if lo_p < last_px else last_px)
+        ba = max(last_px, hi_p if hi_p > last_px else last_px)
+        bv = sum(r[2] for r in rows if r[3] == 1)
+        sv = sum(r[2] for r in rows if r[3] == 0)
+        # Keep strictly real bucketed Binance 1,000-level L2 orders positioned on non-crossed side
+        b_sl = [[round(p, 4), round(q, 3)] for p, q in bids_all if p <= ba][:25]
+        a_sl = [[round(p, 4), round(q, 3)] for p, q in asks_all if p >= bb][:25]
+        if not b_sl:
+            b_sl = [[round(p, 4), round(q, 3)] for p, q in bids_all[:25]]
+        if not a_sl:
+            a_sl = [[round(p, 4), round(q, 3)] for p, q in asks_all[:25]]
+        top_tr = sorted(rows, key=lambda r: -r[2])[:12]
+        top_tr.sort(key=lambda r: r[0])
+        slices_new.append({
+            "t": int(bk + bucket_ms // 2),
+            "m": round(last_px, 4),
+            "bb": round(bb, 4),
+            "ba": round(ba, 4),
+            "b": b_sl,
+            "a": a_sl,
+            "bv": round(bv, 3),
+            "sv": round(sv, 3),
+            "tr": [[int(r[0]), round(r[1], 4), round(r[2], 3), int(r[3])] for r in top_tr],
+        })
+    if not slices_new:
+        return False, ""
+    with LOCK:
+        dq = collections.deque(slices_new[-OB_HEATMAP_MAX_LEN:], maxlen=OB_HEATMAP_MAX_LEN)
+        if len(OB_HEATMAP_HIST) >= OB_HEATMAP_MAX_KEYS and hkey not in OB_HEATMAP_HIST:
+            oldest_k = min(
+                OB_HEATMAP_HIST.keys(),
+                key=lambda k: float((OB_HEATMAP_META.get(k) or {}).get("touch_s") or 0.0),
+            )
+            OB_HEATMAP_HIST.pop(oldest_k, None)
+            OB_HEATMAP_META.pop(oldest_k, None)
+        OB_HEATMAP_HIST[hkey] = dq
+        OB_HEATMAP_META[hkey] = {
+            "last_s": float(dq[-1]["t"]) / 1000.0,
+            "touch_s": time.time(),
+            "source": src_lbl,
+            "unit_mode": "usd",
+            "seeded_at": time.time(),
+        }
+    return True, src_lbl
+
+
+def _seed_ob_heatmap_duka(sym_u: str, hkey: str, ref_mid: float = 0.0) -> tuple[bool, str, bool]:
+    """Seed real historical Swiss ECN Bid/Ask depth + quote-rule prints from jetta.dukascopy.com."""
+    probe_back = 24 if sym_u in CBOE_BOOK_SYMS else 12
+    duka_sym, ticks = _fetch_duka_jetta_recent_ticks(sym_u, n_hours=2, max_probe_back=probe_back)
+    if not ticks or len(ticks) < 10:
+        return False, "", False
+    # Bound slice processing work for Render Free 0.15 vCPU
+    if len(ticks) > 18000:
+        ticks = ticks[-18000:]
+    last_mid_raw = (ticks[-1][1] + ticks[-1][2]) * 0.5
+    basis = 0.0
+    if ref_mid > 0 and last_mid_raw > 0 and abs(ref_mid - last_mid_raw) / last_mid_raw <= 0.03:
+        if sym_u in ("GOLD", "GC", "USTEC", "NAS100", "NQ", "US500", "ES", "SPX", "SPXW"):
+            basis = ref_mid - last_mid_raw
+    adj_mid = last_mid_raw + basis
+    step = _ob_price_step(adj_mid)
+    prec = _ob_price_prec(step)
+    t0, t1 = ticks[0][0], ticks[-1][0]
+    span_ms = max(5000, t1 - t0)
+    bucket_ms = max(5000, int(span_ms / 85))
+    max_age_ms = max(120000, bucket_ms * 15)
+    seen_bids: dict[float, tuple[float, int]] = {}
+    seen_asks: dict[float, tuple[float, int]] = {}
+    cur_bk = (t0 // bucket_ms) * bucket_ms
+    prev_mid = 0.0
+    prev_bv = 0.0
+    prev_av = 0.0
+    last_sign = 1
+    sl_bv = 0.0
+    sl_sv = 0.0
+    sl_tr: list[tuple[int, float, float, int]] = []
+    sl_bb = 0.0
+    sl_ba = 0.0
+    sl_m = 0.0
+    slices_new: list[dict] = []
+
+    def _flush_slice(bk_ts: int, m_p: float, bb_p: float, ba_p: float, b_v: float, s_v: float, trs: list):
+        if not (m_p > 0 and bb_p > 0 and ba_p >= bb_p):
+            return
+        band = max(step * 40.0, m_p * 0.015)
+        cutoff = bk_ts + bucket_ms - max_age_ms
+        # Prune stale/crossed quotes in place
+        for kp in [k for k, (_, ts_k) in seen_bids.items() if ts_k < cutoff or k > ba_p + step * 2 or (m_p - k) > band]:
+            seen_bids.pop(kp, None)
+        for kp in [k for k, (_, ts_k) in seen_asks.items() if ts_k < cutoff or k < bb_p - step * 2 or (k - m_p) > band]:
+            seen_asks.pop(kp, None)
+        b_items = sorted(seen_bids.items(), key=lambda kv: -kv[0])
+        a_items = sorted(seen_asks.items(), key=lambda kv: kv[0])
+        b_pick = b_items[:10]
+        if len(b_items) > 10:
+            b_pick = b_pick + sorted(b_items[10:], key=lambda kv: -kv[1][0])[:15]
+        a_pick = a_items[:10]
+        if len(a_items) > 10:
+            a_pick = a_pick + sorted(a_items[10:], key=lambda kv: -kv[1][0])[:15]
+        # Cluster real prints by (rounded price, side) & keep balanced top buys + top sells
+        cl_map: dict[tuple[float, int], list] = {}
+        for r_ts, r_px, r_q, r_s in trs:
+            ck = (round(round(r_px / step) * step, prec), int(r_s))
+            slot = cl_map.get(ck)
+            if slot is None:
+                cl_map[ck] = [r_ts, r_px, r_q, int(r_s)]
+            else:
+                if r_ts > slot[0]:
+                    slot[0] = r_ts
+                slot[2] += r_q
+        buy_cl = sorted([v for v in cl_map.values() if v[3] == 1], key=lambda r: -r[2])[:4]
+        sell_cl = sorted([v for v in cl_map.values() if v[3] == 0], key=lambda r: -r[2])[:4]
+        top_tr = sorted(buy_cl + sell_cl, key=lambda r: r[0])
+        slices_new.append({
+            "t": int(bk_ts + bucket_ms),
+            "m": round(m_p, 4),
+            "bb": round(bb_p, 4),
+            "ba": round(ba_p, 4),
+            "b": [[round(k, 4), round(v[0], 3)] for k, v in sorted(b_pick, key=lambda kv: -kv[0])],
+            "a": [[round(k, 4), round(v[0], 3)] for k, v in sorted(a_pick, key=lambda kv: kv[0])],
+            "bv": round(b_v, 3),
+            "sv": round(s_v, 3),
+            "tr": [[int(r[0]), round(r[1], 4), round(r[2], 3), int(r[3])] for r in top_tr],
+        })
+
+    for ts_ms, bid_r, ask_r, bv_r, av_r in ticks:
+        bid = bid_r + basis
+        ask = ask_r + basis
+        mid = (bid + ask) * 0.5
+        if prev_mid > 0.0:
+            dm = mid - prev_mid
+            if dm > 1e-9:
+                last_sign = 1
+            elif dm < -1e-9:
+                last_sign = 0
+            else:
+                imb = (bv_r - prev_bv) - (av_r - prev_av)
+                if imb > 1e-6:
+                    last_sign = 1
+                elif imb < -1e-6:
+                    last_sign = 0
+        prev_mid, prev_bv, prev_av = mid, bv_r, av_r
+        q_raw = max(av_r if last_sign else bv_r, 0.0)
+        q = q_raw if q_raw > 0 else max((bv_r + av_r) * 0.5, 1.0)
+        bk = (ts_ms // bucket_ms) * bucket_ms
+        if bk > cur_bk:
+            _flush_slice(cur_bk, sl_m, sl_bb, sl_ba, sl_bv, sl_sv, sl_tr)
+            cur_bk = bk
+            sl_bv = 0.0
+            sl_sv = 0.0
+            sl_tr = []
+        kb = round(round(bid / step) * step, prec)
+        ka = round(round(ask / step) * step, prec)
+        if bv_r > 0:
+            seen_bids[kb] = (bv_r, ts_ms)
+        if av_r > 0:
+            seen_asks[ka] = (av_r, ts_ms)
+        if last_sign:
+            sl_bv += q
+        else:
+            sl_sv += q
+        sl_tr.append((ts_ms, mid, q, last_sign))
+        if len(sl_tr) > 120:
+            sl_tr = sorted(sl_tr, key=lambda r: -r[2])[:30]
+        sl_bb, sl_ba, sl_m = bid, ask, mid
+    _flush_slice(cur_bk, sl_m, sl_bb, sl_ba, sl_bv, sl_sv, sl_tr)
+    if not slices_new:
+        return False, "", False
+    market_closed_hist = (time.time() - (t1 / 1000.0)) > 900.0
+    src_lbl = f"Dukascopy Swiss ECN ({duka_sym})" + (f" · basis->{sym_u}" if abs(basis) > 0.05 else "")
+    with LOCK:
+        dq = collections.deque(slices_new[-OB_HEATMAP_MAX_LEN:], maxlen=OB_HEATMAP_MAX_LEN)
+        if len(OB_HEATMAP_HIST) >= OB_HEATMAP_MAX_KEYS and hkey not in OB_HEATMAP_HIST:
+            oldest_k = min(
+                OB_HEATMAP_HIST.keys(),
+                key=lambda k: float((OB_HEATMAP_META.get(k) or {}).get("touch_s") or 0.0),
+            )
+            OB_HEATMAP_HIST.pop(oldest_k, None)
+            OB_HEATMAP_META.pop(oldest_k, None)
+        OB_HEATMAP_HIST[hkey] = dq
+        OB_HEATMAP_META[hkey] = {
+            "last_s": float(dq[-1]["t"]) / 1000.0,
+            "touch_s": time.time(),
+            "source": src_lbl,
+            "unit_mode": "ecn_depth",
+            "seeded_at": time.time(),
+            "market_closed_hist": market_closed_hist,
+        }
+    return True, src_lbl, market_closed_hist
+
+
+def fetch_orderbook_heatmap(symbol: str, mode: str = "auto") -> dict:
+    """Real-time resting liquidity heatmap, pull/stack delta, SVP & microstructure gauges (zero fake data)."""
+    sym_u = symbol.upper().replace("/", "").strip()
+    mode_l = "hl" if str(mode).lower() == "hl" else "auto"
+    hkey = f"{sym_u}:{mode_l}"
+    now_t = time.time()
+    is_cry = sym_u in ("BTC", "ETH")
+
+    live_ob = fetch_hyperliquid_l2(sym_u) if mode_l == "hl" else fetch_orderbook_walls(sym_u)
+    ref_mid = float(live_ob.get("mid") or 0.0) if live_ob.get("supported") else 0.0
+    if ref_mid <= 0:
+        with LOCK:
+            tc = LIVE_TICK_CACHE.get(sym_u)
+            ref_mid = float((tc or {}).get("tick", {}).get("spot") or 0.0)
+
+    with LOCK:
+        dq_len = len(OB_HEATMAP_HIST.get(hkey) or ())
+        meta_cur = dict(OB_HEATMAP_META.get(hkey) or {})
+        if hkey in OB_HEATMAP_META:
+            OB_HEATMAP_META[hkey]["touch_s"] = now_t
+
+    market_closed_hist = bool(meta_cur.get("market_closed_hist"))
+    seed_src = str(meta_cur.get("source") or "")
+    if dq_len < 12 and (now_t - float(meta_cur.get("seeded_at") or 0.0)) > 20.0:
+        with OB_HEATMAP_SEED_LOCK:
+            with LOCK:
+                dq_len2 = len(OB_HEATMAP_HIST.get(hkey) or ())
+            if dq_len2 < 12:
+                if mode_l == "auto" and is_cry:
+                    ok_s, s_lbl = _seed_ob_heatmap_crypto(sym_u, hkey)
+                    if ok_s:
+                        seed_src = s_lbl
+                elif mode_l == "auto" and sym_u in DUKA_JETTA_MAP:
+                    ok_s, s_lbl, m_cls = _seed_ob_heatmap_duka(sym_u, hkey, ref_mid)
+                    if ok_s:
+                        seed_src = s_lbl
+                        market_closed_hist = m_cls
+
+    # Append live real exchange orderbook snapshot (never mixing interbank spread_pts as volume!)
+    unit_mode = str(live_ob.get("unit_mode") or "none")
+    src_lbl = str(live_ob.get("source") or seed_src or "Unavailable")
+    live_bids_pairs: list[tuple[float, float]] = []
+    live_asks_pairs: list[tuple[float, float]] = []
+    live_book_bids: list[list] = []
+    live_book_asks: list[list] = []
+    live_tr_list: list[list] = []
+    live_bv = 0.0
+    live_sv = 0.0
+    if mode_l == "auto" and is_cry:
+        deep_b, deep_a = _fetch_binance_deep_buckets(sym_u)
+        if deep_b and deep_a:
+            live_bids_pairs = deep_b
+            live_asks_pairs = deep_a
+            live_book_bids = [[round(p, 4), round(q, 3), "BN-L2"] for p, q in deep_b]
+            live_book_asks = [[round(p, 4), round(q, 3), "BN-L2"] for p, q in deep_a]
+            unit_mode = "usd"
+            src_lbl = f"Binance Vision {sym_u}USDT WS + 1000-lvl L2 ({len(deep_b)}B/{len(deep_a)}A buckets)"
+    if (not live_bids_pairs or not live_asks_pairs) and live_ob.get("supported") and live_ob.get("bids") and live_ob.get("asks"):
+        for r in live_ob["bids"][:25]:
+            px, q = float(r.get("price") or 0.0), float(r.get("qty") or 0.0)
+            lbl = str(r.get("tier_label") or "")
+            if px > 0:
+                live_book_bids.append([round(px, 4), round(q, 3), lbl])
+                if unit_mode != "interbank_tiers" and q > 0:
+                    live_bids_pairs.append((px, q))
+        for r in live_ob["asks"][:25]:
+            px, q = float(r.get("price") or 0.0), float(r.get("qty") or 0.0)
+            lbl = str(r.get("tier_label") or "")
+            if px > 0:
+                live_book_asks.append([round(px, 4), round(q, 3), lbl])
+                if unit_mode != "interbank_tiers" and q > 0:
+                    live_asks_pairs.append((px, q))
+    if live_bids_pairs and live_asks_pairs:
+        # Pull recent real trades for live slice
+        if mode_l == "auto" and is_cry:
+            with LOCK:
+                last_t_ms = int((OB_HEATMAP_HIST.get(hkey) or [{}])[-1].get("t") or 0) if OB_HEATMAP_HIST.get(hkey) else 0
+                recent_ws = list(WS_TRADES.get(sym_u) or ())
+            new_ws = [x for x in recent_ws if int(x.get("T") or 0) > last_t_ms][-40:]
+            for x in new_ws:
+                is_buy = 0 if bool(x.get("m")) else 1
+                px_x, q_x = float(x.get("p") or 0.0), float(x.get("q") or 0.0)
+                if px_x > 0 and q_x > 0:
+                    if is_buy:
+                        live_bv += q_x
+                    else:
+                        live_sv += q_x
+                    live_tr_list.append([int(x.get("T") or 0), round(px_x, 4), round(q_x, 3), is_buy])
+            live_tr_list = sorted(live_tr_list, key=lambda r: -r[2])[:12]
+            live_tr_list.sort(key=lambda r: r[0])
+        elif mode_l == "auto" and sym_u in CBOE_BOOK_SYMS:
+            cb = _fetch_cboe_multi_book(sym_u)
+            if cb and cb.get("trades"):
+                bb_c = float(live_ob.get("best_bid") or 0.0)
+                ba_c = float(live_ob.get("best_ask") or 0.0)
+                mid_c = (bb_c + ba_c) * 0.5
+                for tr in cb["trades"][-12:]:
+                    px_t = float(tr.get("price") or 0.0)
+                    q_t = float(tr.get("qty") or 0.0)
+                    if px_t > 0 and q_t > 0:
+                        is_b = 1 if px_t >= mid_c else 0
+                        if is_b:
+                            live_bv += q_t
+                        else:
+                            live_sv += q_t
+                        live_tr_list.append([int(tr.get("ts_ms") or int(now_t * 1000)), round(px_t, 4), round(q_t, 3), is_b])
+        with LOCK:
+            cur_last_b = len((OB_HEATMAP_HIST.get(hkey) or [{}])[-1].get("b") or []) if OB_HEATMAP_HIST.get(hkey) else 0
+        has_rich_hist = cur_last_b >= 4
+        if live_bids_pairs and live_asks_pairs and not (unit_mode == "l1_bbo" and (has_rich_hist or market_closed_hist)):
+            bb_l = float(live_ob.get("best_bid") or live_bids_pairs[0][0])
+            ba_l = float(live_ob.get("best_ask") or live_asks_pairs[0][0])
+            mid_l = float(live_ob.get("mid") or (bb_l + ba_l) * 0.5)
+            _record_ob_heatmap_slice(
+                hkey, int(now_t * 1000), mid_l, bb_l, ba_l,
+                live_bids_pairs, live_asks_pairs, live_bv, live_sv, live_tr_list,
+                src_lbl, unit_mode, force=(dq_len < 2),
+            )
+            if seed_src and seed_src not in src_lbl and "seeded" not in seed_src.lower():
+                src_lbl = f"{src_lbl} + {seed_src}"
+        elif mode_l == "auto" and seed_src and seed_src not in src_lbl:
+            src_lbl = f"{src_lbl} + {seed_src}"
+
+    with LOCK:
+        slices = list(OB_HEATMAP_HIST.get(hkey) or ())
+
+    if not slices:
+        return {
+            "symbol": sym_u,
+            "mode": mode_l,
+            "supported": False,
+            "reason": str(live_ob.get("reason") or f"No real L1/L2 or ECN tick heatmap data available for {sym_u} right now."),
+            "source": src_lbl,
+            "unit_mode": unit_mode,
+            "slices": [],
+            "live_book": {"bids": live_book_bids, "asks": live_book_asks},
+            "pull_stack": [],
+            "svp": [],
+            "gauges": {"book_pct": None, "vol_pct": 0.0, "abs_pct": 0.0, "abs_bias": 0, "tape_pace": 0.0, "vwap": 0.0},
+            "updated": dt.datetime.now(dt.timezone.utc).strftime("%H:%M:%S UTC"),
+        }
+
+    last_sl = slices[-1]
+    mid_out = float(last_sl["m"])
+    bb_out = float(last_sl["bb"])
+    ba_out = float(last_sl["ba"])
+    step = _ob_price_step(mid_out)
+    prec = _ob_price_prec(step)
+
+    # Prefer multi-level live L2 book for right-edge DOM; keep rich historical ECN slice when live feed is interbank spread-only or L1 BBO
+    use_live_dom = (
+        bool(live_book_bids)
+        and unit_mode != "interbank_tiers"
+        and any(x[1] > 0 for x in live_book_bids)
+        and not (unit_mode == "l1_bbo" and len(last_sl["b"]) >= 4)
+    )
+    dom_bids = live_book_bids if use_live_dom else [[p, q, "ECN"] for p, q in last_sl["b"]]
+    dom_asks = live_book_asks if use_live_dom else [[p, q, "ECN"] for p, q in last_sl["a"]]
+    if unit_mode == "interbank_tiers" and live_book_bids:
+        # Expose real Swissquote venue tiers separately without mixing spread_pts into resting volume bars
+        interbank_tiers = {"bids": live_book_bids, "asks": live_book_asks}
+    else:
+        interbank_tiers = None
+
+    # Pull / Stack delta: real resting liquidity difference vs ~5 slices ago
+    ref_sl = slices[-6] if len(slices) >= 6 else slices[0]
+    cur_b_map: dict[float, float] = {}
+    cur_a_map: dict[float, float] = {}
+    prev_b_map: dict[float, float] = {}
+    prev_a_map: dict[float, float] = {}
+    for p, q, *_ in dom_bids:
+        pk = round(round(float(p) / step) * step, prec)
+        cur_b_map[pk] = cur_b_map.get(pk, 0.0) + float(q)
+    for p, q, *_ in dom_asks:
+        pk = round(round(float(p) / step) * step, prec)
+        cur_a_map[pk] = cur_a_map.get(pk, 0.0) + float(q)
+    for p, q in ref_sl["b"]:
+        pk = round(round(float(p) / step) * step, prec)
+        prev_b_map[pk] = prev_b_map.get(pk, 0.0) + float(q)
+    for p, q in ref_sl["a"]:
+        pk = round(round(float(p) / step) * step, prec)
+        prev_a_map[pk] = prev_a_map.get(pk, 0.0) + float(q)
+    ps_rows = []
+    for pk in set(cur_b_map) | set(prev_b_map):
+        d_q = cur_b_map.get(pk, 0.0) - prev_b_map.get(pk, 0.0)
+        if abs(d_q) > 0.001:
+            ps_rows.append({"p": pk, "d": round(d_q, 3), "side": "bid"})
+    for pk in set(cur_a_map) | set(prev_a_map):
+        d_q = cur_a_map.get(pk, 0.0) - prev_a_map.get(pk, 0.0)
+        if abs(d_q) > 0.001:
+            ps_rows.append({"p": pk, "d": round(d_q, 3), "side": "ask"})
+    ps_rows.sort(key=lambda r: -abs(r["d"]))
+    ps_rows = ps_rows[:40]
+
+    # SVP aggregation across loaded real slices
+    svp_map: dict[float, list[float]] = {}
+    tot_buy = 0.0
+    tot_sell = 0.0
+    vwap_num = 0.0
+    vwap_den = 0.0
+    for sl in slices:
+        bv_s, sv_s = float(sl["bv"]), float(sl["sv"])
+        tot_buy += bv_s
+        tot_sell += sv_s
+        vwap_num += float(sl["m"]) * (bv_s + sv_s)
+        vwap_den += (bv_s + sv_s)
+        trs = sl.get("tr") or []
+        if trs:
+            for tr in trs:
+                pk = round(round(float(tr[1]) / step) * step, prec)
+                slot = svp_map.setdefault(pk, [0.0, 0.0])
+                if tr[3]:
+                    slot[0] += float(tr[2])
+                else:
+                    slot[1] += float(tr[2])
+        elif bv_s > 0 or sv_s > 0:
+            pk = round(round(float(sl["m"]) / step) * step, prec)
+            slot = svp_map.setdefault(pk, [0.0, 0.0])
+            slot[0] += bv_s
+            slot[1] += sv_s
+    svp_sorted = sorted(svp_map.items(), key=lambda kv: kv[0])
+    if len(svp_sorted) > 60:
+        min_sp, max_sp = svp_sorted[0][0], svp_sorted[-1][0]
+        r_step = max(step, (max_sp - min_sp) / 55.0)
+        rebin: dict[float, list[float]] = {}
+        for pk, (bv_k, sv_k) in svp_sorted:
+            rk = round(round(pk / r_step) * r_step, prec)
+            slot = rebin.setdefault(rk, [0.0, 0.0])
+            slot[0] += bv_k
+            slot[1] += sv_k
+        svp_sorted = sorted(rebin.items(), key=lambda kv: kv[0])
+    svp_out = [[pk, round(v[0], 3), round(v[1], 3)] for pk, v in svp_sorted]
+
+    # Top microstructure gauges (100% real!)
+    b_tot = sum(float(x[1]) for x in dom_bids)
+    a_tot = sum(float(x[1]) for x in dom_asks)
+    book_pct = round((b_tot - a_tot) / (b_tot + a_tot) * 100.0, 1) if (b_tot + a_tot) > 0 else None
+    vol_pct = round((tot_buy - tot_sell) / max(tot_buy + tot_sell, 1e-9) * 100.0, 1) if (tot_buy + tot_sell) > 0 else 0.0
+    rec_sl = slices[-12:]
+    rec_b = sum(float(s["bv"]) for s in rec_sl)
+    rec_s = sum(float(s["sv"]) for s in rec_sl)
+    abs_pct = round((2.0 * min(rec_b, rec_s)) / max(rec_b + rec_s, 1e-9) * 100.0, 1) if (rec_b + rec_s) > 0 else 0.0
+    abs_bias = round((rec_b - rec_s) / max(rec_b + rec_s, 1e-9) * 100.0, 1) if (rec_b + rec_s) > 0 else 0.0
+    pace_sl = slices[-6:]
+    pace_cnt = sum(len(s.get("tr") or []) for s in pace_sl)
+    pace_span_s = max(1.0, (pace_sl[-1]["t"] - pace_sl[0]["t"]) / 1000.0) if len(pace_sl) >= 2 else 1.0
+    tape_pace = round(pace_cnt / pace_span_s, 1)
+    vwap_val = round(vwap_num / vwap_den, 4) if vwap_den > 0 else mid_out
+
+    return {
+        "symbol": sym_u,
+        "mode": mode_l,
+        "supported": True,
+        "source": src_lbl,
+        "unit_mode": unit_mode,
+        "market_closed_hist": market_closed_hist,
+        "mid": round(mid_out, 4),
+        "best_bid": round(bb_out, 4),
+        "best_ask": round(ba_out, 4),
+        "step": step,
+        "slices": slices,
+        "live_book": {"bids": dom_bids, "asks": dom_asks},
+        "interbank_tiers": interbank_tiers,
+        "pull_stack": ps_rows,
+        "svp": svp_out,
+        "gauges": {
+            "book_pct": book_pct,
+            "vol_pct": vol_pct,
+            "abs_pct": abs_pct,
+            "abs_bias": abs_bias,
+            "tape_pace": tape_pace,
+            "vwap": vwap_val,
+        },
+        "updated": dt.datetime.now(dt.timezone.utc).strftime("%H:%M:%S.%f")[:-5] + " UTC",
     }
 
 
@@ -6280,6 +6918,9 @@ def _binance_ws_loop() -> None:
                         if bids and asks:
                             best_bid = float(bids[0][0]) if bids[0] else 0.0
                             best_ask = float(asks[0][0]) if asks[0] else 0.0
+                            hm_tr = []
+                            hm_bv = 0.0
+                            hm_sv = 0.0
                             with LOCK:
                                 WS_DEPTH_RAW[sym_u] = {"bids": bids, "asks": asks, "ts": now_t}
                                 WS_DEPTH_SEQ[sym_u] += 1
@@ -6288,6 +6929,49 @@ def _binance_ws_loop() -> None:
                                 if prev_tc and prev_tc.get("tick") and best_bid > 0 and best_ask > 0:
                                     prev_tc["tick"]["bid"] = round(best_bid, 2)
                                     prev_tc["tick"]["ask"] = round(best_ask, 2)
+                                hm_meta = OB_HEATMAP_META.get(f"{sym_u}:auto")
+                                hm_last_ms = int(float((hm_meta or {}).get("last_s") or 0.0) * 1000.0)
+                                hm_should = (now_t - float((hm_meta or {}).get("last_s") or 0.0)) >= OB_HEATMAP_MIN_INTERVAL
+                                if hm_should and WS_TRADES.get(sym_u):
+                                    for tr_w in list(WS_TRADES[sym_u])[-40:]:
+                                        t_ms_w = int(tr_w.get("T") or 0)
+                                        if t_ms_w > hm_last_ms:
+                                            px_w = float(tr_w.get("p") or 0.0)
+                                            q_w = float(tr_w.get("q") or 0.0)
+                                            if px_w > 0 and q_w > 0:
+                                                ib = 0 if bool(tr_w.get("m")) else 1
+                                                if ib:
+                                                    hm_bv += q_w
+                                                else:
+                                                    hm_sv += q_w
+                                                hm_tr.append([t_ms_w, px_w, q_w, ib])
+                            if hm_should and best_bid > 0 and best_ask >= best_bid:
+                                hm_tr_top = sorted(hm_tr, key=lambda r: -r[2])[:12]
+                                hm_tr_top.sort(key=lambda r: r[0])
+                                with LOCK:
+                                    deep_hit = BINANCE_DEEP_L2_CACHE.get(sym_u)
+                                if deep_hit and (now_t - deep_hit[0]) < 15.0 and deep_hit[1] and deep_hit[2]:
+                                    hm_b_pairs = [(p, q) for p, q in deep_hit[1] if p <= best_ask][:25]
+                                    hm_a_pairs = [(p, q) for p, q in deep_hit[2] if p >= best_bid][:25]
+                                    hm_src_lbl = f"Binance Vision WS {sym_u}USDT + 1000-lvl L2"
+                                else:
+                                    hm_b_pairs = [(float(x[0]), float(x[1])) for x in bids[:25]]
+                                    hm_a_pairs = [(float(x[0]), float(x[1])) for x in asks[:25]]
+                                    hm_src_lbl = f"Binance Vision WS {sym_u}USDT depth20@100ms"
+                                _record_ob_heatmap_slice(
+                                    f"{sym_u}:auto",
+                                    int(now_t * 1000),
+                                    (best_bid + best_ask) * 0.5,
+                                    best_bid,
+                                    best_ask,
+                                    hm_b_pairs,
+                                    hm_a_pairs,
+                                    hm_bv,
+                                    hm_sv,
+                                    hm_tr_top,
+                                    hm_src_lbl,
+                                    "usd",
+                                )
         except Exception:
             pass
         finally:
@@ -6796,6 +7480,17 @@ def _hyperliquid_ws_loop() -> None:
                     with LOCK:
                         HL_L2_BOOK[c_name] = {"coin": c_name, "bids": lv[0][:20], "asks": lv[1][:20], "ts": now_t, "ws": True}
                         WS_STATUS["hyperliquid_last"] = now_t
+                        hl_hkeys = [hk for hk in OB_HEATMAP_HIST.keys() if hk.endswith(":hl") and HL_L2_MAP.get(hk[:-3]) == c_name]
+                    if hl_hkeys:
+                        hb = [(float(x["px"]), float(x["sz"])) for x in lv[0][:20] if float(x.get("sz") or 0) > 0]
+                        ha = [(float(x["px"]), float(x["sz"])) for x in lv[1][:20] if float(x.get("sz") or 0) > 0]
+                        if hb and ha and ha[0][0] >= hb[0][0]:
+                            hm_mid = (hb[0][0] + ha[0][0]) * 0.5
+                            for hk in hl_hkeys:
+                                _record_ob_heatmap_slice(
+                                    hk, int(now_t * 1000), hm_mid, hb[0][0], ha[0][0],
+                                    hb, ha, 0.0, 0.0, [], f"Hyperliquid L2 ({c_name} · WS)", "hl_l2",
+                                )
         except Exception as _hl_e:
             print(f"[hl-ws] reconnect: {_hl_e}", flush=True)
         finally:
@@ -7015,6 +7710,16 @@ def _ctrader_ws_loop() -> None:
                             spec_c = TRADFI_TV_SPEC.get(gs)
                             if spec_c:
                                 TRADFI_DEPTH_SEQ[spec_c[0]] += 1
+                        ct_b_snap = sorted([(x["price"], x["size"]) for x in bk["bids"].values() if x["size"] > 0], key=lambda r: -r[0])[:20]
+                        ct_a_snap = sorted([(x["price"], x["size"]) for x in bk["asks"].values() if x["size"] > 0], key=lambda r: r[0])[:20]
+                    if ct_b_snap and ct_a_snap and ct_a_snap[0][0] >= ct_b_snap[0][0]:
+                        _record_ob_heatmap_slice(
+                            f"{primary_gs}:auto", int(now_t * 1000),
+                            (ct_b_snap[0][0] + ct_a_snap[0][0]) * 0.5,
+                            ct_b_snap[0][0], ct_a_snap[0][0],
+                            ct_b_snap, ct_a_snap, 0.0, 0.0, [],
+                            f"cTrader Open API LP L2 ({b_nm})", "ctrader_l2",
+                        )
         except Exception as _ct_e:
             print(f"[ctrader-ws] reconnect: {_ct_e}", flush=True)
             with LOCK:
@@ -11312,6 +12017,7 @@ class H(BaseHTTPRequestHandler):
         last_opt_poll = 0.0
         last_tradfi_desk_poll = 0.0
         last_beat = 0.0
+        last_ob_t = 0
 
         while True:
             t0 = time.time()
@@ -11360,6 +12066,12 @@ class H(BaseHTTPRequestHandler):
                     last_wl_push = t0
 
                 if patch:
+                    if patch.get("depth"):
+                        with LOCK:
+                            ob_dq = OB_HEATMAP_HIST.get(f"{sym_u}:auto")
+                            if ob_dq and ob_dq[-1]["t"] != last_ob_t:
+                                patch["ob_slice"] = ob_dq[-1]
+                                last_ob_t = ob_dq[-1]["t"]
                     patch["symbol"] = sym_u
                     patch["ts_ms"] = int(t0 * 1000)
                     patch["ws_binance"] = ws_bn
@@ -11641,6 +12353,16 @@ class H(BaseHTTPRequestHandler):
                 return self._send(400, b'{"error":"Invalid symbol"}')
             try:
                 return self._send(200, json.dumps(fetch_vp_refs(sym), separators=(",", ":")).encode("utf-8"))
+            except Exception as e:
+                return self._send(500, json.dumps({"error": str(e)}).encode("utf-8"))
+
+        if u.path == "/api/orderbook_heatmap":
+            sym = _clean_symbol((q.get("symbol") or ["BTC"])[0])
+            if not sym:
+                return self._send(400, b'{"error":"Invalid symbol"}')
+            mode = (q.get("mode") or ["auto"])[0].lower()
+            try:
+                return self._send(200, json.dumps(fetch_orderbook_heatmap(sym, mode), separators=(",", ":")).encode("utf-8"))
             except Exception as e:
                 return self._send(500, json.dumps({"error": str(e)}).encode("utf-8"))
 

@@ -11633,7 +11633,8 @@ connectStream(initialSym, '0dte');
         lastB.tr = (Number(lastB.tr) || 0) + 1;
         lastB.v = (Number(lastB.v) || 0) + qty;
         lastB.tbv = Math.min(lastB.v, (Number(lastB.tbv) || 0) + (isBuy ? qty : 0));
-      } else {
+      } else if (Number(lastB.of_v) > 0 && Number(lastB.of_v) >= (Number(lastB.v) || 0) * 0.8) {
+        // Only append live non-crypto ticks when forming bar is already enriched on matching scale
         lastB.of_sym = fInfo.code;
         lastB.of_unit = fInfo.unit;
         lastB.of_v = (Number(lastB.of_v) || 0) + qty;

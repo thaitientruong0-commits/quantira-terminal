@@ -1292,6 +1292,24 @@ def _aggregate_duka_ticks(
         return {}, {}
     aggs: dict[int, dict] = {}
     bins_by_bk: dict[int, dict[float, list[float]]] = {}
+    # Detect fixed/asymmetric dummy quote sizes (e.g. Dukascopy USATECH 220/290, USA500 450/600)
+    # that inject a permanent artificial buy/sell bias under quote-size weighting.
+    use_unit_weight = False
+    if len(ticks) >= 100:
+        r_sum = 0.0
+        r_cnt = 0
+        uniq_pairs: set[tuple[int, int]] = set()
+        for _, _, _, _bv, _av in ticks:
+            if len(uniq_pairs) <= 4:
+                uniq_pairs.add((round(_bv * 10), round(_av * 10)))
+            _tot_sz = _bv + _av
+            if _tot_sz > 0.0:
+                r_sum += _av / _tot_sz
+                r_cnt += 1
+        mean_r = (r_sum / r_cnt) if r_cnt > 0 else 0.5
+        if len(uniq_pairs) <= 3 or abs(mean_r - 0.5) >= 0.025:
+            use_unit_weight = True
+
     prev_mid = 0.0
     prev_bv = 0.0
     prev_av = 0.0
@@ -1304,7 +1322,7 @@ def _aggregate_duka_ticks(
                 last_sign = 1.0
             elif d_mid < -1e-9:
                 last_sign = -1.0
-            else:
+            elif not use_unit_weight:
                 imb_d = (bv - prev_bv) - (av - prev_av)
                 if imb_d > 1e-6:
                     last_sign = 1.0
@@ -1314,9 +1332,13 @@ def _aggregate_duka_ticks(
         prev_bv = bv
         prev_av = av
         is_buy = last_sign > 0.0
-        # Quote-liquidity tick volume (av consumed on lift, bv hit on sell, min 1.0 floor)
-        q_raw = max(av if is_buy else bv, 0.0)
-        q = q_raw if q_raw > 0 else max((bv + av) * 0.5, 1.0)
+        if use_unit_weight:
+            # Equal-weight Lee-Ready tick rule (zero bias from constant asymmetric broker quote lots)
+            q = 1.0
+        else:
+            # Quote-liquidity tick volume (av consumed on lift, bv hit on sell, min 1.0 floor)
+            q_raw = max(av if is_buy else bv, 0.0)
+            q = q_raw if q_raw > 0 else max((bv + av) * 0.5, 1.0)
         signed_q = q if is_buy else -q
         bk = ((ts_ms // 1000) // b_sec) * b_sec
         sl = aggs.get(bk)
@@ -10597,7 +10619,7 @@ def fetch_cvd_series(symbol: str, tf: str = "m5") -> dict:
 
             res_tags: list[str] = []
 
-            def _accum_sub_rows(sub_rows: list[tuple[int, float, float, float, float, float]], v_scale: float = 1.0, overwrite_existing: bool = True):
+            def _accum_sub_rows(sub_rows: list[tuple[int, float, float, float, float, float]], v_scale: float = 1.0, overwrite_existing: bool = True, skip_bks: set[int] | None = None):
                 if not sub_rows:
                     return 0
                 prev_c = 0.0
@@ -10647,6 +10669,8 @@ def fetch_cvd_series(symbol: str, tf: str = "m5") -> dict:
                 min_bk = min(agg)
                 written = 0
                 for bk_i, v in agg.items():
+                    if skip_bks and bk_i in skip_bks:
+                        continue
                     bks = str(bk_i)
                     if (not overwrite_existing) and (bks in deltas):
                         continue
@@ -10656,6 +10680,8 @@ def fetch_cvd_series(symbol: str, tf: str = "m5") -> dict:
                     ohlc_off[bks] = [round(v[0], 2), round(max(v[1], 0.0, v[0]), 2), round(min(v[2], 0.0, v[0]), 2)]
                     written += 1
                 for bk_i, cfp in fp_acc.items():
+                    if skip_bks and bk_i in skip_bks:
+                        continue
                     bks = str(bk_i)
                     if (not overwrite_existing) and (bks in fp_map):
                         continue
@@ -10699,12 +10725,14 @@ def fetch_cvd_series(symbol: str, tf: str = "m5") -> dict:
                     bridge_sc = _median_ratio(pairs)
 
             is_tv_primary = sym_u in ("XAUUSD", "XAU", "XAGUSD", "XAG")
+            yh_1m_bks = {(r[0] // b_sec) * b_sec for r in yh_1m_rows} if (yh_1m_rows and not is_tv_primary) else set()
             if tv_main_rows:
                 w_m = _accum_sub_rows(tv_main_rows, bridge_sc if not is_tv_primary else 1.0, overwrite_existing=is_tv_primary)
                 if w_m and (is_tv_primary or not res_tags):
                     res_tags.append(tv_iv)
             if tv_1m_rows:
-                w_1 = _accum_sub_rows(tv_1m_rows, bridge_sc if not is_tv_primary else 1.0, overwrite_existing=is_tv_primary)
+                # Always allow finer TV 1m bars to refine coarser TV main bars (while keeping finer Yahoo CME 1m untouched!)
+                w_1 = _accum_sub_rows(tv_1m_rows, bridge_sc if not is_tv_primary else 1.0, overwrite_existing=True, skip_bks=yh_1m_bks)
                 if w_1 and ("1m" not in res_tags):
                     res_tags.append("1m")
 
@@ -10750,13 +10778,13 @@ def fetch_cvd_series(symbol: str, tf: str = "m5") -> dict:
 
             tag_core = "+".join(dict.fromkeys(res_tags)) or tv_iv
             if sym_u in ("XAUUSD", "XAU", "XAGUSD", "XAG"):
-                source_tag = f"{tv_sym} + Dukascopy ECN {tag_core} Δ ({unit_lbl})" if duka_tick_bks else f"{tv_sym} Real {tag_core} Sub-Bar Δ ({unit_lbl})"
+                source_tag = f"{tv_sym} + Dukascopy ECN Tick-Rule {tag_core} Δ ({unit_lbl})" if duka_tick_bks else f"{tv_sym} Sub-Bar OHLC {tag_core} Δ ({unit_lbl})"
             elif sym_u in ("USTEC", "NAS100", "NQ", "US500", "ES", "GOLD", "GC"):
-                source_tag = f"{src_short} + Dukascopy ECN {tag_core} Δ" if duka_tick_bks else f"{src_short} + OANDA {tag_core} Real Contract Δ"
+                source_tag = f"{src_short} + ECN Tick-Rule {tag_core} Δ" if duka_tick_bks else f"{src_short} + OANDA Sub-Bar OHLC {tag_core} Δ"
             elif sym_u in ("SPX", "SPXW"):
-                source_tag = f"CBOE ^SPX + Dukascopy ECN {tag_core} Δ" if duka_tick_bks else f"CBOE ^SPX {tag_core} Real Share Δ"
+                source_tag = f"CBOE ^SPX + ECN Tick-Rule {tag_core} Δ" if duka_tick_bks else f"CBOE ^SPX Sub-Bar OHLC {tag_core} Δ"
             else:
-                source_tag = f"{src_short} + Dukascopy ECN {tag_core} Δ" if duka_tick_bks else f"{src_short} (SIP + Cboe BZX Ext) {tag_core} Real Share Δ"
+                source_tag = f"{src_short} + ECN Tick-Rule {tag_core} Δ" if duka_tick_bks else f"{src_short} (SIP+BZX) Sub-Bar OHLC {tag_core} Δ"
             kind = "tradfi_real"
             paxg_info = None
     except Exception:

@@ -107,7 +107,35 @@ DESK_INTERVAL_SEC = 0.45 if IS_CLOUD else 0.15
 RADAR_SYMS = ("XAUUSD", "USTEC", "US500", "SPX", "BTC", "NVDA")
 _CBOE_RAW_CACHE: dict[str, tuple[float, float, dict[int, list[dict]]]] = {}
 _CBOE_LOCKS: dict[str, threading.Lock] = {}
+_CBOE_CLOUD_LOCK = threading.Lock()
 _CHAIN_LOCKS: dict[str, threading.Lock] = {}
+_LIBC_REF = None
+
+
+def _cloud_trim_mem() -> None:
+    """Reclaim Python cyclic garbage and ask Linux glibc to return free heap arenas to the OS."""
+    if not IS_CLOUD:
+        return
+    gc.collect()
+    global _LIBC_REF
+    try:
+        if _LIBC_REF is None:
+            import ctypes
+            _LIBC_REF = ctypes.CDLL("libc.so.6")
+        _LIBC_REF.malloc_trim(0)
+    except Exception:
+        pass
+
+
+def _proc_rss_mb() -> float | None:
+    try:
+        with open("/proc/self/status", "r", encoding="utf-8") as fh:
+            for ln in fh:
+                if ln.startswith("VmRSS:"):
+                    return round(int(ln.split()[1]) / 1024.0, 1)
+    except Exception:
+        pass
+    return None
 _CANDLE_ENRICH_INFLIGHT: set[tuple[str, str]] = set()
 YAHOO_CRUMB_FAIL_UNTIL = 0.0
 RADAR_CACHE: dict[str, dict] = {}
@@ -245,10 +273,10 @@ TF_TO_TV_IV: dict[str, str] = {
 }
 WS_TRADES: dict[str, collections.deque] = {"BTC": collections.deque(maxlen=400), "ETH": collections.deque(maxlen=400)}
 WS_DEPTH_RAW: dict[str, dict] = {}
-OB_HEATMAP_MAX_LEN = 240 if IS_CLOUD else 420
-OB_HEATMAP_COARSE_LEN = 180
-OB_HEATMAP_MAX_KEYS = 8 if IS_CLOUD else 12
-OB_HEATMAP_MIN_INTERVAL = 0.85 if IS_CLOUD else 0.50
+OB_HEATMAP_MAX_LEN = 120 if IS_CLOUD else 420
+OB_HEATMAP_COARSE_LEN = 90 if IS_CLOUD else 180
+OB_HEATMAP_MAX_KEYS = 6 if IS_CLOUD else 12
+OB_HEATMAP_MIN_INTERVAL = 1.25 if IS_CLOUD else 0.50
 OB_HEATMAP_HIST: dict[str, collections.deque] = {}
 OB_HEATMAP_COARSE: dict[str, collections.deque] = {}
 OB_HEATMAP_META: dict[str, dict] = {}
@@ -1101,7 +1129,7 @@ def _fetch_tv_bars_batch(
                     merged_map[r[0]] = r
                 sorted_rows = [merged_map[k] for k in sorted(merged_map)][-2200:]
                 TV_BARS_CACHE[ck] = (save_t, sorted_rows)
-                cap_tv = 16 if IS_CLOUD else 96
+                cap_tv = 6 if IS_CLOUD else 96
                 if len(TV_BARS_CACHE) > cap_tv:
                     for ok_k in sorted(TV_BARS_CACHE, key=lambda k: TV_BARS_CACHE[k][0])[:-cap_tv]:
                         TV_BARS_CACHE.pop(ok_k, None)
@@ -1209,12 +1237,15 @@ def _fetch_duka_jetta_hour(duka_sym: str, hour_ts: int) -> list[tuple[int, float
             av = max(0.0, float(avs[idx] or 0.0))
             if b_cur > 0 and a_cur >= b_cur:
                 out.append((t_cur, b_cur, a_cur, bv, av))
+        del raw, j, times, bids, asks, bvs, avs
         with LOCK:
             DUKA_HOUR_CACHE[ck] = (now_t, out)
-            cap_dk = 18 if IS_CLOUD else 96
+            cap_dk = 6 if IS_CLOUD else 48
             if len(DUKA_HOUR_CACHE) > cap_dk:
                 for ok_k in sorted(DUKA_HOUR_CACHE, key=lambda k: DUKA_HOUR_CACHE[k][0])[:-cap_dk]:
                     DUKA_HOUR_CACHE.pop(ok_k, None)
+        if IS_CLOUD and len(out) > 20000:
+            _cloud_trim_mem()
         return out
     except Exception:
         return hit[1] if hit else []
@@ -1241,7 +1272,8 @@ def _fetch_duka_jetta_recent_ticks(
     # Step back at most max_probe_back hours to find the latest active market hour (handles weekend/holiday close)
     cand_hours = [anchor_h - i * 3600 for i in range(max(1, n_hours))]
     fetched: dict[int, list[tuple[int, float, float, float, float]]] = {}
-    with ThreadPoolExecutor(max_workers=min(8, len(cand_hours))) as ex:
+    dk_workers = 2 if IS_CLOUD else 8
+    with ThreadPoolExecutor(max_workers=min(dk_workers, len(cand_hours))) as ex:
         futs = {h: ex.submit(_fetch_duka_jetta_hour, duka_sym, h) for h in cand_hours}
         for h, fu in futs.items():
             try:
@@ -1250,7 +1282,7 @@ def _fetch_duka_jetta_recent_ticks(
                 fetched[h] = []
     if not any(fetched.values()) and max_probe_back > n_hours:
         extra_h = [anchor_h - i * 3600 for i in range(n_hours, max_probe_back)]
-        with ThreadPoolExecutor(max_workers=min(8, len(extra_h))) as ex:
+        with ThreadPoolExecutor(max_workers=min(dk_workers, len(extra_h))) as ex:
             futs = {h: ex.submit(_fetch_duka_jetta_hour, duka_sym, h) for h in extra_h}
             for h, fu in futs.items():
                 try:
@@ -2045,12 +2077,14 @@ def _record_ob_heatmap_slice(
     if not (mid > 0 and best_bid > 0 and best_ask >= best_bid):
         return None
     now_s = float(ts_ms) / 1000.0
-    b_clean = [[round(float(p), 4), round(float(q), 4)] for p, q in bids_pairs[:38] if float(p) > 0 and float(q) > 0]
-    a_clean = [[round(float(p), 4), round(float(q), 4)] for p, q in asks_pairs[:38] if float(p) > 0 and float(q) > 0]
+    lv_cap = 24 if IS_CLOUD else 38
+    tr_cap = 20 if IS_CLOUD else 30
+    b_clean = [[round(float(p), 4), round(float(q), 4)] for p, q in bids_pairs[:lv_cap] if float(p) > 0 and float(q) > 0]
+    a_clean = [[round(float(p), 4), round(float(q), 4)] for p, q in asks_pairs[:lv_cap] if float(p) > 0 and float(q) > 0]
     if not b_clean and not a_clean:
         return None
     tr_clean = []
-    for t_row in (trades_list or [])[:30]:
+    for t_row in (trades_list or [])[:tr_cap]:
         if len(t_row) >= 4:
             tr_clean.append([int(t_row[0]), round(float(t_row[1]), 4), round(float(t_row[2]), 4), 1 if t_row[3] else 0])
     sl = {
@@ -2291,11 +2325,13 @@ def _get_hm_price_history_cached(sym_u: str, mode_eff: str, coin: str | None) ->
 
 def _ob_heatmap_recorder_loop() -> None:
     """Always-on real-time L2 Orderbook Heatmap recorder so users immediately see genuine rolling Bookmap walls."""
-    time.sleep(2.5)
-    interval = 1.5 if IS_CLOUD else 1.0
+    time.sleep(4.0 if IS_CLOUD else 2.5)
+    interval = 3.0 if IS_CLOUD else 1.0
     last_tr_ms: dict[str, int] = {}
+    loop_i = 0
     while True:
         t0 = time.time()
+        loop_i += 1
         try:
             now_ms = int(t0 * 1000)
             # 1) Crypto: Binance 1,000-lvl bucketed real L2 + WS @aggTrade prints
@@ -2390,6 +2426,8 @@ def _ob_heatmap_recorder_loop() -> None:
                 )
         except Exception as _rec_e:
             print(f"[hm-rec] {_rec_e}", flush=True)
+        if IS_CLOUD and (loop_i % 25 == 0):
+            _cloud_trim_mem()
         elapsed = time.time() - t0
         time.sleep(max(0.25, interval - elapsed))
 
@@ -4711,8 +4749,8 @@ def fetch_biquote_bars(bq_sym: str, iv: str = "5m", limit: int = 500, fast_only:
                 # Keep the deeper cached history when a short tail call returns fewer bars
                 if prev is None or len(out) >= len(prev[1]):
                     _BQ_BARS_CACHE[ck] = (now_t, out)
-                if IS_CLOUD and len(_BQ_BARS_CACHE) > 16:
-                    for old_bq in sorted(_BQ_BARS_CACHE, key=lambda k: _BQ_BARS_CACHE[k][0])[:-16]:
+                if IS_CLOUD and len(_BQ_BARS_CACHE) > 6:
+                    for old_bq in sorted(_BQ_BARS_CACHE, key=lambda k: _BQ_BARS_CACHE[k][0])[:-6]:
                         _BQ_BARS_CACHE.pop(old_bq, None)
         if iv.lower() == "m3":
             out = _aggregate_ohlcv(out, 180)
@@ -4973,108 +5011,116 @@ def fetch_cboe_contracts(ticker: str, max_expirations: int = 10) -> tuple[float,
             return spot_c, out_c, len(chosen_c)
 
     with sym_lock:
-        now_t = time.time()
-        with LOCK:
-            hit2 = _CBOE_RAW_CACHE.get(cboe_sym)
-        if hit2 and (now_t - hit2[0]) < cache_ttl:
-            spot_c, by_exp_c = hit2[1], hit2[2]
-            chosen_c = sorted(by_exp_c.keys())[:max_expirations]
-            out_c = [dict(x) for e_ts in chosen_c for x in by_exp_c[e_ts]]
-            if out_c:
-                return spot_c, out_c, len(chosen_c)
-
-        url = f"https://cdn.cboe.com/api/global/delayed_quotes/options/{urllib.parse.quote(cboe_sym, safe='_')}.json"
-        req = urllib.request.Request(url, headers={
-            "User-Agent": eng.UA,
-            "Accept": "*/*",
-            "Referer": "https://www.cboe.com/delayed_quotes/",
-            "Origin": "https://www.cboe.com",
-            "Accept-Encoding": "gzip",
-        })
+        if IS_CLOUD:
+            _CBOE_CLOUD_LOCK.acquire()
         try:
-            with urllib.request.urlopen(req, timeout=14) as resp:
-                raw = resp.read()
-                if (resp.headers.get("Content-Encoding") or "").lower() == "gzip":
-                    raw = gzip.decompress(raw)
-            payload = json.loads(raw.decode("utf-8"))
-            data = payload.get("data") or {}
-            spot = float(data.get("current_price") or data.get("last_trade_price") or data.get("close") or data.get("prev_day_close") or 0.0)
-            opts = data.get("options") or []
-            if spot <= 0.0 or not opts:
-                return None
-            now_ts = time.time()
-            parsed_by_exp: dict[int, list[dict]] = {}
-            for c in opts:
-                opt_s = str(c.get("option") or "").strip().upper()
-                m = _CBOE_OPT_SYM_RE.match(opt_s)
-                if not m:
-                    continue
-                root, ymd, cp, strike_raw = m.group(1), m.group(2), m.group(3), m.group(4)
-                if len(root) >= 2 and root[0] == "B" and root[1].isdigit():
-                    continue
-                try:
-                    yy = 2000 + int(ymd[0:2])
-                    mm = int(ymd[2:4])
-                    dd = int(ymd[4:6])
-                    exp_ts = int(dt.datetime(yy, mm, dd, 0, 0, tzinfo=dt.timezone.utc).timestamp())
-                except Exception:
-                    continue
-                exp_close = _us_exp_close_utc(exp_ts)
-                if exp_close < now_ts - 600.0:
-                    continue
-                strike = int(strike_raw) / 1000.0
-                if strike <= 0.0 or strike < spot * 0.65 or strike > spot * 1.35:
-                    continue
-                oi = float(c.get("open_interest") or 0.0)
-                vol = float(c.get("volume") or 0.0)
-                iv = float(c.get("iv") or 0.0)
-                if (oi <= 0.0 and vol <= 0.0) or iv <= 0.005 or iv > 4.0:
-                    continue
-                bid_p = float(c.get("bid") or 0.0)
-                ask_p = float(c.get("ask") or 0.0)
-                last_p = float(c.get("last_trade_price") or c.get("theo") or 0.0)
-                mid_p = (bid_p + ask_p) * 0.5 if (bid_p > 0.0 and ask_p > 0.0) else (last_p if last_p > 0.0 else 0.0)
-                t_years = max((exp_close - now_ts) / (365.0 * 86400.0), 1.0 / (365.0 * 24.0))
-                dte_days = max((exp_close - now_ts) / 86400.0, 1.0 / 24.0)
-                parsed_by_exp.setdefault(exp_ts, []).append({
-                    "strike": strike,
-                    "side": cp,
-                    "sgn": 1.0 if cp == "C" else -1.0,
-                    "oi": oi,
-                    "volume": vol,
-                    "iv": iv,
-                    "last": last_p,
-                    "bid": bid_p,
-                    "ask": ask_p,
-                    "mid": mid_p,
-                    "t_years": t_years,
-                    "dte_days": dte_days,
-                    "exp_ts": exp_ts,
-                    "contract_mult": 100.0,
-                    "is_yahoo": False,
-                })
-            if not parsed_by_exp:
-                return None
-            # Retain lean expirations in RAM on 512MB cloud containers and release raw JSON immediately
-            keep_n_exps = 8 if IS_CLOUD else 14
-            keep_exps = sorted(parsed_by_exp.keys())[:keep_n_exps]
-            trimmed_by_exp = {e_ts: parsed_by_exp[e_ts] for e_ts in keep_exps}
-            del payload, data, opts, raw, parsed_by_exp
+            now_t = time.time()
             with LOCK:
-                _CBOE_RAW_CACHE[cboe_sym] = (now_ts, spot, trimmed_by_exp)
-                cap_cboe = 4 if IS_CLOUD else 8
-                if len(_CBOE_RAW_CACHE) > cap_cboe:
-                    for old_k in sorted(_CBOE_RAW_CACHE, key=lambda k: _CBOE_RAW_CACHE[k][0])[:-cap_cboe]:
-                        _CBOE_RAW_CACHE.pop(old_k, None)
-            if IS_CLOUD:
-                gc.collect()
-            chosen_exps = keep_exps[:max_expirations]
-            contracts: list[dict] = [dict(x) for e_ts in chosen_exps for x in trimmed_by_exp[e_ts]]
-            if not contracts:
+                hit2 = _CBOE_RAW_CACHE.get(cboe_sym)
+            if hit2 and (now_t - hit2[0]) < cache_ttl:
+                spot_c, by_exp_c = hit2[1], hit2[2]
+                chosen_c = sorted(by_exp_c.keys())[:max_expirations]
+                out_c = [dict(x) for e_ts in chosen_c for x in by_exp_c[e_ts]]
+                if out_c:
+                    return spot_c, out_c, len(chosen_c)
+
+            url = f"https://cdn.cboe.com/api/global/delayed_quotes/options/{urllib.parse.quote(cboe_sym, safe='_')}.json"
+            req = urllib.request.Request(url, headers={
+                "User-Agent": eng.UA,
+                "Accept": "*/*",
+                "Referer": "https://www.cboe.com/delayed_quotes/",
+                "Origin": "https://www.cboe.com",
+                "Accept-Encoding": "gzip",
+            })
+            try:
+                with urllib.request.urlopen(req, timeout=14) as resp:
+                    raw = resp.read()
+                    if (resp.headers.get("Content-Encoding") or "").lower() == "gzip":
+                        raw = gzip.decompress(raw)
+                raw_txt = raw.decode("utf-8")
+                del raw
+                payload = json.loads(raw_txt)
+                del raw_txt
+                data = payload.get("data") or {}
+                spot = float(data.get("current_price") or data.get("last_trade_price") or data.get("close") or data.get("prev_day_close") or 0.0)
+                opts = data.get("options") or []
+                if spot <= 0.0 or not opts:
+                    return None
+                now_ts = time.time()
+                parsed_by_exp: dict[int, list[dict]] = {}
+                for c in opts:
+                    opt_s = str(c.get("option") or "").strip().upper()
+                    m = _CBOE_OPT_SYM_RE.match(opt_s)
+                    if not m:
+                        continue
+                    root, ymd, cp, strike_raw = m.group(1), m.group(2), m.group(3), m.group(4)
+                    if len(root) >= 2 and root[0] == "B" and root[1].isdigit():
+                        continue
+                    try:
+                        yy = 2000 + int(ymd[0:2])
+                        mm = int(ymd[2:4])
+                        dd = int(ymd[4:6])
+                        exp_ts = int(dt.datetime(yy, mm, dd, 0, 0, tzinfo=dt.timezone.utc).timestamp())
+                    except Exception:
+                        continue
+                    exp_close = _us_exp_close_utc(exp_ts)
+                    if exp_close < now_ts - 600.0:
+                        continue
+                    strike = int(strike_raw) / 1000.0
+                    if strike <= 0.0 or strike < spot * 0.65 or strike > spot * 1.35:
+                        continue
+                    oi = float(c.get("open_interest") or 0.0)
+                    vol = float(c.get("volume") or 0.0)
+                    iv = float(c.get("iv") or 0.0)
+                    if (oi <= 0.0 and vol <= 0.0) or iv <= 0.005 or iv > 4.0:
+                        continue
+                    bid_p = float(c.get("bid") or 0.0)
+                    ask_p = float(c.get("ask") or 0.0)
+                    last_p = float(c.get("last_trade_price") or c.get("theo") or 0.0)
+                    mid_p = (bid_p + ask_p) * 0.5 if (bid_p > 0.0 and ask_p > 0.0) else (last_p if last_p > 0.0 else 0.0)
+                    t_years = max((exp_close - now_ts) / (365.0 * 86400.0), 1.0 / (365.0 * 24.0))
+                    dte_days = max((exp_close - now_ts) / 86400.0, 1.0 / 24.0)
+                    parsed_by_exp.setdefault(exp_ts, []).append({
+                        "strike": strike,
+                        "side": cp,
+                        "sgn": 1.0 if cp == "C" else -1.0,
+                        "oi": oi,
+                        "volume": vol,
+                        "iv": iv,
+                        "last": last_p,
+                        "bid": bid_p,
+                        "ask": ask_p,
+                        "mid": mid_p,
+                        "t_years": t_years,
+                        "dte_days": dte_days,
+                        "exp_ts": exp_ts,
+                        "contract_mult": 100.0,
+                        "is_yahoo": False,
+                    })
+                if not parsed_by_exp:
+                    return None
+                keep_n_exps = 5 if IS_CLOUD else 14
+                keep_exps = sorted(parsed_by_exp.keys())[:keep_n_exps]
+                trimmed_by_exp = {e_ts: parsed_by_exp[e_ts] for e_ts in keep_exps}
+                del payload, data, opts, parsed_by_exp
+                with LOCK:
+                    _CBOE_RAW_CACHE[cboe_sym] = (now_ts, spot, trimmed_by_exp)
+                    cap_cboe = 2 if IS_CLOUD else 8
+                    if len(_CBOE_RAW_CACHE) > cap_cboe:
+                        for old_k in sorted(_CBOE_RAW_CACHE, key=lambda k: _CBOE_RAW_CACHE[k][0])[:-cap_cboe]:
+                            _CBOE_RAW_CACHE.pop(old_k, None)
+                if IS_CLOUD:
+                    _cloud_trim_mem()
+                chosen_exps = keep_exps[:max_expirations]
+                contracts: list[dict] = [dict(x) for e_ts in chosen_exps for x in trimmed_by_exp[e_ts]]
+                if not contracts:
+                    return None
+                return spot, contracts, len(chosen_exps)
+            except Exception:
                 return None
-            return spot, contracts, len(chosen_exps)
-        except Exception:
-            return None
+        finally:
+            if IS_CLOUD:
+                _CBOE_CLOUD_LOCK.release()
 
 
 def fetch_yahoo_contracts_fast(ticker: str, max_expirations: int = 10) -> tuple[float, list[dict], int]:
@@ -5984,7 +6030,7 @@ def _load_chain_bundle_unlocked(sym: str, dte_key: str, force: bool = False) -> 
     }
     with LOCK:
         CHAIN_CACHE[key] = bundle
-        cap_ch = 4 if IS_CLOUD else 10
+        cap_ch = 2 if IS_CLOUD else 10
         if len(CHAIN_CACHE) > cap_ch:
             for old_k in sorted(CHAIN_CACHE, key=lambda k: float(CHAIN_CACHE[k].get("fetched_at") or 0.0))[:-cap_ch]:
                 CHAIN_CACHE.pop(old_k, None)
@@ -6899,11 +6945,11 @@ def start_radar_thread() -> None:
 
     def _radar_loop() -> None:
         if IS_CLOUD:
-            time.sleep(6.0)
+            time.sleep(8.0)
         bg_syms = ("XAUUSD", "USTEC", "US500", "BTC", "NVDA") if IS_CLOUD else RADAR_SYMS
-        min_age = 90.0 if IS_CLOUD else 15.0
-        gap_s = 3.0 if IS_CLOUD else 0.8
-        loop_s = 30.0 if IS_CLOUD else 10.0
+        min_age = 120.0 if IS_CLOUD else 15.0
+        gap_s = 5.0 if IS_CLOUD else 0.8
+        loop_s = 40.0 if IS_CLOUD else 10.0
         while True:
             for sym in bg_syms:
                 try:
@@ -6920,6 +6966,8 @@ def start_radar_thread() -> None:
                         WS_WL_SEQ += 1
                     update_radar_from_frame(frame)
                     record_gex_snapshot(frame, force=False)
+                    if IS_CLOUD:
+                        _cloud_trim_mem()
                 except Exception:
                     pass
                 time.sleep(gap_s)
@@ -9174,8 +9222,8 @@ def ensure_frame_builder(sym_u: str, dte: str, weight: str) -> None:
                             CACHE[f"{sym_u}|{dte}|{weight}"] = (last_build_ts, frame_full)
                             if weight in ("oi", ""):
                                 CACHE[f"{sym_u}|{dte}"] = (last_build_ts, frame_full)
-                            if IS_CLOUD and len(CACHE) > 8:
-                                for old_ck in sorted(CACHE, key=lambda k: float(CACHE[k][0]))[:-8]:
+                            if IS_CLOUD and len(CACHE) > 4:
+                                for old_ck in sorted(CACHE, key=lambda k: float(CACHE[k][0]))[:-4]:
                                     CACHE.pop(old_ck, None)
                             LIVE_FRAME_CACHE[fk] = {
                                 "ver": ver,
@@ -10142,7 +10190,7 @@ def fetch_superchart_candles(symbol: str, tf: str = "m5", tail_only: bool = Fals
     }
     with LOCK:
         CANDLE_CACHE[ck] = (now_t, out)
-        cap_c = 10 if IS_CLOUD else 64
+        cap_c = 4 if IS_CLOUD else 64
         if len(CANDLE_CACHE) > cap_c:
             for ok in sorted(CANDLE_CACHE, key=lambda k: CANDLE_CACHE[k][0])[:-cap_c]:
                 CANDLE_CACHE.pop(ok, None)
@@ -10186,8 +10234,9 @@ def _bn_fetch_pages(sym_u: str, sub_iv: str, sub_sec: int, pages: int, ttl_s: fl
     if rows and ttl_s > 0:
         with LOCK:
             CVD_SUB_CACHE[ck] = (now_t, (pages, rows))
-            if len(CVD_SUB_CACHE) > 32:
-                for ok in sorted(CVD_SUB_CACHE, key=lambda k: CVD_SUB_CACHE[k][0])[:-32]:
+            cap_bn = 6 if IS_CLOUD else 32
+            if len(CVD_SUB_CACHE) > cap_bn:
+                for ok in sorted(CVD_SUB_CACHE, key=lambda k: CVD_SUB_CACHE[k][0])[:-cap_bn]:
                     CVD_SUB_CACHE.pop(ok, None)
     return rows
 
@@ -10252,7 +10301,7 @@ def _yh_fetch_sub(yh_sym: str, q_str: str, cookie_hdr: str, ttl_s: float = 0.0, 
     if data and ttl_s > 0:
         with LOCK:
             CVD_SUB_CACHE[ck] = (now_t, data)
-            cap_cs = 12 if IS_CLOUD else 32
+            cap_cs = 4 if IS_CLOUD else 32
             if len(CVD_SUB_CACHE) > cap_cs:
                 for ok in sorted(CVD_SUB_CACHE, key=lambda k: CVD_SUB_CACHE[k][0])[:-cap_cs]:
                     CVD_SUB_CACHE.pop(ok, None)
@@ -10819,7 +10868,7 @@ def fetch_cvd_series(symbol: str, tf: str = "m5") -> dict:
     if deltas:
         with LOCK:
             CVD_CACHE[ck] = (now_t, out)
-            cap_cvd = 8 if IS_CLOUD else 48
+            cap_cvd = 4 if IS_CLOUD else 48
             if len(CVD_CACHE) > cap_cvd:
                 for ok in sorted(CVD_CACHE, key=lambda k: CVD_CACHE[k][0])[:-cap_cvd]:
                     CVD_CACHE.pop(ok, None)
@@ -12652,6 +12701,7 @@ class H(BaseHTTPRequestHandler):
         if u.path == "/api/health":
             return self._send(200, json.dumps({
                 "ok": True,
+                "rss_mb": _proc_rss_mb(),
                 "oanda_configured": bool(FEEDS.get("oanda_api_key") and FEEDS.get("oanda_account_id")),
                 "tradier_configured": bool(FEEDS.get("tradier_api_key")),
                 **ollama_health(),
@@ -12806,7 +12856,7 @@ if __name__ == "__main__":
     start_radar_thread()
 
     def _startup_prewarm():
-        time.sleep(1.2 if IS_CLOUD else 0.4)
+        time.sleep(2.0 if IS_CLOUD else 0.4)
         warm_syms = ("USTEC", "US500", "XAUUSD") if IS_CLOUD else ("USTEC", "US500", "XAUUSD", "BTC")
         for s_w in warm_syms:
             if IS_CLOUD and s_w in BIQUOTE_MAP:
@@ -12814,16 +12864,18 @@ if __name__ == "__main__":
                     fetch_biquote_bars(BIQUOTE_MAP[s_w], "m5", 300, fast_only=True)
                 except Exception:
                     pass
-            try:
-                load_chain_bundle(s_w, "0dte", force=False)
-            except Exception:
-                pass
             if not IS_CLOUD:
+                try:
+                    load_chain_bundle(s_w, "0dte", force=False)
+                except Exception:
+                    pass
                 try:
                     fetch_superchart_candles(s_w, "m5", tail_only=False, fast_first=False)
                 except Exception:
                     pass
-            time.sleep(1.2 if IS_CLOUD else 0.1)
+            time.sleep(0.8 if IS_CLOUD else 0.1)
+        if IS_CLOUD:
+            _cloud_trim_mem()
 
     threading.Thread(target=_startup_prewarm, daemon=True, name="startup-prewarm").start()
     if not IS_CLOUD:

@@ -111,7 +111,7 @@ if IS_CLOUD:
         threading.stack_size(512 * 1024)
     except Exception:
         pass
-_HEAVY_REQ_SEM = threading.Semaphore(2 if IS_CLOUD else 16)
+_HEAVY_REQ_SEM = threading.Semaphore(4 if IS_CLOUD else 16)
 STREAM_INTERVAL_SEC = 0.50 if IS_CLOUD else 0.15
 DESK_INTERVAL_SEC = 0.45 if IS_CLOUD else 0.15
 RADAR_SYMS = ("XAUUSD", "USTEC", "US500", "SPX", "BTC", "NVDA")
@@ -12757,7 +12757,7 @@ class H(BaseHTTPRequestHandler):
             sym = _clean_symbol((q.get("symbol") or ["BTC"])[0])
             if not sym:
                 return self._send(400, b'{"error":"Invalid symbol"}')
-            if not _HEAVY_REQ_SEM.acquire(timeout=6.0 if IS_CLOUD else 20.0):
+            if not _HEAVY_REQ_SEM.acquire(timeout=12.0 if IS_CLOUD else 20.0):
                 return self._send(503, b'{"error":"Server busy, retry"}')
             try:
                 out_d = fetch_orderbook_walls(sym)
@@ -12798,7 +12798,7 @@ class H(BaseHTTPRequestHandler):
             sym = _clean_symbol((q.get("symbol") or ["BTC"])[0])
             if not sym:
                 return self._send(400, b'{"error":"Invalid symbol"}')
-            if not _HEAVY_REQ_SEM.acquire(timeout=6.0 if IS_CLOUD else 20.0):
+            if not _HEAVY_REQ_SEM.acquire(timeout=12.0 if IS_CLOUD else 20.0):
                 return self._send(503, b'{"error":"Server busy, retry"}')
             try:
                 out_t = fetch_orderflow_desk(sym)
@@ -12821,7 +12821,7 @@ class H(BaseHTTPRequestHandler):
             sym = _clean_symbol((q.get("symbol") or ["BTC"])[0])
             if not sym:
                 return self._send(400, b'{"error":"Invalid symbol"}')
-            if not _HEAVY_REQ_SEM.acquire(timeout=6.0 if IS_CLOUD else 20.0):
+            if not _HEAVY_REQ_SEM.acquire(timeout=12.0 if IS_CLOUD else 20.0):
                 return self._send(503, b'{"error":"Server busy, retry"}')
             try:
                 out_v = fetch_vp_refs(sym)
@@ -12836,7 +12836,7 @@ class H(BaseHTTPRequestHandler):
             if not sym:
                 return self._send(400, b'{"error":"Invalid symbol"}')
             mode = (q.get("mode") or ["auto"])[0].lower()
-            if not _HEAVY_REQ_SEM.acquire(timeout=6.0 if IS_CLOUD else 20.0):
+            if not _HEAVY_REQ_SEM.acquire(timeout=12.0 if IS_CLOUD else 20.0):
                 return self._send(503, b'{"error":"Server busy, retry"}')
             try:
                 out_hm = fetch_orderbook_heatmap(sym, mode)
@@ -12900,7 +12900,7 @@ class H(BaseHTTPRequestHandler):
             tf = (q.get("tf") or ["m5"])[0]
             tail_only = (q.get("tail") or ["0"])[0] == "1"
             fast_first = (q.get("fast") or ["0"])[0] == "1"
-            if not _HEAVY_REQ_SEM.acquire(timeout=6.0 if IS_CLOUD else 20.0):
+            if not _HEAVY_REQ_SEM.acquire(timeout=12.0 if IS_CLOUD else 20.0):
                 return self._send(503, b'{"error":"Server busy, retry"}')
             try:
                 out = fetch_superchart_candles(sym, tf, tail_only=tail_only, fast_first=fast_first)
@@ -12915,7 +12915,7 @@ class H(BaseHTTPRequestHandler):
             if not sym:
                 return self._send(400, b'{"error":"Invalid symbol"}')
             tf = (q.get("tf") or ["m5"])[0]
-            if not _HEAVY_REQ_SEM.acquire(timeout=6.0 if IS_CLOUD else 20.0):
+            if not _HEAVY_REQ_SEM.acquire(timeout=12.0 if IS_CLOUD else 20.0):
                 return self._send(503, b'{"error":"Server busy, retry"}')
             try:
                 out = fetch_cvd_series(sym, tf)

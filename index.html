@@ -6023,6 +6023,14 @@ async function loadSuperChart(sym, tf = SC.tf) {
       ? `/api/candles?symbol=${encodeURIComponent(symU)}&tf=${encodeURIComponent(tfL)}&tail=1`
       : `/api/candles?symbol=${encodeURIComponent(symU)}&tf=${encodeURIComponent(tfL)}&fast=1`;
     const res = await fetch(fastUrl, sig ? { signal: sig } : undefined);
+    if (res.status === 503 && !SC._retried503) {
+      SC._retried503 = true;
+      await new Promise((ok) => setTimeout(ok, 1200));
+      if (seq !== SC.reqSeq) return;
+      SC._retried503 = false;
+      return loadSuperChart(symU, tfL);
+    }
+    SC._retried503 = false;
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const j = await res.json();
     if (seq !== SC.reqSeq) return;
@@ -12683,6 +12691,11 @@ async function loadLiqHeatmap(sym, mode = HM.mode, opts = null) {
   HM.loading = true;
   try {
     const r = await fetch(`/api/orderbook_heatmap?symbol=${encodeURIComponent(symU)}&mode=${encodeURIComponent(modeL)}`);
+    if (r.status === 503 && seq === HM.reqSeq && HM.sym === symU) {
+      HM.loading = false;
+      setTimeout(() => { if (seq === HM.reqSeq && HM.sym === symU && !PAUSED) loadLiqHeatmap(symU, modeL); }, 1400);
+      return;
+    }
     if (!r.ok) return;
     const j = await r.json();
     if (seq !== HM.reqSeq || HM.sym !== symU || HM.mode !== modeL) return;

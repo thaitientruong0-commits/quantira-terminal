@@ -2059,7 +2059,7 @@
             <button id="scStructBtn" class="sc-pill active-green" type="button" title="Toggle Structure & Liquidity Levels (PDH/PDL/PWH/PWL, D/W Open, Asia Hi/Lo, OR30, nPOC, pVAH/pVAL)">STRUCT: ON</button>
             <button id="scCvdBtn" class="sc-pill active-green" type="button" title="Toggle Multi-Asset CVD Sub-Panel (Binance Real Δ / CME & COMEX 1m-BVC)">CVD: ON</button>
             <button id="scAbsBtn" class="sc-pill active-green" type="button" title="Toggle Heavy Absorption orbs (RED=Trapped Sellers bullish · GREEN=Trapped Buyers bearish · live updating)">HEAVY ABS: ON</button>
-            <button id="scHvnBtn" class="sc-pill active-amber" type="button" title="Toggle High Volume Nodes (HVN) from real VP with empirical Absorption & Reversal %">HVN: ON</button>
+            <button id="scHvnBtn" class="sc-pill active-amber" type="button" title="Toggle ALL high-rate High Volume Nodes (HVN) across current session, prior sessions, PD, PW & OVN VP with real empirical Absorption & Reversal %">HVN: ON</button>
             <button id="scBigBtn" class="sc-pill active-purple" type="button" title="Toggle Big Trade bubbles (>=2.2x vol, double-ring total vol inside bubble + HOLD/BREAK)">BIG TRADE: ON</button>
             <button id="scDeltaBtn" class="sc-pill active-green" type="button" title="Toggle Real-Time Per-Candle Delta Bubbles (blue=buyers, red-dark=sellers, live-moving candle)">DELTA BT: ON</button>
             <button id="scDedupeBtn" class="sc-pill active-green" type="button" title="Auto-hide smaller DELTA BT bubbles overlapping HEAVY ABS / BIG TRADE bubbles (keeps live candle)">DEDUPE BT: ON</button>
@@ -5224,20 +5224,22 @@ function _computeAbsorptionBubbles(bars, tf) {
   return out;
 }
 
-function _computeHvnZones(bars, tf) {
+function _computeHvnZones(bars, tf, isReplay = false) {
   const bn = bars ? bars.length : 0;
   const bEnd = bn ? bars[bn - 1].ts : 0;
   const cd = (SC.cvdData && SC.cvdData.symbol === SC.sym && SC.cvdData.tf === tf) ? SC.cvdData : null;
   const fpMap = (cd && cd.fp) ? cd.fp : null;
   const fpSig = cd ? `${cd.updated || ''}:${Object.keys(fpMap || {}).length}` : '';
-  if (_HVN_CACHE.dVer === SC.dataVer && _HVN_CACHE.sym === SC.sym && _HVN_CACHE.tf === tf && _HVN_CACHE.n === bn && _HVN_CACHE.endTs === bEnd && _HVN_CACHE.fpSig === fpSig && _HVN_CACHE.data) {
+  const vpSrv = (!isReplay && SC.vpRefsData && SC.vpRefsData.symbol === SC.sym) ? SC.vpRefsData : null;
+  const vpSig = vpSrv ? `${vpSrv.updated || ''}:${(vpSrv.prev_hvns || []).length}` : '';
+  if (_HVN_CACHE.dVer === SC.dataVer && _HVN_CACHE.sym === SC.sym && _HVN_CACHE.tf === tf && _HVN_CACHE.n === bn && _HVN_CACHE.endTs === bEnd && _HVN_CACHE.fpSig === fpSig && _HVN_CACHE.vpSig === vpSig && _HVN_CACHE.rp === (isReplay ? 1 : 0) && _HVN_CACHE.data) {
     return _HVN_CACHE.data;
   }
   if (!bars || bars.length < 20) return [];
   const isCry = _isCryptoSym(SC.sym);
   const fInfo = _getFeedInfo(SC.sym);
-  const start = Math.max(0, bars.length - 600);
-  let lo = Infinity, hi = -Infinity, sumRng = 0, rngCnt = 0;
+  const start = Math.max(0, bars.length - 2000);
+  let sumRng = 0, rngCnt = 0, gLo = Infinity, gHi = -Infinity;
   const items = [];
   for (let i = start; i < bars.length; i++) {
     const b = bars[i];
@@ -5268,54 +5270,14 @@ function _computeHvnZones(bars, tf) {
         bv = v * bf; sv = v - bv;
       }
     }
-    if (b.l < lo) lo = b.l;
-    if (b.h > hi) hi = b.h;
+    if (b.l < gLo) gLo = b.l;
+    if (b.h > gHi) gHi = b.h;
     items.push({ i, b, v, bv, sv });
   }
-  if (!(hi > lo) || items.length < 15) return [];
-  const nBins = 160;
-  const step = (hi - lo) / nBins;
-  const totV = new Float64Array(nBins);
-  const buyV = new Float64Array(nBins);
-  const sellV = new Float64Array(nBins);
-  const maxBarV = new Float64Array(nBins);
-  const originIdx = new Int32Array(nBins);
-  for (let m = 0; m < items.length; m++) {
-    const it = items[m];
-    const b0 = Math.max(0, Math.min(nBins - 1, Math.floor((it.b.l - lo) / step)));
-    const b1 = Math.max(b0, Math.min(nBins - 1, Math.floor((it.b.h - lo) / step)));
-    const span = b1 - b0 + 1;
-    const per = it.v / span, pb = it.bv / span, ps = it.sv / span;
-    for (let k = b0; k <= b1; k++) {
-      totV[k] += per;
-      buyV[k] += pb;
-      sellV[k] += ps;
-      if (per > maxBarV[k]) { maxBarV[k] = per; originIdx[k] = it.i; }
-    }
-  }
-  const sm = new Float64Array(nBins);
-  for (let k = 0; k < nBins; k++) {
-    const l = k > 0 ? totV[k - 1] : totV[k];
-    const r = k < nBins - 1 ? totV[k + 1] : totV[k];
-    sm[k] = 0.25 * l + 0.5 * totV[k] + 0.25 * r;
-  }
-  const nz = [];
-  for (let k = 0; k < nBins; k++) if (sm[k] > 0) nz.push(sm[k]);
-  nz.sort((a, b2) => a - b2);
-  if (!nz.length) return [];
-  const med = nz[Math.floor(nz.length * 0.5)];
-  const p72 = nz[Math.floor(nz.length * 0.72)];
-  const minPeak = Math.max(p72, med * 1.35);
-  const peaks = [];
-  for (let k = 1; k < nBins - 1; k++) {
-    if (sm[k] >= sm[k - 1] && sm[k] >= sm[k + 1] && sm[k] >= minPeak) {
-      peaks.push({ k, val: sm[k] });
-    }
-  }
-  peaks.sort((a, b2) => b2.val - a.val);
-  const avgRng = rngCnt > 0 ? (sumRng / rngCnt) : step * 2;
-  const minSep = Math.max(0.0014 * ((lo + hi) * 0.5), 1.1 * avgRng);
-  // Recent ATR(20) for empirical reversal reaction test
+  if (!(gHi > gLo) || items.length < 15) return [];
+
+  const avgRng = rngCnt > 0 ? (sumRng / rngCnt) : (gHi - gLo) / 80;
+  const minSep = Math.max(0.0014 * ((gLo + gHi) * 0.5), 1.1 * avgRng);
   let atrSum = 0, atrCnt = 0;
   for (let i = Math.max(0, bars.length - 20); i < bars.length; i++) {
     const rr = bars[i].h - bars[i].l;
@@ -5324,62 +5286,203 @@ function _computeHvnZones(bars, tf) {
   const atr = atrCnt > 0 ? (atrSum / atrCnt) : avgRng;
   const curClose = bars[bars.length - 1].c;
 
-  const zones = [];
-  for (const pk of peaks) {
-    let kLo = pk.k, kHi = pk.k;
-    while (kLo > 0 && sm[kLo - 1] >= 0.72 * pk.val && (pk.k - kLo) < 2) kLo--;
-    while (kHi < nBins - 1 && sm[kHi + 1] >= 0.72 * pk.val && (kHi - pk.k) < 2) kHi++;
-    // Clamp band to 1..4 bins
-    if (kHi - kLo + 1 > 4) kHi = kLo + 3;
-    const pLo = lo + kLo * step;
-    const pHi = lo + (kHi + 1) * step;
-    const midP = (pLo + pHi) * 0.5;
-    if (zones.some((z) => Math.abs(z.midP - midP) < minSep)) continue;
-    let vol = 0, bSum = 0, sSum = 0, oIdx = originIdx[pk.k], bestV = -1;
-    for (let k = kLo; k <= kHi; k++) {
-      vol += totV[k]; bSum += buyV[k]; sSum += sellV[k];
-      if (maxBarV[k] > bestV) { bestV = maxBarV[k]; oIdx = originIdx[k]; }
+  const _idxForTs = (ts) => {
+    if (!Number.isFinite(ts) || ts <= bars[0].ts) return 0;
+    if (ts >= bars[bars.length - 1].ts) return bars.length - 1;
+    let loI = 0, hiI = bars.length - 1;
+    while (loI < hiI) {
+      const midI = (loI + hiI) >> 1;
+      if (bars[midI].ts < ts) loI = midI + 1; else hiI = midI;
     }
-    // Real empirical touch/reversal test strictly after originIdx (zero look-ahead in Replay!)
+    return loI;
+  };
+
+  const _extractLocalPeaks = (subItems, nBins, maxNodes, srcTag, minMult = 1.30, pQuant = 0.70) => {
+    if (!subItems || subItems.length < 5) return [];
+    let lo = Infinity, hi = -Infinity;
+    for (let m = 0; m < subItems.length; m++) {
+      if (subItems[m].b.l < lo) lo = subItems[m].b.l;
+      if (subItems[m].b.h > hi) hi = subItems[m].b.h;
+    }
+    if (!(hi > lo)) return [];
+    const step = (hi - lo) / nBins;
+    const totV = new Float64Array(nBins);
+    const buyV = new Float64Array(nBins);
+    const sellV = new Float64Array(nBins);
+    const maxBarV = new Float64Array(nBins);
+    const originIdx = new Int32Array(nBins);
+    for (let m = 0; m < subItems.length; m++) {
+      const it = subItems[m];
+      const b0 = Math.max(0, Math.min(nBins - 1, Math.floor((it.b.l - lo) / step)));
+      const b1 = Math.max(b0, Math.min(nBins - 1, Math.floor((it.b.h - lo) / step)));
+      const span = b1 - b0 + 1;
+      const per = it.v / span, pb = it.bv / span, ps = it.sv / span;
+      for (let k = b0; k <= b1; k++) {
+        totV[k] += per; buyV[k] += pb; sellV[k] += ps;
+        if (per > maxBarV[k]) { maxBarV[k] = per; originIdx[k] = it.i; }
+      }
+    }
+    const sm = new Float64Array(nBins);
+    for (let k = 0; k < nBins; k++) {
+      const l = k > 0 ? totV[k - 1] : totV[k];
+      const r = k < nBins - 1 ? totV[k + 1] : totV[k];
+      sm[k] = 0.25 * l + 0.5 * totV[k] + 0.25 * r;
+    }
+    const nz = [];
+    for (let k = 0; k < nBins; k++) if (sm[k] > 0) nz.push(sm[k]);
+    nz.sort((a, b2) => a - b2);
+    if (!nz.length) return [];
+    const med = nz[Math.floor(nz.length * 0.5)];
+    const pq = nz[Math.floor(nz.length * pQuant)];
+    const minPeak = Math.max(pq, med * minMult);
+    const peaks = [];
+    for (let k = 1; k < nBins - 1; k++) {
+      if (sm[k] >= sm[k - 1] && sm[k] >= sm[k + 1] && sm[k] >= minPeak) peaks.push({ k, val: sm[k] });
+    }
+    if (!peaks.length) {
+      let bk = 0;
+      for (let k = 1; k < nBins; k++) if (sm[k] > sm[bk]) bk = k;
+      peaks.push({ k: bk, val: sm[bk] });
+    }
+    peaks.sort((a, b2) => b2.val - a.val);
+    const out = [];
+    for (const pk of peaks) {
+      let kLo = pk.k, kHi = pk.k;
+      while (kLo > 0 && sm[kLo - 1] >= 0.72 * pk.val && (pk.k - kLo) < 2) kLo--;
+      while (kHi < nBins - 1 && sm[kHi + 1] >= 0.72 * pk.val && (kHi - pk.k) < 2) kHi++;
+      if (kHi - kLo + 1 > 4) kHi = kLo + 3;
+      const pLo = lo + kLo * step, pHi = lo + (kHi + 1) * step;
+      const midP = (pLo + pHi) * 0.5;
+      if (out.some((z) => Math.abs(z.midP - midP) < minSep)) continue;
+      let vol = 0, bSum = 0, sSum = 0, oIdx = originIdx[pk.k], bestV = -1;
+      for (let k = kLo; k <= kHi; k++) {
+        vol += totV[k]; bSum += buyV[k]; sSum += sellV[k];
+        if (maxBarV[k] > bestV) { bestV = maxBarV[k]; oIdx = originIdx[k]; }
+      }
+      out.push({ pLo, pHi, midP, originIdx: oIdx, vol, buyV: bSum, sellV: sSum, src: srcTag });
+      if (out.length >= maxNodes) break;
+    }
+    return out;
+  };
+
+  // 1) Composite HVNs across ALL loaded bars (up to 2000 bars)
+  const candidates = _extractLocalPeaks(items, 160, 10, 'CUR', 1.28, 0.68);
+
+  // 2) Per-session HVNs across ALL prior sessions inside bars (up to 10 most recent sessions)
+  const sessMap = new Map();
+  for (let m = 0; m < items.length; m++) {
+    const it = items[m];
+    const ts = it.b.ts;
+    let sk;
+    if (isCry) {
+      const d = new Date(ts * 1000);
+      sk = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`;
+    } else {
+      const np = _nyParts(ts);
+      const roll = np.h >= 18 ? _nyParts(ts + 8 * 3600) : np;
+      sk = roll.dayKey || `${roll.y}-${String(roll.mo).padStart(2, '0')}-${String(roll.d).padStart(2, '0')}`;
+    }
+    let arr = sessMap.get(sk);
+    if (!arr) { arr = []; sessMap.set(sk, arr); }
+    arr.push(it);
+  }
+  const sKeys = Array.from(sessMap.keys()).sort();
+  const sStart = Math.max(0, sKeys.length - 11);
+  for (let si = sStart; si < sKeys.length - 1; si++) {
+    const ago = sKeys.length - 1 - si;
+    candidates.push(..._extractLocalPeaks(sessMap.get(sKeys[si]), 80, 3, `S-${ago}`, 1.22, 0.65));
+  }
+
+  // 3) Server multi-week Volume Profile HVNs: PD, PW, OVN (pON) & older prior days (skipped in Bar Replay for zero look-ahead)
+  if (vpSrv) {
+    const addSrvHvns = (list, tag) => {
+      if (!Array.isArray(list)) return;
+      list.forEach((nd) => {
+        if (!nd || !(nd.p_hi > nd.p_lo) || !(nd.vol > 0)) return;
+        const tUse = nd.src || tag;
+        candidates.push({
+          pLo: Number(nd.p_lo), pHi: Number(nd.p_hi), midP: Number(nd.mid),
+          originIdx: _idxForTs(Number(nd.start_ts)),
+          vol: Number(nd.vol), buyV: Number(nd.buy_v || 0), sellV: Number(nd.sell_v || 0),
+          src: tUse,
+        });
+      });
+    };
+    if (vpSrv.pw) addSrvHvns(vpSrv.pw.hvns, 'PW');
+    if (vpSrv.pd) addSrvHvns(vpSrv.pd.hvns, 'PD');
+    if (vpSrv.pon) addSrvHvns(vpSrv.pon.hvns, 'OVN');
+    if (Array.isArray(vpSrv.prev_hvns)) addSrvHvns(vpSrv.prev_hvns, 'HIST');
+  }
+
+  // Score every candidate honestly against post-origin price action inside bars
+  const maxJ = bars.length - 1;
+  const scored = candidates.map((c) => {
     let tests = 0, reversals = 0, lastTouch = -99;
-    const maxJ = bars.length - 1;
+    const oIdx = Math.max(0, Math.min(maxJ, c.originIdx || 0));
     for (let j = oIdx + 1; j <= maxJ; j++) {
       if (j - lastTouch < 3) continue;
       const bj = bars[j];
       if (bj.is_tape) continue;
-      if (bj.l <= pHi + 0.15 * atr && bj.h >= pLo - 0.15 * atr) {
+      if (bj.l <= c.pHi + 0.15 * atr && bj.h >= c.pLo - 0.15 * atr) {
         tests++;
         lastTouch = j;
-        const fromAbove = bars[Math.max(0, j - 1)].c >= midP;
+        const fromAbove = bars[Math.max(0, j - 1)].c >= c.midP;
         let held = true, rejected = false;
         const endF = Math.min(maxJ, j + 5);
         for (let f = j; f <= endF; f++) {
           const bf = bars[f];
           if (fromAbove) {
-            if (bf.c < pLo - 0.15 * atr) { held = false; break; }
-            if (bf.h >= pHi + 0.45 * atr || (f > j && bf.c >= midP + 0.25 * atr)) rejected = true;
+            if (bf.c < c.pLo - 0.15 * atr) { held = false; break; }
+            if (bf.h >= c.pHi + 0.45 * atr || (f > j && bf.c >= c.midP + 0.25 * atr)) rejected = true;
           } else {
-            if (bf.c > pHi + 0.15 * atr) { held = false; break; }
-            if (bf.l <= pLo - 0.45 * atr || (f > j && bf.c <= midP - 0.25 * atr)) rejected = true;
+            if (bf.c > c.pHi + 0.15 * atr) { held = false; break; }
+            if (bf.l <= c.pLo - 0.45 * atr || (f > j && bf.c <= c.midP - 0.25 * atr)) rejected = true;
           }
         }
         if (held && rejected) reversals++;
       }
     }
-    const absEffPct = Math.round(((2 * Math.min(bSum, sSum)) / Math.max(vol, 1e-9)) * 100);
+    const absEffPct = Math.round(((2 * Math.min(c.buyV, c.sellV)) / Math.max(c.vol, 1e-9)) * 100);
     const revPct = tests > 0 ? Math.round((reversals / tests) * 100) : null;
     const pct = tests >= 2 ? revPct : (tests === 1 ? Math.round(0.60 * revPct + 0.40 * absEffPct) : absEffPct);
-    const buyPct = Math.round((bSum / Math.max(vol, 1e-9)) * 100);
-    const domSide = curClose >= midP ? (Math.abs(curClose - midP) <= step ? (bSum >= sSum ? 'bull' : 'bear') : 'bull') : 'bear';
-    zones.push({
-      pLo, pHi, midP, originIdx: oIdx, vol, buyV: bSum, sellV: sSum, buyPct,
-      absEffPct, tests, reversals, revPct, pct, domSide, tier: 'secondary',
-    });
-    if (zones.length >= 6) break;
+    const buyPct = Math.round((c.buyV / Math.max(c.vol, 1e-9)) * 100);
+    const domSide = curClose >= c.midP ? (Math.abs(curClose - c.midP) <= Math.max(c.pHi - c.pLo, atr * 0.1) ? (c.buyV >= c.sellV ? 'bull' : 'bear') : 'bull') : 'bear';
+    return {
+      ...c, originIdx: oIdx, buyPct, absEffPct, tests, reversals, revPct, pct, domSide,
+      sources: [c.src],
+    };
+  });
+
+  // Merge overlapping bands: keep highest-rate / highest-volume band and union all confluent source tags!
+  scored.sort((a, b2) => (b2.pct - a.pct) || (b2.vol - a.vol));
+  const merged = [];
+  for (const cand of scored) {
+    const hit = merged.find((z) => Math.abs(z.midP - cand.midP) < minSep);
+    if (hit) {
+      if (!hit.sources.includes(cand.src)) hit.sources.push(cand.src);
+      if (cand.originIdx < hit.originIdx) hit.originIdx = cand.originIdx;
+      if (cand.vol > hit.vol) hit.vol = cand.vol;
+    } else {
+      merged.push(cand);
+    }
   }
-  zones.sort((a, b2) => b2.vol - a.vol);
-  zones.forEach((z, idx) => { z.tier = (z.pct >= 62 || idx < 2) ? 'primary' : 'secondary'; });
-  _HVN_CACHE = { dVer: SC.dataVer, ver: SC.barsVer, sym: SC.sym, tf, n: bn, endTs: bEnd, fpSig, data: zones };
+
+  // Keep ALL high-rate HVNs (pct >= 65%; relax to >= 60% if < 4; fallback top 2 by vol so chart is never blank)
+  let picked = merged.filter((z) => z.pct >= 65);
+  if (picked.length < 4) picked = merged.filter((z) => z.pct >= 60);
+  if (picked.length < 2) {
+    const byVol = merged.slice().sort((a, b2) => b2.vol - a.vol).slice(0, 2);
+    byVol.forEach((z) => { if (!picked.includes(z)) picked.push(z); });
+  }
+  const srcRank = (s) => (s === 'PW' ? 0 : (s === 'PD' ? 1 : (s === 'OVN' ? 2 : (s === 'CUR' ? 3 : 4))));
+  picked.forEach((z) => {
+    z.sources.sort((a, b2) => srcRank(a) - srcRank(b2));
+    z.srcLabel = z.sources.length > 2 ? `${z.sources[0]}+${z.sources.length - 1}` : z.sources.join('·');
+    z.tier = (z.pct >= 75 || z.sources.length >= 2) ? 'primary' : 'secondary';
+  });
+  picked.sort((a, b2) => (b2.pct - a.pct) || (b2.sources.length - a.sources.length) || (b2.vol - a.vol));
+  const zones = picked.slice(0, 18);
+  _HVN_CACHE = { dVer: SC.dataVer, ver: SC.barsVer, sym: SC.sym, tf, n: bn, endTs: bEnd, fpSig, vpSig, rp: isReplay ? 1 : 0, data: zones };
   return zones;
 }
 
@@ -7275,7 +7378,7 @@ function renderSuperChart(d) {
   SC._drawnHvns = [];
   const _hvnLabelsPending = [];
   if (SC.showHvn) {
-    const _hvnZones = _computeHvnZones(bars, SC.tf);
+    const _hvnZones = _computeHvnZones(bars, SC.tf, isReplay);
     _hvnZones.forEach((z) => {
       if (z.pHi < viewLo || z.pLo > viewHi) return;
       const x0 = Math.max(padL, xOfIdx(z.originIdx));
@@ -7284,11 +7387,13 @@ function renderSuperChart(d) {
       let yTop = yOfP(z.pHi), yBot = yOfP(z.pLo);
       if (yBot - yTop < 7) { yTop = yMid - 3.5; yBot = yMid + 3.5; }
       const isPri = z.tier === 'primary';
+      const hasOvn = Array.isArray(z.sources) && z.sources.includes('OVN');
+      const hasPw = Array.isArray(z.sources) && z.sources.includes('PW');
       ctx.save();
-      ctx.fillStyle = isPri ? 'rgba(180, 120, 32, 0.20)' : 'rgba(59, 130, 246, 0.16)';
+      ctx.fillStyle = isPri ? 'rgba(180, 120, 32, 0.21)' : (hasOvn ? 'rgba(147, 51, 234, 0.14)' : 'rgba(59, 130, 246, 0.14)');
       ctx.fillRect(x0, yTop, Math.max(0, x1 - x0), yBot - yTop);
-      ctx.strokeStyle = isPri ? 'rgba(180, 120, 32, 0.55)' : 'rgba(59, 130, 246, 0.48)';
-      ctx.lineWidth = 0.9;
+      ctx.strokeStyle = isPri ? 'rgba(180, 120, 32, 0.58)' : (hasOvn ? 'rgba(147, 51, 234, 0.48)' : (hasPw ? 'rgba(29, 78, 216, 0.52)' : 'rgba(59, 130, 246, 0.45)'));
+      ctx.lineWidth = isPri ? 1.0 : 0.85;
       ctx.beginPath();
       ctx.moveTo(x0, yTop); ctx.lineTo(x1, yTop);
       ctx.moveTo(x0, yBot); ctx.lineTo(x1, yBot);
@@ -7296,9 +7401,10 @@ function renderSuperChart(d) {
       ctx.restore();
       const pillTxtV = _fmtVolShort(z.vol);
       const pillTxtP = `${z.pct}%`;
-      const hitBox = { x0, x1, yTop, yBot, pillX0: x1 - 76, pillX1: x1 - 4, pillY: yMid, z };
+      const srcTxt = z.srcLabel || 'CUR';
+      const hitBox = { x0, x1, yTop, yBot, pillX0: x1 - 108, pillX1: x1 - 4, pillY: yMid, z };
       SC._drawnHvns.push(hitBox);
-      _hvnLabelsPending.push({ y: yMid, volTxt: pillTxtV, pctTxt: pillTxtP, isBull: z.domSide === 'bull', isPri, hitBox });
+      _hvnLabelsPending.push({ y: yMid, srcTxt, volTxt: pillTxtV, pctTxt: pillTxtP, isBull: z.domSide === 'bull', isPri, hasOvn, hasPw, hitBox });
     });
   }
 
@@ -8355,23 +8461,27 @@ function renderSuperChart(d) {
       }
       usedPillY.push(py);
       const sep = ' | ';
+      const srcSp = `${hp.srcTxt} `;
+      const wSrc = ctx.measureText(srcSp).width;
       const wV = ctx.measureText(hp.volTxt).width;
       const wS = ctx.measureText(sep).width;
       const wP = ctx.measureText(hp.pctTxt).width;
-      const tw = wV + wS + wP + 10;
+      const tw = wSrc + wV + wS + wP + 10;
       const px0 = padL + pw - tw - 4;
       ctx.fillStyle = 'rgba(255, 255, 255, 0.94)';
       ctx.fillRect(px0, py - 7, tw, 14);
-      ctx.strokeStyle = hp.isPri ? 'rgba(180, 120, 32, 0.72)' : 'rgba(59, 130, 246, 0.65)';
-      ctx.lineWidth = 1.0;
+      ctx.strokeStyle = hp.isPri ? 'rgba(180, 120, 32, 0.78)' : (hp.hasOvn ? 'rgba(147, 51, 234, 0.65)' : (hp.hasPw ? 'rgba(29, 78, 216, 0.68)' : 'rgba(59, 130, 246, 0.62)'));
+      ctx.lineWidth = hp.isPri ? 1.15 : 0.95;
       ctx.strokeRect(px0, py - 7, tw, 14);
       ctx.textAlign = 'left';
+      ctx.fillStyle = hp.isPri ? '#b45309' : (hp.hasOvn ? '#7e22ce' : (hp.hasPw ? '#1d4ed8' : '#0f766e'));
+      ctx.fillText(srcSp, px0 + 5, py + 0.5);
       ctx.fillStyle = '#1e293b';
-      ctx.fillText(hp.volTxt, px0 + 5, py + 0.5);
+      ctx.fillText(hp.volTxt, px0 + 5 + wSrc, py + 0.5);
       ctx.fillStyle = '#64748b';
-      ctx.fillText(sep, px0 + 5 + wV, py + 0.5);
+      ctx.fillText(sep, px0 + 5 + wSrc + wV, py + 0.5);
       ctx.fillStyle = hp.isBull ? '#059669' : '#dc2626';
-      ctx.fillText(hp.pctTxt, px0 + 5 + wV + wS, py + 0.5);
+      ctx.fillText(hp.pctTxt, px0 + 5 + wSrc + wV + wS, py + 0.5);
       hp.hitBox.pillX0 = px0;
       hp.hitBox.pillX1 = px0 + tw;
       hp.hitBox.pillY = py;
@@ -8666,8 +8776,9 @@ function renderSuperChart(d) {
       if (hitH) {
         const z = hitH.z;
         const absHit = _absAllRaw.some((a) => a.isAbs && a.p >= z.pLo * 0.9992 && a.p <= z.pHi * 1.0008);
+        const srcList = Array.isArray(z.sources) ? z.sources.join(', ') : (z.srcLabel || 'CUR');
         const hLines = [
-          `HVN ZONE (${z.tier === 'primary' ? 'PRIMARY' : 'SECONDARY'}) · ${z.domSide === 'bull' ? 'SUPPORT' : 'RESISTANCE'} · ${z.pct}%`,
+          `HVN [${srcList}] (${z.tier === 'primary' ? 'HIGH' : 'MED'}) · ${z.domSide === 'bull' ? 'SUPPORT' : 'RESISTANCE'} · ${z.pct}%`,
           `Range: ${fmtP(z.pLo)} – ${fmtP(z.pHi)}  (Mid ${fmtP(z.midP)})`,
           `Volume: ${_fmtVolShort(z.vol)} ${_ofUnitLabel(SC.sym)} · Buy ${z.buyPct}% / Sell ${100 - z.buyPct}%`,
           `Abs Eff (2×min/vol): ${z.absEffPct}% · Reversal Rate: ${z.tests > 0 ? `${z.reversals}/${z.tests} (${z.revPct}%)` : 'Untested yet'}`,

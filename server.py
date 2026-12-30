@@ -3439,6 +3439,90 @@ def _is_market_open_now(sym: str, ts_sec: float | None = None) -> tuple[bool, st
     return False, "CLOSED"
 
 
+def _extract_hvns_from_bars(bars_slice: list[dict], lo: float, hi: float, n_bins: int = 160, max_nodes: int = 6) -> list[dict]:
+    """Extract real smoothed High Volume Node (HVN) bands with origin_ts and directional flow."""
+    if not bars_slice or not (hi > lo):
+        return []
+    step = (hi - lo) / n_bins
+    tot_v = [0.0] * n_bins
+    buy_v = [0.0] * n_bins
+    sell_v = [0.0] * n_bins
+    max_bv = [0.0] * n_bins
+    orig_ts = [float(bars_slice[0]["ts"])] * n_bins
+    for b in bars_slice:
+        v = float(b.get("v") or 0.0)
+        if v <= 0:
+            continue
+        bl = float(b["l"])
+        bh = float(b["h"])
+        bc = float(b["c"])
+        rng = max(0.0, bh - bl)
+        bf = max(0.05, min(0.95, (bc - bl) / rng)) if rng > 0 else 0.5
+        bv = v * bf
+        sv = v - bv
+        b0 = max(0, min(n_bins - 1, int((bl - lo) / step)))
+        b1 = max(b0, min(n_bins - 1, int((bh - lo) / step)))
+        span = b1 - b0 + 1
+        per, pb, ps = v / span, bv / span, sv / span
+        bts = float(b["ts"])
+        for k in range(b0, b1 + 1):
+            tot_v[k] += per
+            buy_v[k] += pb
+            sell_v[k] += ps
+            if per > max_bv[k]:
+                max_bv[k] = per
+                orig_ts[k] = bts
+    sm = [
+        0.25 * (tot_v[k - 1] if k > 0 else tot_v[k])
+        + 0.5 * tot_v[k]
+        + 0.25 * (tot_v[k + 1] if k < n_bins - 1 else tot_v[k])
+        for k in range(n_bins)
+    ]
+    nz = sorted(x for x in sm if x > 0)
+    if not nz:
+        return []
+    med = nz[len(nz) // 2]
+    p68 = nz[int(len(nz) * 0.68)]
+    min_peak = max(p68, med * 1.28)
+    peaks = [(k, sm[k]) for k in range(1, n_bins - 1) if sm[k] >= sm[k - 1] and sm[k] >= sm[k + 1] and sm[k] >= min_peak]
+    if not peaks:
+        best_k = max(range(n_bins), key=lambda k: sm[k])
+        peaks = [(best_k, sm[best_k])]
+    peaks.sort(key=lambda x: -x[1])
+    min_sep = max((hi - lo) * 0.045, step * 3.0)
+    nodes: list[dict] = []
+    for pk_k, pk_val in peaks:
+        k_lo = pk_k
+        k_hi = pk_k
+        while k_lo > 0 and sm[k_lo - 1] >= 0.72 * pk_val and (pk_k - k_lo) < 2:
+            k_lo -= 1
+        while k_hi < n_bins - 1 and sm[k_hi + 1] >= 0.72 * pk_val and (k_hi - pk_k) < 2:
+            k_hi += 1
+        if k_hi - k_lo + 1 > 4:
+            k_hi = k_lo + 3
+        p_lo = lo + k_lo * step
+        p_hi = lo + (k_hi + 1) * step
+        mid_p = (p_lo + p_hi) * 0.5
+        if any(abs(nd["mid"] - mid_p) < min_sep for nd in nodes):
+            continue
+        h_vol = sum(tot_v[k] for k in range(k_lo, k_hi + 1))
+        h_buy = sum(buy_v[k] for k in range(k_lo, k_hi + 1))
+        h_sell = sum(sell_v[k] for k in range(k_lo, k_hi + 1))
+        best_orig_k = max(range(k_lo, k_hi + 1), key=lambda k: max_bv[k])
+        nodes.append({
+            "p_lo": round(p_lo, 4),
+            "p_hi": round(p_hi, 4),
+            "mid": round(mid_p, 4),
+            "vol": round(h_vol, 2),
+            "buy_v": round(h_buy, 2),
+            "sell_v": round(h_sell, 2),
+            "start_ts": orig_ts[best_orig_k],
+        })
+        if len(nodes) >= max_nodes:
+            break
+    return nodes
+
+
 def _calc_vp_summary_py(bars_slice: list[dict], n_bins: int = 800, va_frac: float = 0.70, label: str = "") -> dict | None:
     """Exact 800-row / 70% Value Area volume profile summary matching frontend SVP math."""
     if not bars_slice or len(bars_slice) < 3:
@@ -3511,6 +3595,7 @@ def _calc_vp_summary_py(bars_slice: list[dict], n_bins: int = 800, va_frac: floa
         "vah": round(lo + (hi_b + 1) * step, 2),
         "val": round(lo + lo_b * step, 2),
         "lvns": lvns,
+        "hvns": _extract_hvns_from_bars(bars_slice, lo, hi, n_bins=160, max_nodes=6),
         "bars": len(bars_slice),
         "vol": round(tot_v, 2),
     }
@@ -3695,10 +3780,12 @@ def fetch_vp_refs(symbol: str) -> dict:
 
     pd_res = None
     if d_keys:
-        if len(d_keys) >= 2 and (mkt_open_vp and (d_keys[-1] == now_dk or day_map[d_keys[-1]][-1]["ts"] >= now_t - 900.0)):
-            pd_pick = d_keys[-2]
+        vol_d_keys = [k for k in d_keys if sum(1 for x in day_map[k] if x["v"] > 0) >= 2]
+        cand_dk = vol_d_keys or d_keys
+        if len(cand_dk) >= 2 and (mkt_open_vp and (cand_dk[-1] == now_dk or day_map[cand_dk[-1]][-1]["ts"] >= now_t - 900.0)):
+            pd_pick = cand_dk[-2]
         else:
-            pd_pick = d_keys[-1]
+            pd_pick = cand_dk[-1]
         pd_res = _calc_vp_summary_py(day_map[pd_pick], 800, 0.70, pd_pick)
 
     pw_res = None
@@ -3816,12 +3903,27 @@ def fetch_vp_refs(symbol: str) -> dict:
             struct_refs["w_open"] = round(float(cur_w_list[0].get("o", cur_w_list[0]["c"])), 4)
             struct_refs["w_key"] = w_keys[-1]
 
+    # Real HVNs from up to 6 earlier completed sessions (beyond PD/PW/pON, zero extra API calls!)
+    prev_hvns: list[dict] = []
+    if d_keys:
+        pd_k_ex = pd_pick if "pd_pick" in locals() else ""
+        prior_dks = [k for k in d_keys if k != pd_k_ex and k != now_dk][-6:]
+        for p_dk in prior_dks:
+            p_bars = day_map.get(p_dk) or []
+            if len(p_bars) < 6:
+                continue
+            p_lo_d = min(x["l"] for x in p_bars)
+            p_hi_d = max(x["h"] for x in p_bars)
+            for nd in _extract_hvns_from_bars(p_bars, p_lo_d, p_hi_d, n_bins=120, max_nodes=3):
+                prev_hvns.append({**nd, "src": p_dk[5:]})
+
     out = {
         "symbol": sym_u,
         "source": source_lbl,
         "pd": pd_res,
         "pw": pw_res,
         "pon": pon_res,
+        "prev_hvns": prev_hvns[-18:],
         "struct": struct_refs,
         "days_covered": len(d_keys),
         "weeks_covered": len(w_keys),

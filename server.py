@@ -127,6 +127,37 @@ def _cloud_trim_mem() -> None:
         pass
 
 
+def _proc_mem_diag() -> dict:
+    out: dict[str, object] = {}
+    try:
+        with open("/proc/self/status", "r", encoding="utf-8") as fh:
+            for ln in fh:
+                if ln.startswith(("VmRSS:", "VmHWM:", "VmSize:")):
+                    k, v = ln.split(":", 1)
+                    out[k.lower()] = round(int(v.strip().split()[0]) / 1024.0, 1)
+    except Exception:
+        pass
+    t_names: dict[str, int] = {}
+    for th in threading.enumerate():
+        nm = re.sub(r"-\d+$", "", th.name or "Thread").split("-")[0]
+        t_names[nm] = t_names.get(nm, 0) + 1
+    with LOCK:
+        duka_ticks = sum(len(v[1]) for v in DUKA_HOUR_CACHE.values())
+        hm_slices = sum(len(v) for v in OB_HEATMAP_HIST.values()) + sum(len(v) for v in OB_HEATMAP_COARSE.values())
+        caches = {
+            "CACHE": len(CACHE), "CHAIN": len(CHAIN_CACHE), "CBOE": len(_CBOE_RAW_CACHE),
+            "RADAR": len(RADAR_CACHE), "CANDLE": len(CANDLE_CACHE), "CVD": len(CVD_CACHE),
+            "CVD_SUB": len(CVD_SUB_CACHE), "DUKA_H": len(DUKA_HOUR_CACHE), "DUKA_TICKS": duka_ticks,
+            "TV_BARS": len(TV_BARS_CACHE), "BQ_BARS": len(_BQ_BARS_CACHE),
+            "HM_KEYS": len(OB_HEATMAP_HIST), "HM_SLICES": hm_slices,
+            "LIVE_FR": len(LIVE_FRAME_CACHE), "CVD_1S_MIN": len(CVD_1S_MIN),
+            "TAPE": len(TAPE_CACHE), "OPT_FLOW": len(OPT_FLOW_CACHE),
+            "VP_REFS": len(VP_REFS_CACHE), "SKEW": len(SKEW_CACHE),
+            "HIST": len(HIST_CACHE), "EM": len(EM_STATS_CACHE),
+        }
+    return {"mem": out, "threads": threading.active_count(), "thread_groups": t_names, "caches": caches}
+
+
 def _proc_rss_mb() -> float | None:
     try:
         with open("/proc/self/status", "r", encoding="utf-8") as fh:
@@ -1240,7 +1271,7 @@ def _fetch_duka_jetta_hour(duka_sym: str, hour_ts: int) -> list[tuple[int, float
         del raw, j, times, bids, asks, bvs, avs
         with LOCK:
             DUKA_HOUR_CACHE[ck] = (now_t, out)
-            cap_dk = 6 if IS_CLOUD else 48
+            cap_dk = 4 if IS_CLOUD else 48
             if len(DUKA_HOUR_CACHE) > cap_dk:
                 for ok_k in sorted(DUKA_HOUR_CACHE, key=lambda k: DUKA_HOUR_CACHE[k][0])[:-cap_dk]:
                     DUKA_HOUR_CACHE.pop(ok_k, None)
@@ -2426,7 +2457,7 @@ def _ob_heatmap_recorder_loop() -> None:
                 )
         except Exception as _rec_e:
             print(f"[hm-rec] {_rec_e}", flush=True)
-        if IS_CLOUD and (loop_i % 25 == 0):
+        if IS_CLOUD and (loop_i % 5 == 0):
             _cloud_trim_mem()
         elapsed = time.time() - t0
         time.sleep(max(0.25, interval - elapsed))
@@ -3985,6 +4016,11 @@ def fetch_orderflow_desk(symbol: str) -> dict:
     if hit and (now_t - hit[0]) < 15.0:
         return hit[1]
 
+    # Evict oversized per-symbol caches on 512MB cloud containers
+    if IS_CLOUD and len(TAPE_CACHE) > 4:
+        with LOCK:
+            for ok_t in sorted(TAPE_CACHE, key=lambda k: TAPE_CACHE[k][0])[:-4]:
+                TAPE_CACHE.pop(ok_t, None)
     # 1) Cboe 4-Venue Real Matching-Engine Prints (QQQ, SPY, NVDA, AAPL, ...) merged with millisecond timestamps
     if sym_u in CBOE_BOOK_SYMS:
         cb = _fetch_cboe_multi_book(sym_u)
@@ -11452,7 +11488,7 @@ def _fetch_macro_headlines() -> list[dict]:
         res_list.sort(key=lambda x: x["ts"], reverse=True)
         return res_list
 
-    with ThreadPoolExecutor(max_workers=6) as ex:
+    with ThreadPoolExecutor(max_workers=(2 if IS_CLOUD else 6)) as ex:
         for batch in ex.map(_pull, feeds):
             dedup: list[dict] = []
             for h in batch:
@@ -12699,13 +12735,17 @@ class H(BaseHTTPRequestHandler):
                 return self._send(500, json.dumps({"error": str(e)}).encode("utf-8"))
 
         if u.path == "/api/health":
-            return self._send(200, json.dumps({
+            want_diag = (q.get("diag") or ["0"])[0] == "1"
+            payload_h = {
                 "ok": True,
                 "rss_mb": _proc_rss_mb(),
                 "oanda_configured": bool(FEEDS.get("oanda_api_key") and FEEDS.get("oanda_account_id")),
                 "tradier_configured": bool(FEEDS.get("tradier_api_key")),
                 **ollama_health(),
-            }).encode())
+            }
+            if want_diag:
+                payload_h["diag"] = _proc_mem_diag()
+            return self._send(200, json.dumps(payload_h).encode())
 
         if u.path == "/api/radar":
             with LOCK:

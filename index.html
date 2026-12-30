@@ -12663,7 +12663,15 @@ async function loadLiqHeatmap(sym, mode = HM.mode, opts = null) {
     HM.binPendingTr = [];
     HM.tapeTimes = [];
     HM.wsEvents = [];
+    HM.wsKind = ''; HM.hlCoin = ''; HM.hlFine = null; HM.hlWide = null;
     HM.lastSlicePushMs = 0;
+    const _hmT = (id, txt) => { const n = document.getElementById(id); if (n) n.textContent = txt; };
+    _hmT('hmQuote', 'Bid — · Ask —');
+    _hmT('hmSrcBadge', `Connecting ${symU}…`);
+    _hmT('hmMeta', '—');
+    ['hmGbook', 'hmGvol', 'hmGabs', 'hmGpace'].forEach((id) => _hmT(id, '—'));
+    const pbClr = document.getElementById('hmPerfBadge');
+    if (pbClr) { pbClr.className = 'hm-live-pill is-off'; pbClr.textContent = '● SYNCING'; }
     const hud = document.getElementById('hmHud');
     if (hud) hud.textContent = `Connecting ${symU} ${modeL === 'ecn' ? 'native Cboe / ECN book' : 'direct Exchange WS L2'}…`;
     _hmConnectDirectWs(symU, modeL);

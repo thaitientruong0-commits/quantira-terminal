@@ -1381,23 +1381,35 @@ def _fetch_duka_jetta_recent_ticks(
     # Step back at most max_probe_back hours to find the latest active market hour (handles weekend/holiday close)
     cand_hours = [anchor_h - i * 3600 for i in range(max(1, n_hours))]
     fetched: dict[int, list[tuple[int, float, float, float, float]]] = {}
-    dk_workers = 2 if IS_CLOUD else 8
-    with ThreadPoolExecutor(max_workers=min(dk_workers, len(cand_hours))) as ex:
-        futs = {h: ex.submit(_fetch_duka_jetta_hour, duka_sym, h) for h in cand_hours}
-        for h, fu in futs.items():
+    if IS_CLOUD:
+        for h in cand_hours:
             try:
-                fetched[h] = fu.result() or []
+                fetched[h] = _fetch_duka_jetta_hour(duka_sym, h) or []
             except Exception:
                 fetched[h] = []
-    if not any(fetched.values()) and max_probe_back > n_hours:
-        extra_h = [anchor_h - i * 3600 for i in range(n_hours, max_probe_back)]
-        with ThreadPoolExecutor(max_workers=min(dk_workers, len(extra_h))) as ex:
-            futs = {h: ex.submit(_fetch_duka_jetta_hour, duka_sym, h) for h in extra_h}
+        if not any(fetched.values()) and max_probe_back > n_hours:
+            for h in [anchor_h - i * 3600 for i in range(n_hours, max_probe_back)]:
+                try:
+                    fetched[h] = _fetch_duka_jetta_hour(duka_sym, h) or []
+                except Exception:
+                    fetched[h] = []
+    else:
+        with ThreadPoolExecutor(max_workers=min(8, len(cand_hours))) as ex:
+            futs = {h: ex.submit(_fetch_duka_jetta_hour, duka_sym, h) for h in cand_hours}
             for h, fu in futs.items():
                 try:
                     fetched[h] = fu.result() or []
                 except Exception:
                     fetched[h] = []
+        if not any(fetched.values()) and max_probe_back > n_hours:
+            extra_h = [anchor_h - i * 3600 for i in range(n_hours, max_probe_back)]
+            with ThreadPoolExecutor(max_workers=min(8, len(extra_h))) as ex:
+                futs = {h: ex.submit(_fetch_duka_jetta_hour, duka_sym, h) for h in extra_h}
+                for h, fu in futs.items():
+                    try:
+                        fetched[h] = fu.result() or []
+                    except Exception:
+                        fetched[h] = []
     # Also fetch earlier hours before the first active hour if we only grabbed the close edge
     active_h = sorted(h for h, r in fetched.items() if r)
     if not active_h:
@@ -1408,15 +1420,24 @@ def _fetch_duka_jetta_recent_ticks(
     if len(active_h) < n_hours:
         min_a = active_h[0]
         fill_h = [min_a - i * 3600 for i in range(1, n_hours - len(active_h) + 1)]
-        with ThreadPoolExecutor(max_workers=min(2 if IS_CLOUD else 4, len(fill_h))) as ex:
-            futs = {h: ex.submit(_fetch_duka_jetta_hour, duka_sym, h) for h in fill_h}
-            for h, fu in futs.items():
+        if IS_CLOUD:
+            for h in fill_h:
                 try:
-                    rows = fu.result() or []
+                    rows = _fetch_duka_jetta_hour(duka_sym, h) or []
                     if rows:
                         fetched[h] = rows
                 except Exception:
                     pass
+        else:
+            with ThreadPoolExecutor(max_workers=min(4, len(fill_h))) as ex:
+                futs = {h: ex.submit(_fetch_duka_jetta_hour, duka_sym, h) for h in fill_h}
+                for h, fu in futs.items():
+                    try:
+                        rows = fu.result() or []
+                        if rows:
+                            fetched[h] = rows
+                    except Exception:
+                        pass
     all_ticks: list[tuple[int, float, float, float, float]] = []
     for h in sorted(fetched):
         if fetched[h]:
@@ -4091,7 +4112,7 @@ def fetch_orderflow_desk(symbol: str) -> dict:
 
     with LOCK:
         hit = TAPE_CACHE.get(sym_u)
-    if hit and (now_t - hit[0]) < 15.0:
+    if hit and (now_t - hit[0]) < (30.0 if IS_CLOUD else 15.0):
         return hit[1]
 
     # Evict oversized per-symbol caches on 512MB cloud containers
@@ -12736,12 +12757,15 @@ class H(BaseHTTPRequestHandler):
             sym = _clean_symbol((q.get("symbol") or ["BTC"])[0])
             if not sym:
                 return self._send(400, b'{"error":"Invalid symbol"}')
+            if not _HEAVY_REQ_SEM.acquire(timeout=6.0 if IS_CLOUD else 20.0):
+                return self._send(503, b'{"error":"Server busy, retry"}')
             try:
-                with _HEAVY_REQ_SEM:
-                    out_d = fetch_orderbook_walls(sym)
+                out_d = fetch_orderbook_walls(sym)
                 return self._send(200, json.dumps(out_d).encode("utf-8"))
             except Exception as e:
                 return self._send(500, json.dumps({"error": str(e)}).encode("utf-8"))
+            finally:
+                _HEAVY_REQ_SEM.release()
 
         if u.path == "/api/hl_l2":
             sym = _clean_symbol((q.get("symbol") or ["BTC"])[0])
@@ -12774,12 +12798,15 @@ class H(BaseHTTPRequestHandler):
             sym = _clean_symbol((q.get("symbol") or ["BTC"])[0])
             if not sym:
                 return self._send(400, b'{"error":"Invalid symbol"}')
+            if not _HEAVY_REQ_SEM.acquire(timeout=6.0 if IS_CLOUD else 20.0):
+                return self._send(503, b'{"error":"Server busy, retry"}')
             try:
-                with _HEAVY_REQ_SEM:
-                    out_t = fetch_orderflow_desk(sym)
+                out_t = fetch_orderflow_desk(sym)
                 return self._send(200, json.dumps(out_t, separators=(",", ":")).encode("utf-8"))
             except Exception as e:
                 return self._send(500, json.dumps({"error": str(e)}).encode("utf-8"))
+            finally:
+                _HEAVY_REQ_SEM.release()
 
         if u.path == "/api/option_flow":
             sym = _clean_symbol((q.get("symbol") or ["BTC"])[0])
@@ -12794,24 +12821,30 @@ class H(BaseHTTPRequestHandler):
             sym = _clean_symbol((q.get("symbol") or ["BTC"])[0])
             if not sym:
                 return self._send(400, b'{"error":"Invalid symbol"}')
+            if not _HEAVY_REQ_SEM.acquire(timeout=6.0 if IS_CLOUD else 20.0):
+                return self._send(503, b'{"error":"Server busy, retry"}')
             try:
-                with _HEAVY_REQ_SEM:
-                    out_v = fetch_vp_refs(sym)
+                out_v = fetch_vp_refs(sym)
                 return self._send(200, json.dumps(out_v, separators=(",", ":")).encode("utf-8"))
             except Exception as e:
                 return self._send(500, json.dumps({"error": str(e)}).encode("utf-8"))
+            finally:
+                _HEAVY_REQ_SEM.release()
 
         if u.path == "/api/orderbook_heatmap":
             sym = _clean_symbol((q.get("symbol") or ["BTC"])[0])
             if not sym:
                 return self._send(400, b'{"error":"Invalid symbol"}')
             mode = (q.get("mode") or ["auto"])[0].lower()
+            if not _HEAVY_REQ_SEM.acquire(timeout=6.0 if IS_CLOUD else 20.0):
+                return self._send(503, b'{"error":"Server busy, retry"}')
             try:
-                with _HEAVY_REQ_SEM:
-                    out_hm = fetch_orderbook_heatmap(sym, mode)
+                out_hm = fetch_orderbook_heatmap(sym, mode)
                 return self._send(200, json.dumps(out_hm, separators=(",", ":")).encode("utf-8"))
             except Exception as e:
                 return self._send(500, json.dumps({"error": str(e)}).encode("utf-8"))
+            finally:
+                _HEAVY_REQ_SEM.release()
 
         if u.path == "/api/em_stats":
             sym = _clean_symbol((q.get("symbol") or ["BTC"])[0])
@@ -12867,24 +12900,30 @@ class H(BaseHTTPRequestHandler):
             tf = (q.get("tf") or ["m5"])[0]
             tail_only = (q.get("tail") or ["0"])[0] == "1"
             fast_first = (q.get("fast") or ["0"])[0] == "1"
+            if not _HEAVY_REQ_SEM.acquire(timeout=6.0 if IS_CLOUD else 20.0):
+                return self._send(503, b'{"error":"Server busy, retry"}')
             try:
-                with _HEAVY_REQ_SEM:
-                    out = fetch_superchart_candles(sym, tf, tail_only=tail_only, fast_first=fast_first)
+                out = fetch_superchart_candles(sym, tf, tail_only=tail_only, fast_first=fast_first)
                 return self._send(200, json.dumps(out, separators=(",", ":")).encode("utf-8"))
             except Exception as e:
                 return self._send(500, json.dumps({"error": str(e)}).encode("utf-8"))
+            finally:
+                _HEAVY_REQ_SEM.release()
 
         if u.path == "/api/cvd":
             sym = _clean_symbol((q.get("symbol") or ["USTEC"])[0])
             if not sym:
                 return self._send(400, b'{"error":"Invalid symbol"}')
             tf = (q.get("tf") or ["m5"])[0]
+            if not _HEAVY_REQ_SEM.acquire(timeout=6.0 if IS_CLOUD else 20.0):
+                return self._send(503, b'{"error":"Server busy, retry"}')
             try:
-                with _HEAVY_REQ_SEM:
-                    out = fetch_cvd_series(sym, tf)
+                out = fetch_cvd_series(sym, tf)
                 return self._send(200, json.dumps(out, separators=(",", ":")).encode("utf-8"))
             except Exception as e:
                 return self._send(500, json.dumps({"error": str(e)}).encode("utf-8"))
+            finally:
+                _HEAVY_REQ_SEM.release()
 
         if u.path == "/api/corr":
             try:

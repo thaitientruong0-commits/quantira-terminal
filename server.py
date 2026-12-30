@@ -102,6 +102,10 @@ def _atomic_write_text(path: Path, text: str) -> None:
                     pass
 COOKIE_NAME = "gex_sess"
 IS_CLOUD = bool(os.environ.get("RENDER") or os.environ.get("SPACE_ID") or os.environ.get("CLOUD_PUBLIC") == "1")
+# Single shared SSLContext + urllib opener: prevents OpenSSL load_default_certs() leaking ~2-4MB C-heap per HTTPS call on Linux!
+_SHARED_SSL_CTX = ssl.create_default_context()
+urllib.request.install_opener(urllib.request.build_opener(urllib.request.HTTPSHandler(context=_SHARED_SSL_CTX)))
+_DUKA_CLOUD_LOCK = threading.Lock()
 if IS_CLOUD:
     try:
         threading.stack_size(512 * 1024)
@@ -1045,7 +1049,7 @@ def _tv_ws_connect(timeout: float = 5.0) -> tuple[ssl.SSLSocket, bytes]:
     path = "/socket.io/websocket?from=chart%2F"
     raw_sock = socket.create_connection((host, 443), timeout=timeout)
     try:
-        ctx = ssl.create_default_context()
+        ctx = _SHARED_SSL_CTX
         ssock = ctx.wrap_socket(raw_sock, server_hostname=host)
     except Exception:
         try:
@@ -1287,60 +1291,73 @@ def _fetch_duka_jetta_hour(duka_sym: str, hour_ts: int) -> list[tuple[int, float
         ttl = 4.0 if is_cur_hour else (3600.0 if hit[1] else 300.0)
         if (now_t - hit[0]) < ttl:
             return hit[1]
-    url = f"https://jetta.dukascopy.com/v1/ticks/{duka_sym}/{h_key}"
+    if IS_CLOUD:
+        _DUKA_CLOUD_LOCK.acquire()
     try:
-        req = urllib.request.Request(
-            url,
-            headers={"User-Agent": eng.UA, "Referer": "https://www.dukascopy.com/", "Accept": "application/json"},
-        )
-        with urllib.request.urlopen(req, timeout=4.5) as resp:
-            if resp.status != 200:
-                return hit[1] if hit else []
-            raw = resp.read()
-        j = json.loads(raw.decode("utf-8"))
-        times = j.get("times") or []
-        bids = j.get("bids") or []
-        asks = j.get("asks") or []
-        bvs = j.get("bidVolumes") or []
-        avs = j.get("askVolumes") or []
-        n = min(len(times), len(bids), len(asks), len(bvs), len(avs))
-        if n <= 0 or j.get("bid") is None or j.get("ask") is None:
+        if IS_CLOUD:
+            now_t = time.time()
             with LOCK:
-                DUKA_HOUR_CACHE[ck] = (now_t, [])
-            return []
-        t_cur = int(j["timestamp"])
-        mult = float(j.get("multiplier") or 0.001)
-        b_cur = float(j["bid"])
-        a_cur = float(j["ask"])
-        out: list[tuple[int, float, float, float, float]] = []
-        for idx in range(n):
-            t_cur += int(times[idx])
-            b_cur += float(bids[idx]) * mult
-            a_cur += float(asks[idx]) * mult
-            bv = max(0.0, float(bvs[idx] or 0.0))
-            av = max(0.0, float(avs[idx] or 0.0))
-            if b_cur > 0 and a_cur >= b_cur:
-                out.append((t_cur, b_cur, a_cur, bv, av))
-        del raw, j, times, bids, asks, bvs, avs
-        with LOCK:
-            DUKA_HOUR_CACHE[ck] = (now_t, out)
-            cap_dk = 4 if IS_CLOUD else 48
-            if len(DUKA_HOUR_CACHE) > cap_dk:
-                for ok_k in sorted(DUKA_HOUR_CACHE, key=lambda k: DUKA_HOUR_CACHE[k][0])[:-cap_dk]:
-                    DUKA_HOUR_CACHE.pop(ok_k, None)
-            if IS_CLOUD and len(DUKA_HOUR_CACHE) > 2:
-                tot_dk = sum(len(v[1]) for v in DUKA_HOUR_CACHE.values())
-                if tot_dk > 45000:
-                    for ok_k in sorted(DUKA_HOUR_CACHE, key=lambda k: DUKA_HOUR_CACHE[k][0]):
-                        if ok_k == ck or len(DUKA_HOUR_CACHE) <= 2 or tot_dk <= 45000:
-                            break
-                        tot_dk -= len(DUKA_HOUR_CACHE[ok_k][1])
+                hit2 = DUKA_HOUR_CACHE.get(ck)
+            if hit2:
+                ttl2 = 4.0 if is_cur_hour else (3600.0 if hit2[1] else 300.0)
+                if (now_t - hit2[0]) < ttl2:
+                    return hit2[1]
+            hit = hit2 or hit
+        url = f"https://jetta.dukascopy.com/v1/ticks/{duka_sym}/{h_key}"
+        try:
+            req = urllib.request.Request(
+                url,
+                headers={"User-Agent": eng.UA, "Referer": "https://www.dukascopy.com/", "Accept": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=4.5) as resp:
+                if resp.status != 200:
+                    return hit[1] if hit else []
+                raw = resp.read()
+            j = json.loads(raw.decode("utf-8"))
+            times = j.get("times") or []
+            bids = j.get("bids") or []
+            asks = j.get("asks") or []
+            bvs = j.get("bidVolumes") or []
+            avs = j.get("askVolumes") or []
+            n = min(len(times), len(bids), len(asks), len(bvs), len(avs))
+            if n <= 0 or j.get("bid") is None or j.get("ask") is None:
+                with LOCK:
+                    DUKA_HOUR_CACHE[ck] = (now_t, [])
+                return []
+            t_cur = int(j["timestamp"])
+            mult = float(j.get("multiplier") or 0.001)
+            b_cur = float(j["bid"])
+            a_cur = float(j["ask"])
+            out: list[tuple[int, float, float, float, float]] = []
+            for idx in range(n):
+                t_cur += int(times[idx])
+                b_cur += float(bids[idx]) * mult
+                a_cur += float(asks[idx]) * mult
+                bv = max(0.0, float(bvs[idx] or 0.0))
+                av = max(0.0, float(avs[idx] or 0.0))
+                if b_cur > 0 and a_cur >= b_cur:
+                    out.append((t_cur, b_cur, a_cur, bv, av))
+            del raw, j, times, bids, asks, bvs, avs
+            with LOCK:
+                DUKA_HOUR_CACHE[ck] = (now_t, out)
+                cap_dk = 4 if IS_CLOUD else 48
+                if len(DUKA_HOUR_CACHE) > cap_dk:
+                    for ok_k in sorted(DUKA_HOUR_CACHE, key=lambda k: DUKA_HOUR_CACHE[k][0])[:-cap_dk]:
                         DUKA_HOUR_CACHE.pop(ok_k, None)
-        if IS_CLOUD and len(out) > 20000:
-            _cloud_trim_mem()
-        return out
-    except Exception:
-        return hit[1] if hit else []
+                if IS_CLOUD and len(DUKA_HOUR_CACHE) > 2:
+                    tot_dk = sum(len(v[1]) for v in DUKA_HOUR_CACHE.values())
+                    if tot_dk > 45000:
+                        for ok_k in sorted(DUKA_HOUR_CACHE, key=lambda k: DUKA_HOUR_CACHE[k][0]):
+                            if ok_k == ck or len(DUKA_HOUR_CACHE) <= 2 or tot_dk <= 45000:
+                                break
+                            tot_dk -= len(DUKA_HOUR_CACHE[ok_k][1])
+                            DUKA_HOUR_CACHE.pop(ok_k, None)
+            return out
+        except Exception:
+            return hit[1] if hit else []
+    finally:
+        if IS_CLOUD:
+            _DUKA_CLOUD_LOCK.release()
 
 
 def _fetch_duka_jetta_recent_ticks(
@@ -7079,7 +7096,7 @@ def start_radar_thread() -> None:
 def _ws_connect(host: str, path: str, timeout: float = 8.0) -> tuple[ssl.SSLSocket, bytes]:
     raw_sock = socket.create_connection((host, 443), timeout=timeout)
     try:
-        ctx = ssl.create_default_context()
+        ctx = _SHARED_SSL_CTX
         ssock = ctx.wrap_socket(raw_sock, server_hostname=host)
     except Exception:
         try:
@@ -7687,7 +7704,7 @@ def _biquote_ws_loop() -> None:
             tok = neg.get("connectionToken")
             if not tok:
                 raise RuntimeError("missing biquote token")
-            ctx = ssl.create_default_context()
+            ctx = _SHARED_SSL_CTX
             raw = socket.create_connection(("biquote.io", 443), timeout=8.0)
             sock = ctx.wrap_socket(raw, server_hostname="biquote.io")
             sock.settimeout(30.0)
@@ -7806,7 +7823,7 @@ def _hyperliquid_ws_loop() -> None:
     while True:
         sock = None
         try:
-            ctx = ssl.create_default_context()
+            ctx = _SHARED_SSL_CTX
             raw = socket.create_connection(("api.hyperliquid.xyz", 443), timeout=8.0)
             sock = ctx.wrap_socket(raw, server_hostname="api.hyperliquid.xyz")
             sock.settimeout(30.0)
@@ -7930,7 +7947,7 @@ def _ctrader_ws_loop() -> None:
         host = "live.ctraderapi.com" if env == "live" else "demo.ctraderapi.com"
         sock = None
         try:
-            ctx = ssl.create_default_context()
+            ctx = _SHARED_SSL_CTX
             raw = socket.create_connection((host, 5036), timeout=10.0)
             sock = ctx.wrap_socket(raw, server_hostname=host)
             sock.settimeout(30.0)

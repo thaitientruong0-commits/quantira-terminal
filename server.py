@@ -149,7 +149,7 @@ def _cloud_trim_mem() -> None:
         pass
 
 
-def _proc_mem_diag() -> dict:
+def _proc_mem_diag(deep: bool = False) -> dict:
     out: dict[str, object] = {}
     try:
         with open("/proc/self/status", "r", encoding="utf-8") as fh:
@@ -160,6 +160,7 @@ def _proc_mem_diag() -> dict:
     except Exception:
         pass
     t_names: dict[str, int] = {}
+    t_by_id = {th.ident: th.name for th in threading.enumerate()}
     for th in threading.enumerate():
         nm = re.sub(r"-\d+$", "", th.name or "Thread").split("-")[0]
         t_names[nm] = t_names.get(nm, 0) + 1
@@ -177,7 +178,37 @@ def _proc_mem_diag() -> dict:
             "VP_REFS": len(VP_REFS_CACHE), "SKEW": len(SKEW_CACHE),
             "HIST": len(HIST_CACHE), "EM": len(EM_STATS_CACHE),
         }
-    return {"mem": out, "threads": threading.active_count(), "thread_groups": t_names, "caches": caches}
+    res: dict[str, object] = {"mem": out, "threads": threading.active_count(), "thread_groups": t_names, "caches": caches}
+    if deep:
+        locs: dict[str, int] = {}
+        try:
+            for tid, fr in sys._current_frames().items():
+                stk = []
+                cur = fr
+                depth = 0
+                while cur is not None and depth < 4:
+                    fn = os.path.basename(cur.f_code.co_filename or "")
+                    if "server.py" in fn or depth == 0:
+                        stk.append(f"{cur.f_code.co_name}:{cur.f_lineno}")
+                    cur = cur.f_back
+                    depth += 1
+                key = f"{re.sub(r'-\d+$', '', t_by_id.get(tid) or 'T').split('-')[0]}[{' -> '.join(stk[:3])}]"
+                locs[key] = locs.get(key, 0) + 1
+        except Exception as _fe:
+            locs["err"] = str(_fe)  # type: ignore[assignment]
+        res["frames"] = dict(sorted(locs.items(), key=lambda kv: -kv[1])[:18]) if isinstance(next(iter(locs.values()), 0), int) else locs
+        tcnt: dict[str, int] = {}
+        try:
+            objs = gc.get_objects()
+            res["gc_objs"] = len(objs)
+            for o in objs:
+                tn = type(o).__name__
+                tcnt[tn] = tcnt.get(tn, 0) + 1
+            res["top_types"] = dict(sorted(tcnt.items(), key=lambda kv: -kv[1])[:12])
+            del objs
+        except Exception:
+            pass
+    return res
 
 
 def _proc_rss_mb() -> float | None:
@@ -12775,7 +12806,7 @@ class H(BaseHTTPRequestHandler):
                 return self._send(500, json.dumps({"error": str(e)}).encode("utf-8"))
 
         if u.path == "/api/health":
-            want_diag = (q.get("diag") or ["0"])[0] == "1"
+            d_lvl = (q.get("diag") or ["0"])[0]
             payload_h = {
                 "ok": True,
                 "rss_mb": _proc_rss_mb(),
@@ -12783,8 +12814,8 @@ class H(BaseHTTPRequestHandler):
                 "tradier_configured": bool(FEEDS.get("tradier_api_key")),
                 **ollama_health(),
             }
-            if want_diag:
-                payload_h["diag"] = _proc_mem_diag()
+            if d_lvl in ("1", "2"):
+                payload_h["diag"] = _proc_mem_diag(deep=(d_lvl == "2"))
             return self._send(200, json.dumps(payload_h).encode())
 
         if u.path == "/api/radar":

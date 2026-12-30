@@ -118,8 +118,8 @@ HL_L2_MAP: dict[str, str] = {
     "BTC": "BTC", "ETH": "ETH",
     "XAUUSD": "xyz:GOLD", "XAU": "xyz:GOLD", "GOLD": "xyz:GOLD", "GC": "xyz:GOLD",
     "XAGUSD": "xyz:SILVER", "XAG": "xyz:SILVER",
-    "USTEC": "xyz:XYZ100", "NAS100": "xyz:XYZ100", "NQ": "xyz:XYZ100", "NDX": "xyz:XYZ100", "QQQ": "xyz:XYZ100",
-    "US500": "xyz:SP500", "ES": "xyz:SP500", "SPX": "xyz:SP500", "SPXW": "xyz:SP500", "SPY": "xyz:SP500",
+    "USTEC": "xyz:XYZ100", "NAS100": "xyz:XYZ100", "NQ": "xyz:XYZ100", "NDX": "xyz:XYZ100",
+    "US500": "xyz:SP500", "ES": "xyz:SP500", "SPX": "xyz:SP500", "SPXW": "xyz:SP500",
     "NVDA": "xyz:NVDA", "AAPL": "xyz:AAPL", "TSLA": "xyz:TSLA",
     "EURUSD": "xyz:EUR", "CL": "xyz:CL",
 }
@@ -2729,7 +2729,7 @@ def fetch_orderbook_heatmap(symbol: str, mode: str = "auto") -> dict:
             with OB_HEATMAP_SEED_LOCK:
                 ok_s, s_lbl, m_cls = _seed_ob_heatmap_duka(sym_u, hkey, ref_mid)
                 if ok_s:
-                    src_lbl = f"{src_lbl} + {s_lbl}"
+                    src_lbl = s_lbl if (not src_lbl or src_lbl == "Unavailable") else f"{src_lbl} + {s_lbl}"
                     market_closed_hist = m_cls
         if live_ob.get("supported") and live_ob.get("bids") and live_ob.get("asks"):
             if unit_mode == "interbank_tiers":
@@ -2746,6 +2746,9 @@ def fetch_orderbook_heatmap(symbol: str, mode: str = "auto") -> dict:
             OB_HEATMAP_META[hkey]["touch_s"] = now_t
         slices = list(OB_HEATMAP_HIST.get(hkey) or ())
         coarse_slices = list(OB_HEATMAP_COARSE.get(hkey) or ())
+        meta_now = dict(OB_HEATMAP_META.get(hkey) or {})
+    if (not src_lbl or src_lbl == "Unavailable") and meta_now.get("source"):
+        src_lbl = str(meta_now["source"])
 
     # On native ECN mode, check if resting quote sizes are constant/uniform (e.g. Dukascopy USATECH 220/290)
     if slices:
@@ -3095,7 +3098,12 @@ def compute_em_stats(symbol: str) -> dict:
 
 def get_watchlist_snapshot() -> dict:
     items = []
-    for sym in RADAR_SYMS:
+    wl_syms = ("XAUUSD", "USTEC", "US500", "BTC", "NVDA") if IS_CLOUD else RADAR_SYMS
+    if IS_CLOUD:
+        with LOCK:
+            if "SPX" in RADAR_CACHE or "SPX|0dte" in CACHE or "SPX|0dte|oi" in CACHE:
+                wl_syms = RADAR_SYMS
+    for sym in wl_syms:
         with LOCK:
             rc = RADAR_CACHE.get(sym)
             fc = CACHE.get(f"{sym}|0dte") or CACHE.get(f"{sym}|0dte|oi")
@@ -12277,6 +12285,7 @@ class H(BaseHTTPRequestHandler):
         last_wl_seq = -1
         last_wl_push = 0.0
         last_opt_poll = 0.0
+        last_depth_poll = 0.0
         last_tradfi_desk_poll = 0.0
         last_beat = 0.0
         last_ob_t = 0
@@ -12313,14 +12322,15 @@ class H(BaseHTTPRequestHandler):
                         last_tape_seq = cur_tape_seq
                         last_tradfi_desk_poll = t0
                         did_heavy_init = IS_CLOUD and last_opt_seq == -1
+                    if (t0 - last_opt_poll) >= 5.0 or last_opt_seq == -1:
+                        patch["option_flow"] = fetch_option_flow(sym_u)
+                        last_opt_seq = 0
+                        last_opt_poll = t0
                     if not did_heavy_init:
-                        if cur_depth_seq != last_depth_seq or (t0 - last_opt_poll) >= 5.0:
+                        if cur_depth_seq != last_depth_seq or (t0 - last_depth_poll) >= 5.0:
                             patch["depth"] = fetch_orderbook_walls(sym_u)
                             last_depth_seq = cur_depth_seq
-                        if (t0 - last_opt_poll) >= 5.0 or last_opt_seq == -1:
-                            patch["option_flow"] = fetch_option_flow(sym_u)
-                            last_opt_seq = 0
-                            last_opt_poll = t0
+                            last_depth_poll = t0
 
                 if (cur_wl_seq != last_wl_seq and (t0 - last_wl_push) >= (2.0 if IS_CLOUD else 0.5)) or last_wl_seq == -1:
                     patch["watchlist"] = get_watchlist_snapshot()

@@ -769,13 +769,13 @@
   .hm-legend { display: inline-flex; align-items: center; gap: 6px; color: #94a3b8; font-size: 9.5px; }
   .hm-grad-bar {
     width: 136px; height: 9px; border-radius: 999px; border: 1px solid rgba(255,255,255,0.22);
-    background: linear-gradient(90deg, #091926 0%, #0c3554 16%, #115e8a 34%, #1c8ab2 52%, #ffd824 68%, #f55d11 80%, #da1616 90%, #ffffff 100%);
+    background: linear-gradient(90deg, #0b1117 0%, #10243d 18%, #1d4b7a 36%, #3c80a8 54%, #aebec6 68%, #e8d05a 80%, #f58c1b 90%, #dc1818 100%);
   }
   .hm-stage {
-    position: relative; width: 100%; background: #091926;
+    position: relative; width: 100%; background: #0b1117;
     border: 1px solid #2b313a; border-radius: 6px; overflow: hidden;
   }
-  #cvLiqHeatmap { display: block; width: 100%; height: 600px; background: #091926; cursor: crosshair; }
+  #cvLiqHeatmap { display: block; width: 100%; height: 600px; background: #0b1117; cursor: crosshair; }
   .hm-hud {
     position: absolute; left: 8px; top: 4px; z-index: 4; pointer-events: none;
     font-family: 'JetBrains Mono', monospace; font-size: 9.5px; font-weight: 600; color: rgba(226, 232, 240, 0.85);
@@ -2273,23 +2273,23 @@
       <div class="hm-right">
         <button class="hm-btn" data-hmwin="60" type="button">1m</button>
         <button class="hm-btn" data-hmwin="120" type="button">2m</button>
-        <button class="hm-btn" data-hmwin="300" type="button">5m</button>
-        <button class="hm-btn active" data-hmwin="900" type="button">15m</button>
+        <button class="hm-btn active" data-hmwin="300" type="button">5m</button>
+        <button class="hm-btn" data-hmwin="900" type="button">15m</button>
         <button class="hm-btn" data-hmwin="1800" type="button">30m</button>
         <label style="display:inline-flex;align-items:center;gap:3px;font-family:'JetBrains Mono',monospace;font-size:9.2px;color:#94a3b8;margin:0 2px;" title="Lower cutoff (Bookmap noise floor: hides small orders so big walls stand out)">
           <span>CUT</span>
-          <input id="hmCut" class="hm-slider" style="width:52px;" type="range" min="0" max="0.75" step="0.02" value="0.04" />
+          <input id="hmCut" class="hm-slider" style="width:52px;" type="range" min="0" max="0.75" step="0.02" value="0.06" />
         </label>
-        <label style="display:inline-flex;align-items:center;gap:3px;font-family:'JetBrains Mono',monospace;font-size:9.2px;color:#94a3b8;margin:0 2px;" title="Upper contrast gain (makes major resting walls glow yellow/orange/crimson/white)">
+        <label style="display:inline-flex;align-items:center;gap:3px;font-family:'JetBrains Mono',monospace;font-size:9.2px;color:#94a3b8;margin:0 2px;" title="Upper contrast gain (rescales highest visible liquidity to bright red)">
           <span>GAIN</span>
-          <input id="hmContrast" class="hm-slider" style="width:52px;" type="range" min="0.4" max="3.0" step="0.05" value="1.05" />
+          <input id="hmContrast" class="hm-slider" style="width:52px;" type="range" min="0.4" max="3.0" step="0.05" value="1.0" />
         </label>
         <button id="hmBubBtn" class="hm-btn active-green" type="button">DOTS</button>
-        <button id="hmBaBtn" class="hm-btn" type="button">B/A</button>
+        <button id="hmBaBtn" class="hm-btn active" type="button">B/A</button>
         <button id="hmVwapBtn" class="hm-btn" type="button">VWAP</button>
         <button id="hmPsBtn" class="hm-btn" type="button">PULL/STK</button>
         <button id="hmSvpBtn" class="hm-btn active" type="button">SVP</button>
-        <button id="hmCvdBtn" class="hm-btn" type="button">CVD</button>
+        <button id="hmCvdBtn" class="hm-btn active-green" type="button">CVD</button>
         <button id="hmZoomOut" class="hm-btn" type="button" title="Zoom out price">−</button>
         <button id="hmZoomIn" class="hm-btn" type="button" title="Zoom in price">+</button>
         <button id="hmFitBtn" class="hm-btn" type="button" title="Fit Y axis to visible price & walls">FIT Y</button>
@@ -11959,8 +11959,8 @@ const _HM_HL_MAP = {
 const _HM_BIN_MAP = { BTC: 'BTCUSDT', ETH: 'ETHUSDT' };
 
 const HM = {
-  sym: '', mode: 'auto', winSec: 900, cut: 0.04, contrast: 1.05,
-  showBubbles: true, showBa: false, showVwap: false, showPullStack: false, showSvp: true, showCvd: false,
+  sym: '', mode: 'auto', winSec: 300, cut: 0.06, contrast: 1.0,
+  showBubbles: true, showBa: true, showVwap: false, showPullStack: false, showSvp: true, showCvd: true,
   full: false, data: null, loading: false, reqSeq: 0, timer: 0, loopId: 0,
   yLo: 0, yHi: 0, yAuto: true, ySnap: true, hoverX: -1, hoverY: -1, drag: null, prevMid: 0, midDir: 0,
   _geom: null,
@@ -11977,15 +11977,16 @@ const HM = {
 };
 
 const _HM_LUT = (() => {
+  // Exact official Bookmap gradient from video 8AaFSdjsZbY (LOW -> HIGH = CRIMSON RED)
   const stops = [
-    [0.00, [9, 25, 38]],
-    [0.16, [12, 53, 84]],
-    [0.34, [17, 94, 138]],
-    [0.52, [28, 138, 178]],
-    [0.68, [255, 216, 36]],
-    [0.80, [245, 93, 17]],
-    [0.90, [218, 22, 22]],
-    [1.00, [255, 255, 255]],
+    [0.00, [11, 17, 23]],
+    [0.18, [16, 36, 61]],
+    [0.36, [29, 75, 122]],
+    [0.54, [60, 128, 168]],
+    [0.68, [174, 190, 198]],
+    [0.80, [232, 208, 90]],
+    [0.90, [245, 140, 27]],
+    [1.00, [220, 24, 24]],
   ];
   const lut = new Array(256);
   for (let i = 0; i < 256; i++) {
@@ -12627,7 +12628,7 @@ function renderLiqHeatmap() {
   }
   const ctx = cv.getContext('2d');
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.fillStyle = '#091926';
+  ctx.fillStyle = '#0b1117';
   ctx.fillRect(0, 0, cw, ch);
 
   const hud = document.getElementById('hmHud');
@@ -12664,31 +12665,33 @@ function renderLiqHeatmap() {
   let slices = srcAll.filter((s) => s.t >= winStart - 20000);
   if (!slices.length) slices = [fineSl[fineSl.length - 1]];
 
-  // Exact reference right-panel layout: [Heatmap] | gap | SVP (right-aligned) | PRICE | BOOK | [PULL/STK opt]
-  const svpW = HM.showSvp ? 54 : 0;
-  const axisW = 62;
-  const bookW = 64;
+  // Exact Bookmap 8AaFSdjsZbY right-side order: [Heatmap + Live Window] | PRICE | COB | SVP ▾ | [P/S opt]
+  const axisW = 64;
+  const cobW = 68;
+  const svpW = HM.showSvp ? 68 : 0;
   const psW = HM.showPullStack ? 56 : 0;
-  const panelGap = 14;
-  const rightTotal = panelGap + svpW + axisW + bookW + psW;
+  const rightTotal = axisW + cobW + svpW + psW;
   const plotW = Math.max(160, cw - rightTotal);
-  const padT = 16;
+  const padT = 18;
   const padB = 18;
-  const cvdH = HM.showCvd ? 74 : 0;
+  const cvdH = HM.showCvd ? 84 : 0;
   const cvdGap = HM.showCvd ? 4 : 0;
   const plotH = Math.max(180, ch - padT - padB - cvdH - cvdGap);
-  const cvdTop = padT + plotH + cvdGap;
+  const timeY = padT + plotH;
+  const cvdTop = timeY + padB + cvdGap;
 
-  // Heatmap fills ~97% cleanly to live edge (just like Bookmap reference!)
-  const liveDivX = Math.floor(plotW * 0.965);
+  // Solid 1px vertical white live divider line (~9% live market window on right, exact video spec!)
+  const liveDivX = Math.floor(plotW * 0.905);
   const xOfT = (tMs) => ((tMs - winStart) / winSpanMs) * liveDivX;
 
   const liveB = (d.live_book && d.live_book.bids) || [];
   const liveA = (d.live_book && d.live_book.asks) || [];
   const curMid = d.mid || slices[slices.length - 1].m || 100;
+  const curBb = d.best_bid || slices[slices.length - 1].bb || curMid;
+  const curBa = d.best_ask || slices[slices.length - 1].ba || curMid;
   const step = d.step || _hmDefaultStep(HM.sym, curMid);
 
-  // Reference-framed Auto-Y (shows rich ~40-100 tick depth around active price path)
+  // Dynamic Bookmap Auto-Y framing
   if (HM.yAuto || !(HM.yHi > HM.yLo)) {
     let lo = curMid > 0 ? curMid : Infinity, hi = curMid > 0 ? curMid : -Infinity;
     slices.forEach((s) => {
@@ -12705,9 +12708,9 @@ function renderLiqHeatmap() {
     }
     if (!(hi > lo)) { lo = curMid * 0.9988; hi = curMid * 1.0012; }
     const rawRange = Math.max(0, hi - lo);
-    const minSpan = Math.max(step * 38, curMid * 0.0018);
-    const maxSpan = Math.max(minSpan * 1.4, curMid * 0.0044);
-    const span = Math.min(maxSpan, Math.max(minSpan, rawRange * 1.45));
+    const minSpan = Math.max(step * 28, curMid * 0.0014);
+    const maxSpan = Math.max(minSpan * 1.4, curMid * 0.0038);
+    const span = Math.min(maxSpan, Math.max(minSpan, rawRange * 1.65));
     let center = (lo + hi) * 0.5;
     if (curMid > 0 && Math.abs(curMid - center) > span * 0.34) center = curMid;
     const tLo = center - span * 0.5;
@@ -12726,7 +12729,7 @@ function renderLiqHeatmap() {
   const yOfP = (p) => padT + (1 - (p - yLo) / ySpan) * plotH;
   const pOfY = (y) => yHi - ((y - padT) / plotH) * ySpan;
 
-  // Adaptive Bookmap intensity curve (balanced teal-blue ocean mist + blazing yellow/crimson/white top walls)
+  // Dynamic relative Bookmap scaling: HIGHEST visible resting size in [yLo, yHi] is painted RED!
   const visQs = [];
   const sampleStep = slices.length > 140 ? Math.ceil(slices.length / 120) : 1;
   for (let i = 0; i < slices.length; i += sampleStep) {
@@ -12737,15 +12740,15 @@ function renderLiqHeatmap() {
   liveB.forEach(([p, q]) => { if (p >= yLo && p <= yHi && q > 0) visQs.push(q); });
   liveA.forEach(([p, q]) => { if (p >= yLo && p <= yHi && q > 0) visQs.push(q); });
   visQs.sort((a, b) => a - b);
-  const maxQ = visQs.length ? visQs[visQs.length - 1] : 1;
-  const p98Q = visQs.length ? visQs[Math.floor(visQs.length * 0.985)] : maxQ;
+  const p988Q = visQs.length ? visQs[Math.floor(visQs.length * 0.988)] : 1;
   const lowCut = visQs.length ? visQs[Math.floor(visQs.length * Math.min(0.85, HM.cut))] : 0;
-  const hiCut = Math.max(lowCut * 1.12 + 1e-9, p98Q / Math.max(0.35, HM.contrast));
+  // Scale dynamically against top ~1.2% visible liquidity so zooming in turns new top walls crimson RED!
+  const hiCut = Math.max(lowCut * 1.1 + 1e-9, p988Q / Math.max(0.35, HM.contrast));
   const _hmNorm = (q) => {
     if (d.uniform_lots) return 0.24;
     if (q <= lowCut) return 0;
     const lin = Math.max(0, Math.min(1, (q - lowCut) / Math.max(hiCut - lowCut, 1e-9)));
-    return Math.pow(lin, 1.05);
+    return Math.pow(lin, 0.72);
   };
 
   // Clip main heatmap area
@@ -12772,12 +12775,11 @@ function renderLiqHeatmap() {
   }
   ctx.setLineDash([]);
 
-  // Two-layer Bookmap renderer: misty blue-teal ocean depth + razor-thin yellow/orange/red/white laser walls!
+  // Pixel-sharp single horizontal band per price tick (hard top/bottom edges & sharp vertical striations!)
   const invY = plotH / ySpan;
   const yLoPad = yLo - step * 2, yHiPad = yHi + step * 2;
   const tickPx = Math.max(1.8, step * invY);
-  const maxHalfPx = d.uniform_lots ? 0.85 : Math.max(1.4, Math.min(20, tickPx * 0.58));
-  const laserHalfPx = Math.max(1.1, Math.min(2.4, tickPx * 0.28));
+  const maxHalfPx = d.uniform_lots ? 0.85 : Math.max(1.2, Math.min(22, tickPx * 0.52));
   const isUnif = Boolean(d.uniform_lots);
   const invDenom = 1 / Math.max(hiCut - lowCut, 1e-9);
   const _drawBandArr = (arr, x0, w, isAsk) => {
@@ -12795,35 +12797,28 @@ function renderLiqHeatmap() {
       if (!(q > 0)) continue;
       const yc = padT + (yHi - p) * invY;
       if (isUnif) {
-        ctx.fillRect(x0, yc - maxHalfPx, w, Math.max(1.2, maxHalfPx * 2));
+        ctx.fillRect(x0, Math.floor(yc - maxHalfPx), w, Math.max(1, Math.ceil(maxHalfPx * 2)));
         continue;
       }
       if (q <= lowCut) continue;
-      const nrm = Math.pow(Math.min(1, (q - lowCut) * invDenom), 1.05);
+      const nrm = Math.pow(Math.min(1, (q - lowCut) * invDenom), 0.72);
       if (nrm < 0.02) continue;
       let topY = yc - maxHalfPx, botY = yc + maxHalfPx;
-      const capLim = maxHalfPx * 1.45;
+      const capLim = maxHalfPx * 1.15;
       if (k > 0) {
         const dp = (arr[k - 1][0] - p) * invY;
-        const cap = Math.min(capLim, Math.max(1.1, Math.abs(dp) * 0.54));
+        const cap = Math.min(capLim, Math.max(1.0, Math.abs(dp) * 0.50));
         if (dp > 0) topY = yc - cap; else botY = yc + cap;
       }
       if (k + 1 < n) {
         const dn = (arr[k + 1][0] - p) * invY;
-        const cap = Math.min(capLim, Math.max(1.1, Math.abs(dn) * 0.54));
+        const cap = Math.min(capLim, Math.max(1.0, Math.abs(dn) * 0.50));
         if (dn > 0) topY = yc - cap; else botY = yc + cap;
       }
-      // Layer 1: misty oceanic teal-blue depth backdrop (capped at cyan so NO chunky yellow/red slabs!)
-      const mistIdx = (Math.min(0.56, nrm) * 255) | 0;
-      const mistFs = _HM_LUT[mistIdx];
-      if (mistFs !== lastFs) { ctx.fillStyle = mistFs; lastFs = mistFs; }
-      ctx.fillRect(x0, topY, w, Math.max(1.2, botY - topY));
-      // Layer 2: razor-sharp Bookmap horizontal laser core ONLY for real major resting walls!
-      if (nrm >= 0.56) {
-        const coreFs = _HM_LUT[(nrm * 255) | 0];
-        if (coreFs !== lastFs) { ctx.fillStyle = coreFs; lastFs = coreFs; }
-        ctx.fillRect(x0, yc - laserHalfPx, w, laserHalfPx * 2);
-      }
+      const fs = _HM_LUT[(nrm * 255) | 0];
+      if (fs !== lastFs) { ctx.fillStyle = fs; lastFs = fs; }
+      const iy = Math.floor(topY);
+      ctx.fillRect(x0, iy, w, Math.max(1, Math.ceil(botY) - iy));
     }
   };
 
@@ -12870,21 +12865,67 @@ function renderLiqHeatmap() {
     ctx.restore();
   }
 
-  // Optional stepped Best Bid (green) & Best Ask (red) lines (clean thin style)
+  // Exact Bookmap 8AaFSdjsZbY vertical white live divider separating historical chart vs live market window
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.90)';
+  ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(liveDivX + 0.5, padT); ctx.lineTo(liveDivX + 0.5, padT + plotH); ctx.stroke();
+
+  // Bottom-of-heatmap thin vertical green/red Volume histogram bars (matches 8AaFSdjsZbY!)
+  const vBinsN = Math.max(40, Math.min(180, Math.floor(liveDivX / 5)));
+  const vBinMs = winSpanMs / vBinsN;
+  const volBins = new Float64Array(vBinsN);
+  const dlBins = new Float64Array(vBinsN);
+  slices.forEach((s) => {
+    const bi = Math.max(0, Math.min(vBinsN - 1, Math.floor((s.t - winStart) / vBinMs)));
+    volBins[bi] += (s.bv || 0) + (s.sv || 0);
+    dlBins[bi] += (s.bv || 0) - (s.sv || 0);
+  });
+  let maxVBar = 1e-6;
+  for (let i = 0; i < vBinsN; i++) if (volBins[i] > maxVBar) maxVBar = volBins[i];
+  const vBarMaxH = Math.min(44, plotH * 0.13);
+  const vBw = Math.max(1.5, Math.min(4.5, (liveDivX / vBinsN) - 0.8));
+  for (let i = 0; i < vBinsN; i++) {
+    if (volBins[i] <= 0) continue;
+    const bx = (i + 0.5) * (liveDivX / vBinsN) - vBw * 0.5;
+    const bh = Math.max(2, (volBins[i] / maxVBar) * vBarMaxH);
+    ctx.fillStyle = dlBins[i] >= 0 ? 'rgba(34, 197, 94, 0.72)' : 'rgba(239, 68, 68, 0.72)';
+    ctx.fillRect(bx, padT + plotH - bh, vBw, bh);
+  }
+
+  // Exact Bookmap 8AaFSdjsZbY Price Lines: TWO separate thin orthogonal stepped lines (NO white line, NO spread fill!)
   if (HM.showBa) {
-    const traceSide = (key, liveVal) => {
+    const traceStepped = (key, liveVal, color) => {
       ctx.beginPath();
-      slices.forEach((s, i) => {
-        const x = Math.max(0, xOfT(s.t)), y = yOfP(s[key]);
-        if (i === 0) ctx.moveTo(x, y); else { ctx.lineTo(x, yOfP(slices[i - 1][key])); ctx.lineTo(x, y); }
-      });
-      ctx.lineTo(liveDivX, yOfP(slices[slices.length - 1][key]));
-      ctx.lineTo(plotW, yOfP(liveVal || slices[slices.length - 1][key]));
+      let started = false, prevY = 0;
+      for (let i = 0; i < slices.length; i++) {
+        const s = slices[i];
+        const px = Math.max(0, xOfT(s.t));
+        const val = s[key];
+        if (!(val > 0)) continue;
+        const py = yOfP(val);
+        if (!started) { ctx.moveTo(px, py); started = true; }
+        else { ctx.lineTo(px, prevY); ctx.lineTo(px, py); }
+        prevY = py;
+      }
+      if (started) {
+        ctx.lineTo(liveDivX, prevY);
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+      }
+      // Dashed horizontal extension inside live market window straight to Price Axis
+      const liveY = yOfP(liveVal);
+      if (liveVal > 0 && liveY >= padT && liveY <= padT + plotH) {
+        ctx.save();
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 1.2;
+        ctx.setLineDash([4, 3]);
+        ctx.beginPath(); ctx.moveTo(liveDivX, liveY); ctx.lineTo(plotW, liveY); ctx.stroke();
+        ctx.restore();
+      }
     };
-    traceSide('bb', d.best_bid);
-    ctx.strokeStyle = 'rgba(34, 197, 94, 0.80)'; ctx.lineWidth = 0.95; ctx.stroke();
-    traceSide('ba', d.best_ask);
-    ctx.strokeStyle = 'rgba(239, 68, 68, 0.80)'; ctx.lineWidth = 0.95; ctx.stroke();
+    traceStepped('bb', curBb, '#22c55e');
+    traceStepped('ba', curBa, '#ef4444');
   }
 
   // Optional magenta VWAP
@@ -12904,10 +12945,10 @@ function renderLiqHeatmap() {
     ctx.stroke();
   }
 
-  // 4. Clean flat-translucent matte Bookmap Volume Circles + fine-tick SVP aggregation
+  // 4. Exact Bookmap 8AaFSdjsZbY Volume Dots: 3D shaded SOLID green/red spheres (NO outline, NO text inside!)
   const svpRowMap = new Map();
-  const rowPx = Math.max(5, Math.min(11, Math.round(tickPx)));
-  const dotColW = HM.winSec >= 600 ? 10 : 16;
+  const rowPx = Math.max(9, Math.min(13, Math.round(tickPx)));
+  const dotColW = HM.winSec >= 600 ? 10 : 12;
   const _binRow = (y) => Math.floor((y - padT) / rowPx) * rowPx + padT + rowPx * 0.5;
   const dotClusters = new Map();
   const dotMinT = Math.max(winStart - 1000, firstWallT ? firstWallT - 1500 : winStart - 1000);
@@ -12922,7 +12963,7 @@ function renderLiqHeatmap() {
     }
     if (!HM.showBubbles || tm < dotMinT) return;
     const xx = xOfT(forceTs || tm);
-    if (xx < -10 || xx > liveDivX + 4) return;
+    if (xx < -10 || xx > liveDivX + 2) return;
     const cxKey = Math.floor(xx / dotColW);
     const cl = dotClusters.get(cxKey) || { b: 0, s: 0, pv: 0, q: 0, tx: 0 };
     if (isBuy) cl.b += q; else cl.s += q;
@@ -12956,137 +12997,104 @@ function renderLiqHeatmap() {
     cArr.forEach((c) => {
       const y = yOfP(c.p);
       if (y < padT - 16 || y > padT + plotH + 16) return;
-      const r = Math.max(2.6, Math.min(13.5, 2.6 + Math.sqrt(Math.min(1.6, c.q / p94)) * 8.2));
-      const bRatio = c.b / Math.max(c.q, 1e-9);
+      const r = Math.max(3.5, Math.min(18.0, 3.5 + Math.sqrt(Math.min(1.6, c.q / p94)) * 11.2));
       const isBuy = c.b >= c.s;
-      if (bRatio > 0.18 && bRatio < 0.82 && r >= 5.0) {
-        const splitAng = -Math.PI * 0.5 + bRatio * Math.PI * 2;
-        ctx.beginPath(); ctx.moveTo(c.x, y); ctx.arc(c.x, y, r, -Math.PI * 0.5, splitAng); ctx.closePath();
-        ctx.fillStyle = 'rgba(34, 197, 94, 0.58)'; ctx.fill();
-        ctx.beginPath(); ctx.moveTo(c.x, y); ctx.arc(c.x, y, r, splitAng, Math.PI * 1.5); ctx.closePath();
-        ctx.fillStyle = 'rgba(239, 68, 68, 0.58)'; ctx.fill();
+      const grad = ctx.createRadialGradient(c.x - r * 0.34, y - r * 0.34, r * 0.08, c.x, y, r);
+      if (isBuy) {
+        grad.addColorStop(0.0, 'rgba(134, 239, 172, 0.94)');
+        grad.addColorStop(0.45, 'rgba(22, 163, 74, 0.88)');
+        grad.addColorStop(1.0, 'rgba(6, 78, 59, 0.82)');
       } else {
-        ctx.beginPath(); ctx.arc(c.x, y, r, 0, Math.PI * 2);
-        ctx.fillStyle = isBuy ? 'rgba(34, 197, 94, 0.56)' : 'rgba(239, 68, 68, 0.56)';
-        ctx.fill();
+        grad.addColorStop(0.0, 'rgba(252, 165, 165, 0.94)');
+        grad.addColorStop(0.45, 'rgba(220, 38, 38, 0.88)');
+        grad.addColorStop(1.0, 'rgba(127, 29, 29, 0.82)');
       }
-      ctx.lineWidth = 0.6;
-      ctx.strokeStyle = isBuy ? 'rgba(134, 239, 172, 0.45)' : 'rgba(252, 165, 165, 0.45)';
-      ctx.stroke();
-      if (r >= 10.5) {
-        ctx.font = '700 7.5px JetBrains Mono, monospace';
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
-        ctx.fillText(_fmtVolShort(c.q), c.x, y + 0.5);
-      }
+      ctx.beginPath();
+      ctx.arc(c.x, y, r, 0, Math.PI * 2);
+      ctx.fillStyle = grad;
+      ctx.fill();
     });
   }
 
-  // Razor-sharp thin white jagged Last Price trace (matches Bookmap reference!)
-  const priceLinePts = [];
-  const usedCols = new Set();
-  if (dotPricePts.length) {
-    dotPricePts.forEach((pt) => {
-      if (pt[0] >= 0 && pt[0] <= liveDivX) {
-        priceLinePts.push(pt);
-        usedCols.add(Math.floor(pt[0] / dotColW));
-      }
-    });
-  }
-  slices.forEach((s) => {
-    const sx = Math.max(0, xOfT(s.t));
-    if (sx > liveDivX) return;
-    if (usedCols.has(Math.floor(sx / dotColW))) return;
-    priceLinePts.push([sx, s.m]);
-  });
-  priceLinePts.sort((a, b) => a[0] - b[0]);
-  ctx.beginPath();
-  priceLinePts.forEach((pt, i) => {
-    const y = yOfP(pt[1]);
-    if (i === 0) ctx.moveTo(pt[0], y); else ctx.lineTo(pt[0], y);
-  });
-  ctx.lineTo(liveDivX, yOfP(curMid));
-  ctx.strokeStyle = 'rgba(241, 245, 249, 0.94)'; ctx.lineWidth = 1.05; ctx.stroke();
+  // Small live delta tag right beside vertical white live divider line (Bookmap N (M) readout!)
+  const lastSl = slices[slices.length - 1];
   const lastY = yOfP(curMid);
-  ctx.strokeStyle = 'rgba(226, 232, 240, 0.72)';
-  ctx.lineWidth = 0.85;
-  ctx.setLineDash([2, 2]);
-  ctx.beginPath(); ctx.moveTo(liveDivX, lastY); ctx.lineTo(plotW + panelGap, lastY); ctx.stroke();
-  ctx.setLineDash([]);
+  if (lastSl && lastY >= padT + 10 && lastY <= padT + plotH - 10) {
+    const ld = (lastSl.bv || 0) - (lastSl.sv || 0);
+    const lcnt = (lastSl.tr || []).length || 1;
+    if ((lastSl.bv || 0) + (lastSl.sv || 0) > 0) {
+      ctx.font = '700 8px JetBrains Mono, monospace';
+      ctx.fillStyle = 'rgba(248, 250, 252, 0.92)';
+      ctx.textAlign = 'left';
+      ctx.fillText(`${ld >= 0 ? '' : '-'}${_fmtVolShort(Math.abs(ld))} (${lcnt})`, liveDivX + 5, lastY - 6);
+    }
+  }
   ctx.restore();
 
-  // 5. Sleek charcoal right panel: [gap] | SVP (right-aligned) | PRICE (white live badge) | BOOK | [PULL/STK]
-  const xSvp = plotW + panelGap;
-  const xAxis = xSvp + svpW;
-  const xBook = xAxis + axisW;
-  const xPs = xBook + bookW;
-  ctx.fillStyle = '#1b1f25';
+  // Compute CVD series for bottom pane AND bottom-right circular delta gauge
+  let cumFinal = 0, cLo = 0, cHi = 0;
+  const cumArr = new Float64Array(vBinsN);
+  for (let i = 0; i < vBinsN; i++) {
+    cumFinal += dlBins[i];
+    cumArr[i] = cumFinal;
+    if (cumFinal < cLo) cLo = cumFinal;
+    if (cumFinal > cHi) cHi = cumFinal;
+  }
+
+  // 5. Exact Bookmap 8AaFSdjsZbY Right Panel: PRICE | COB | SVP ▾ | [P/S opt] + bottom-right Delta Dial
+  const xAxis = plotW;
+  const xCob = xAxis + axisW;
+  const xSvp = xCob + cobW;
+  const xPs = xSvp + svpW;
+  ctx.fillStyle = '#11151b';
   ctx.fillRect(plotW, 0, rightTotal, ch);
-  ctx.strokeStyle = '#2b313a';
+  ctx.strokeStyle = '#262d36';
   ctx.lineWidth = 1;
   ctx.beginPath();
-  ctx.moveTo(plotW + 0.5, 0); ctx.lineTo(plotW + 0.5, ch);
-  if (svpW) { ctx.moveTo(xSvp + 0.5, 0); ctx.lineTo(xSvp + 0.5, ch); }
   ctx.moveTo(xAxis + 0.5, 0); ctx.lineTo(xAxis + 0.5, ch);
-  ctx.moveTo(xBook + 0.5, 0); ctx.lineTo(xBook + 0.5, ch);
+  ctx.moveTo(xCob + 0.5, 0); ctx.lineTo(xCob + 0.5, ch);
+  if (svpW) { ctx.moveTo(xSvp + 0.5, 0); ctx.lineTo(xSvp + 0.5, ch); }
   if (psW) { ctx.moveTo(xPs + 0.5, 0); ctx.lineTo(xPs + 0.5, ch); }
   ctx.stroke();
 
-  // Clean bottom charcoal time strip
-  ctx.fillStyle = '#1b1f25';
-  ctx.fillRect(0, ch - padB, plotW, padB);
-  ctx.strokeStyle = '#2b313a';
-  ctx.beginPath(); ctx.moveTo(0, ch - padB + 0.5); ctx.lineTo(cw, ch - padB + 0.5); ctx.stroke();
+  // Clean charcoal time axis bar directly under heatmap pane (above CVD sub-pane!)
+  ctx.fillStyle = '#11151b';
+  ctx.fillRect(0, timeY, plotW, padB);
+  ctx.strokeStyle = '#262d36';
+  ctx.beginPath();
+  ctx.moveTo(0, timeY + 0.5); ctx.lineTo(cw, timeY + 0.5);
+  ctx.stroke();
 
-  ctx.font = '700 8px JetBrains Mono, monospace';
+  ctx.font = '700 8.5px JetBrains Mono, monospace';
   ctx.fillStyle = '#94a3b8';
   ctx.textAlign = 'center';
-  if (svpW) ctx.fillText('VOL', xSvp + svpW / 2, 11);
-  ctx.fillText('PRICE', xAxis + axisW / 2, 11);
-  ctx.fillText('BOOK', xBook + bookW / 2, 11);
-  if (psW) ctx.fillText('P/S', xPs + psW / 2, 11);
+  ctx.fillText('PRICE', xAxis + axisW / 2, 12);
+  ctx.fillText('COB', xCob + cobW / 2, 12);
+  if (svpW) ctx.fillText('SVP ▾', xSvp + svpW / 2, 12);
+  if (psW) ctx.fillText('P/S', xPs + psW / 2, 12);
 
-  // Subtle tick labels on neutral charcoal PRICE column + crisp WHITE/BLACK live price pill (exact screenshot match!)
+  // PRICE column ticks + thin cyan/teal rectangular outline box on active price (exact 8AaFSdjsZbY!)
   ctx.textAlign = 'right';
   ctx.fillStyle = '#cbd5e1';
   ctx.font = '600 9px JetBrains Mono, monospace';
   for (let p = Math.ceil(yLo / stepP) * stepP; p <= yHi; p += stepP) {
     const yy = yOfP(p);
-    if (yy < padT + 4 || yy > padT + plotH - 4 || Math.abs(yy - lastY) < 10) continue;
-    ctx.fillText(fmtP(p), xAxis + axisW - 6, yy + 3);
+    if (yy < padT + 4 || yy > padT + plotH - 4 || Math.abs(yy - lastY) < 11) continue;
+    ctx.fillText(fmtP(p), xAxis + axisW - 5, yy + 3);
   }
   if (lastY >= padT && lastY <= padT + plotH) {
+    ctx.fillStyle = '#0d1822';
+    ctx.fillRect(xAxis + 3, lastY - 7.5, axisW - 6, 15);
+    ctx.strokeStyle = '#22d3ee';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(xAxis + 3.5, lastY - 7, axisW - 7, 14);
     ctx.fillStyle = '#f8fafc';
-    ctx.fillRect(xAxis + 3, lastY - 7, axisW - 6, 14);
-    ctx.fillStyle = '#090d12';
-    ctx.font = '800 9px JetBrains Mono, monospace';
+    ctx.font = '700 9px JetBrains Mono, monospace';
     ctx.textAlign = 'center';
     ctx.fillText(fmtP(curMid), xAxis + axisW / 2, lastY + 3);
   }
 
-  // SVP right-aligned delicate bars growing LEFT into PRICE axis (matches screenshot green/red volume profile!)
-  if (svpW && svpRowMap.size) {
-    const entries = Array.from(svpRowMap.entries());
-    const tots = entries.map(([, v]) => v[0] + v[1]).sort((a, b) => a - b);
-    const svpScale = Math.max(tots[Math.floor(tots.length * 0.96)] || tots[tots.length - 1] || 1, 1e-6);
-    const sBarH = Math.max(2, rowPx - 1);
-    const rightEdge = xAxis - 2;
-    entries.forEach(([ry, [bv, sv]]) => {
-      const tot = bv + sv;
-      if (tot <= 0) return;
-      const wTot = Math.max(2, Math.min(1, tot / svpScale) * (svpW - 5));
-      const wB = wTot * (bv / tot);
-      const wS = Math.max(0, wTot - wB);
-      // Right-aligned: red sell on right edge, green buy extending left (exact match to Bookmap screenshot!)
-      ctx.fillStyle = 'rgba(220, 38, 38, 0.85)';
-      ctx.fillRect(rightEdge - wS, ry - sBarH / 2, wS, sBarH);
-      ctx.fillStyle = 'rgba(34, 197, 94, 0.85)';
-      ctx.fillRect(rightEdge - wS - wB, ry - sBarH / 2, wB, sBarH);
-    });
-  }
-
-  // BOOK column: clean thin green Bid / red Ask histogram ticks right next to PRICE
+  // COB (Current Order Book): left-aligned white integer overlaid on left-to-right red/green bar + tick mark!
   const bookAskRows = new Map(), bookBidRows = new Map();
   liveA.forEach(([p, q]) => {
     const yy = yOfP(p);
@@ -13101,25 +13109,55 @@ function renderLiqHeatmap() {
     bookBidRows.set(ry, (bookBidRows.get(ry) || 0) + Number(q));
   });
   const maxBookQ = Math.max(...bookAskRows.values(), ...bookBidRows.values(), 1e-6);
-  const bBarH = Math.max(2, rowPx - 1);
+  const bBarH = Math.max(4, rowPx - 1.5);
   ctx.textBaseline = 'middle';
-  ctx.font = '600 7.2px JetBrains Mono, monospace';
-  const showBookTxt = rowPx >= 9;
+  ctx.font = '700 8px JetBrains Mono, monospace';
   const allBookRows = Array.from(new Set([...bookAskRows.keys(), ...bookBidRows.keys()])).sort((a, b) => a - b);
   let lastBookLblY = -99;
   allBookRows.forEach((ry) => {
     const aq = bookAskRows.get(ry) || 0, bq = bookBidRows.get(ry) || 0;
     const isAskDom = aq >= bq;
     const domQ = isAskDom ? aq : bq;
-    const bw = Math.max(2, (domQ / maxBookQ) * (bookW - 6));
-    ctx.fillStyle = isAskDom ? 'rgba(220, 38, 38, 0.84)' : 'rgba(34, 197, 94, 0.84)';
-    ctx.fillRect(xBook + 2, ry - bBarH / 2, bw, bBarH);
-    if ((showBookTxt || domQ >= maxBookQ * 0.35) && ry - lastBookLblY >= 9.5) {
+    const bw = Math.max(2, (domQ / maxBookQ) * (cobW - 4));
+    ctx.fillStyle = isAskDom ? 'rgba(220, 38, 38, 0.85)' : 'rgba(22, 163, 74, 0.85)';
+    ctx.fillRect(xCob + 2, ry - bBarH / 2, bw, bBarH);
+    if (domQ >= maxBookQ * 0.45 && bw > 14) {
+      // Thin white reference mark inside large COB walls (exact 8AaFSdjsZbY detail!)
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.80)';
+      ctx.fillRect(xCob + 2 + bw * 0.85, ry - bBarH / 2, 1.5, bBarH);
+    }
+    if (ry - lastBookLblY >= 9.5) {
       lastBookLblY = ry;
       ctx.fillStyle = '#f8fafc'; ctx.textAlign = 'left';
-      ctx.fillText(_fmtVolShort(domQ), xBook + 4, ry);
+      ctx.fillText(_fmtVolShort(domQ), xCob + 4, ry);
     }
   });
+
+  // SVP ▾: left-aligned white total volume integer overlaid on RED-LEFT / GREEN-RIGHT split bar!
+  if (svpW && svpRowMap.size) {
+    const entries = Array.from(svpRowMap.entries()).sort((a, b) => a[0] - b[0]);
+    const tots = entries.map(([, v]) => v[0] + v[1]).sort((a, b) => a - b);
+    const svpScale = Math.max(tots[Math.floor(tots.length * 0.96)] || tots[tots.length - 1] || 1, 1e-6);
+    const sBarH = Math.max(4, rowPx - 1.5);
+    let lastSvpLblY = -99;
+    entries.forEach(([ry, [bv, sv]]) => {
+      const tot = bv + sv;
+      if (tot <= 0) return;
+      const wTot = Math.max(3, Math.min(1, tot / svpScale) * (svpW - 4));
+      const wS = wTot * (sv / tot);
+      const wB = Math.max(0, wTot - wS);
+      // Red on LEFT (sell), green on RIGHT (buy) — exact 8AaFSdjsZbY!
+      ctx.fillStyle = 'rgba(220, 38, 38, 0.85)';
+      ctx.fillRect(xSvp + 2, ry - sBarH / 2, wS, sBarH);
+      ctx.fillStyle = 'rgba(22, 163, 74, 0.85)';
+      ctx.fillRect(xSvp + 2 + wS, ry - sBarH / 2, wB, sBarH);
+      if (ry - lastSvpLblY >= 9.5) {
+        lastSvpLblY = ry;
+        ctx.fillStyle = '#f8fafc'; ctx.textAlign = 'left';
+        ctx.fillText(_fmtVolShort(tot), xSvp + 4, ry);
+      }
+    });
+  }
 
   // Optional PULL / STACK delta bars (only when toggled ON)
   const psSrc = HM.pullStackLive.length ? HM.pullStackLive : (d.pull_stack || []);
@@ -13135,92 +13173,81 @@ function renderLiqHeatmap() {
     const midPsX = xPs + psW / 2;
     ctx.strokeStyle = 'rgba(148, 163, 184, 0.25)';
     ctx.beginPath(); ctx.moveTo(midPsX, padT); ctx.lineTo(midPsX, padT + plotH); ctx.stroke();
-    ctx.font = '600 7px JetBrains Mono, monospace';
     psRows.forEach((dq, ry) => {
       if (Math.abs(dq) < 0.01) return;
       const bw = Math.max(2, (Math.abs(dq) / maxPs) * (psW / 2 - 3));
-      if (dq >= 0) {
-        ctx.fillStyle = 'rgba(34, 197, 94, 0.80)';
-        ctx.fillRect(midPsX, ry - Math.max(1.5, bBarH / 2), bw, Math.max(3, bBarH));
-      } else {
-        ctx.fillStyle = 'rgba(239, 68, 68, 0.80)';
-        ctx.fillRect(midPsX - bw, ry - Math.max(1.5, bBarH / 2), bw, Math.max(3, bBarH));
-      }
+      ctx.fillStyle = dq >= 0 ? 'rgba(34, 197, 94, 0.80)' : 'rgba(239, 68, 68, 0.80)';
+      ctx.fillRect(dq >= 0 ? midPsX : midPsX - bw, ry - Math.max(1.5, bBarH / 2), bw, Math.max(3, bBarH));
     });
   }
   ctx.textBaseline = 'alphabetic';
 
-  // 6. Bottom scrolling Volume bars + green/red CVD line
+  // 6. Bottom CVD line sub-pane (exact 8AaFSdjsZbY: green above 0, red below 0 + right numeric scale!)
   if (HM.showCvd && cvdH > 24) {
-    ctx.fillStyle = '#040810';
+    ctx.fillStyle = '#090d12';
     ctx.fillRect(0, cvdTop, plotW, cvdH);
-    ctx.strokeStyle = '#1b283b';
-    ctx.beginPath(); ctx.moveTo(0, cvdTop + 0.5); ctx.lineTo(plotW, cvdTop + 0.5); ctx.stroke();
-    const nBins = Math.max(30, Math.min(140, Math.floor(liveDivX / 7)));
-    const bMs = winSpanMs / nBins;
-    const volBins = new Float64Array(nBins);
-    const dlBins = new Float64Array(nBins);
-    slices.forEach((s) => {
-      const bi = Math.max(0, Math.min(nBins - 1, Math.floor((s.t - winStart) / bMs)));
-      volBins[bi] += (s.bv || 0) + (s.sv || 0);
-      dlBins[bi] += (s.bv || 0) - (s.sv || 0);
-    });
-    let maxBar = 1e-6, cum = 0, cLo = 0, cHi = 0;
-    const cumArr = new Float64Array(nBins);
-    for (let i = 0; i < nBins; i++) {
-      if (volBins[i] > maxBar) maxBar = volBins[i];
-      cum += dlBins[i];
-      cumArr[i] = cum;
-      if (cum < cLo) cLo = cum;
-      if (cum > cHi) cHi = cum;
-    }
+    ctx.strokeStyle = '#262d36';
+    ctx.beginPath(); ctx.moveTo(0, cvdTop + 0.5); ctx.lineTo(cw, cvdTop + 0.5); ctx.stroke();
     const cSpan = Math.max(cHi - cLo, 1e-6);
-    const bw = Math.max(2, Math.min(6, (liveDivX / nBins) - 1));
-    const cvdTopPad = 18, cvdBotPad = 6, cvdPlotH = Math.max(20, cvdH - cvdTopPad - cvdBotPad);
-    for (let i = 0; i < nBins; i++) {
-      if (volBins[i] <= 0) continue;
-      const bx = (i + 0.5) * (liveDivX / nBins) - bw * 0.5;
-      const bh = (volBins[i] / maxBar) * (cvdPlotH - 2);
-      ctx.fillStyle = dlBins[i] >= 0 ? 'rgba(34, 197, 94, 0.55)' : 'rgba(239, 68, 68, 0.55)';
-      ctx.fillRect(bx, cvdTop + cvdH - bh - 2, bw, bh);
-    }
-    if (cLo < 0 && cHi > 0) {
-      const y0 = cvdTop + cvdTopPad + (1 - (0 - cLo) / cSpan) * cvdPlotH;
-      ctx.strokeStyle = 'rgba(148, 163, 184, 0.30)';
+    const cvdTopPad = 14, cvdBotPad = 10, cvdPlotH = Math.max(24, cvdH - cvdTopPad - cvdBotPad);
+    // Zero dashed baseline
+    const yZero = cvdTop + cvdTopPad + (1 - (0 - cLo) / cSpan) * cvdPlotH;
+    if (yZero >= cvdTop && yZero <= cvdTop + cvdH) {
+      ctx.strokeStyle = 'rgba(148, 163, 184, 0.35)';
       ctx.setLineDash([3, 3]);
-      ctx.beginPath(); ctx.moveTo(0, y0); ctx.lineTo(liveDivX, y0); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(0, yZero); ctx.lineTo(plotW, yZero); ctx.stroke();
       ctx.setLineDash([]);
     }
-    ctx.lineWidth = 1.6;
-    for (let i = 1; i < nBins; i++) {
-      const x0 = (i - 0.5) * (liveDivX / nBins);
-      const x1 = (i + 0.5) * (liveDivX / nBins);
+    ctx.lineWidth = 1.5;
+    for (let i = 1; i < vBinsN; i++) {
+      const x0 = (i - 0.5) * (liveDivX / vBinsN);
+      const x1 = (i + 0.5) * (liveDivX / vBinsN);
       const y0 = cvdTop + cvdTopPad + (1 - (cumArr[i - 1] - cLo) / cSpan) * cvdPlotH;
       const y1 = cvdTop + cvdTopPad + (1 - (cumArr[i] - cLo) / cSpan) * cvdPlotH;
       ctx.strokeStyle = cumArr[i] >= 0 ? '#22c55e' : '#ef4444';
       ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1); ctx.stroke();
     }
-    const cvdLbl = `CVD ${cum >= 0 ? '+' : ''}${_fmtVolShort(cum)}`;
+    // Right-aligned CVD grid scale labels (top, 0, bottom)
+    ctx.font = '600 8px JetBrains Mono, monospace';
+    ctx.fillStyle = '#94a3b8';
+    ctx.textAlign = 'right';
+    ctx.fillText(_fmtVolShort(cHi), plotW - 4, cvdTop + 10);
+    ctx.fillText(_fmtVolShort(cLo), plotW - 4, cvdTop + cvdH - 3);
+    if (cLo < 0 && cHi > 0) ctx.fillText('0', plotW - 4, Math.min(cvdTop + cvdH - 12, Math.max(cvdTop + 18, yZero + 3)));
+
+    // Compact bottom-right circular Cumulative Delta Gauge tucked inside right panel (exact 8AaFSdjsZbY!)
+    const gx = plotW + rightTotal * 0.5;
+    const gy = cvdTop + cvdH * 0.5;
+    const gr = Math.min(28, Math.floor(cvdH * 0.36));
+    ctx.beginPath(); ctx.arc(gx, gy, gr, -Math.PI * 0.5, Math.PI * 1.5);
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.20)'; ctx.lineWidth = 4; ctx.stroke();
+    const maxAbs = Math.max(Math.abs(cHi), Math.abs(cLo), 1e-6);
+    const frac = Math.min(1, Math.abs(cumFinal) / maxAbs);
+    const endA = cumFinal >= 0 ? -Math.PI * 0.5 + frac * Math.PI * 2 : -Math.PI * 0.5 - frac * Math.PI * 2;
+    ctx.beginPath(); ctx.arc(gx, gy, gr, -Math.PI * 0.5, endA, cumFinal < 0);
+    ctx.strokeStyle = cumFinal >= 0 ? '#22c55e' : '#ef4444'; ctx.lineWidth = 4; ctx.stroke();
     ctx.font = '700 8.5px JetBrains Mono, monospace';
-    const cvdTw = ctx.measureText(cvdLbl).width;
-    ctx.fillStyle = 'rgba(4, 8, 16, 0.90)';
-    ctx.fillRect(5, cvdTop + 2, cvdTw + 8, 13);
-    ctx.strokeStyle = cum >= 0 ? 'rgba(52, 211, 153, 0.45)' : 'rgba(248, 113, 113, 0.45)';
-    ctx.lineWidth = 0.8;
-    ctx.strokeRect(5.5, cvdTop + 2.5, cvdTw + 7, 12);
-    ctx.fillStyle = cum >= 0 ? '#34d399' : '#f87171';
+    ctx.fillStyle = cumFinal >= 0 ? '#4ade80' : '#f87171';
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText(`${cumFinal >= 0 ? '+' : '-'}${_fmtVolShort(Math.abs(cumFinal))}`, gx, gy);
+    ctx.textBaseline = 'alphabetic';
+
+    // Top-left crisp CVD pill
+    const cvdLbl = `CVD ${cumFinal >= 0 ? '+' : '-'}${_fmtVolShort(Math.abs(cumFinal))}`;
+    ctx.font = '700 8px JetBrains Mono, monospace';
+    ctx.fillStyle = cumFinal >= 0 ? '#4ade80' : '#f87171';
     ctx.textAlign = 'left';
-    ctx.fillText(cvdLbl, 9, cvdTop + 11.5);
+    ctx.fillText(cvdLbl, 6, cvdTop + 10);
   }
 
-  // Honest wall-clock time axis
-  ctx.font = '600 9px JetBrains Mono, monospace';
-  ctx.fillStyle = '#64748b';
+  // Honest wall-clock time axis along timeY strip (between heatmap and CVD sub-pane!)
+  ctx.font = '600 8.5px JetBrains Mono, monospace';
+  ctx.fillStyle = '#94a3b8';
   ctx.textAlign = 'center';
   for (let i = 1; i <= 5; i++) {
     const tTick = winStart + (winSpanMs * i) / 6;
     const lbl = new Date(tTick).toLocaleTimeString('en-GB', { timeZone: 'Asia/Ho_Chi_Minh', hour12: false });
-    ctx.fillText(lbl, xOfT(tTick), ch - 6);
+    ctx.fillText(lbl, xOfT(tTick), timeY + 12.5);
   }
 
   HM._geom = { plotW, plotH, padT, liveDivX, winStart, winSpanMs, slices, yLo, yHi, yOfP, pOfY, xOfT };
@@ -13306,7 +13333,7 @@ function _startHmLoop() {
   document.getElementById('hmModeHl')?.addEventListener('click', () => loadLiqHeatmap(HM.sym || SC.sym, 'ecn'));
   document.querySelectorAll('[data-hmwin]').forEach((b) => {
     b.addEventListener('click', () => {
-      HM.winSec = Number(b.dataset.hmwin) || 900;
+      HM.winSec = Number(b.dataset.hmwin) || 300;
       document.querySelectorAll('[data-hmwin]').forEach((x) => x.classList.toggle('active', x === b));
       HM.yAuto = true;
       HM.ySnap = true;

@@ -102,6 +102,12 @@ def _atomic_write_text(path: Path, text: str) -> None:
                     pass
 COOKIE_NAME = "gex_sess"
 IS_CLOUD = bool(os.environ.get("RENDER") or os.environ.get("SPACE_ID") or os.environ.get("CLOUD_PUBLIC") == "1")
+if IS_CLOUD:
+    try:
+        threading.stack_size(512 * 1024)
+    except Exception:
+        pass
+_HEAVY_REQ_SEM = threading.Semaphore(2 if IS_CLOUD else 16)
 STREAM_INTERVAL_SEC = 0.50 if IS_CLOUD else 0.15
 DESK_INTERVAL_SEC = 0.45 if IS_CLOUD else 0.15
 RADAR_SYMS = ("XAUUSD", "USTEC", "US500", "SPX", "BTC", "NVDA")
@@ -113,9 +119,25 @@ _LIBC_REF = None
 
 
 def _cloud_trim_mem() -> None:
-    """Reclaim Python cyclic garbage and ask Linux glibc to return free heap arenas to the OS."""
+    """Reclaim Python cyclic garbage, bound secondary caches, and ask Linux glibc to return free heap arenas."""
     if not IS_CLOUD:
         return
+    with LOCK:
+        for _d, _cap in (
+            (CACHE, 4), (OPT_FLOW_CACHE, 3), (VP_REFS_CACHE, 2),
+            (SKEW_CACHE, 2), (EM_STATS_CACHE, 3), (TAPE_CACHE, 3),
+        ):
+            if len(_d) > _cap:
+                for _ok in sorted(_d, key=lambda k: (_d[k][0] if isinstance(_d[k], tuple) else 0.0))[:-_cap]:
+                    _d.pop(_ok, None)
+        if len(DUKA_HOUR_CACHE) > 2:
+            tot_dk = sum(len(v[1]) for v in DUKA_HOUR_CACHE.values())
+            if tot_dk > 45000:
+                for _ok in sorted(DUKA_HOUR_CACHE, key=lambda k: DUKA_HOUR_CACHE[k][0]):
+                    if len(DUKA_HOUR_CACHE) <= 2 or tot_dk <= 45000:
+                        break
+                    tot_dk -= len(DUKA_HOUR_CACHE[_ok][1])
+                    DUKA_HOUR_CACHE.pop(_ok, None)
     gc.collect()
     global _LIBC_REF
     try:
@@ -470,7 +492,7 @@ def _maybe_start_1s_backfill(sym_u: str) -> None:
             for idx in range(0, len(end_ms_list), 4):
                 batch = end_ms_list[idx:idx + 4]
                 batch_added = 0
-                with ThreadPoolExecutor(max_workers=4) as ex:
+                with ThreadPoolExecutor(max_workers=(2 if IS_CLOUD else 4)) as ex:
                     futs = [ex.submit(_fetch_1s, ems) for ems in batch]
                     for f in futs:
                         try:
@@ -1275,6 +1297,14 @@ def _fetch_duka_jetta_hour(duka_sym: str, hour_ts: int) -> list[tuple[int, float
             if len(DUKA_HOUR_CACHE) > cap_dk:
                 for ok_k in sorted(DUKA_HOUR_CACHE, key=lambda k: DUKA_HOUR_CACHE[k][0])[:-cap_dk]:
                     DUKA_HOUR_CACHE.pop(ok_k, None)
+            if IS_CLOUD and len(DUKA_HOUR_CACHE) > 2:
+                tot_dk = sum(len(v[1]) for v in DUKA_HOUR_CACHE.values())
+                if tot_dk > 45000:
+                    for ok_k in sorted(DUKA_HOUR_CACHE, key=lambda k: DUKA_HOUR_CACHE[k][0]):
+                        if ok_k == ck or len(DUKA_HOUR_CACHE) <= 2 or tot_dk <= 45000:
+                            break
+                        tot_dk -= len(DUKA_HOUR_CACHE[ok_k][1])
+                        DUKA_HOUR_CACHE.pop(ok_k, None)
         if IS_CLOUD and len(out) > 20000:
             _cloud_trim_mem()
         return out
@@ -1330,7 +1360,7 @@ def _fetch_duka_jetta_recent_ticks(
     if len(active_h) < n_hours:
         min_a = active_h[0]
         fill_h = [min_a - i * 3600 for i in range(1, n_hours - len(active_h) + 1)]
-        with ThreadPoolExecutor(max_workers=min(4, len(fill_h))) as ex:
+        with ThreadPoolExecutor(max_workers=min(2 if IS_CLOUD else 4, len(fill_h))) as ex:
             futs = {h: ex.submit(_fetch_duka_jetta_hour, duka_sym, h) for h in fill_h}
             for h, fu in futs.items():
                 try:
@@ -1495,7 +1525,7 @@ def _fetch_cboe_multi_book(sym_u: str) -> dict | None:
             return ex.upper(), None
 
     raw_ex: dict[str, dict] = {}
-    with ThreadPoolExecutor(max_workers=4) as ex:
+    with ThreadPoolExecutor(max_workers=(2 if IS_CLOUD else 4)) as ex:
         for nm, d in ex.map(_get_one, exchs):
             if d:
                 raw_ex[nm] = d
@@ -3440,7 +3470,7 @@ def fetch_vp_refs(symbol: str) -> dict:
                     u += f"&endTime={end_ms}"
                 return eng.fetch_json(u, timeout=10)
             by_ts: dict[float, dict] = {}
-            with ThreadPoolExecutor(max_workers=5) as ex:
+            with ThreadPoolExecutor(max_workers=(2 if IS_CLOUD else 5)) as ex:
                 futs = [ex.submit(_fetch_bn_p, i) for i in range(5)]
                 for fu in futs:
                     try:
@@ -4968,7 +4998,7 @@ def fetch_tradier_contracts(ticker: str, max_expirations: int = 10) -> tuple[flo
             except Exception:
                 return exp_s, {}
 
-        with ThreadPoolExecutor(max_workers=4) as ex:
+        with ThreadPoolExecutor(max_workers=(2 if IS_CLOUD else 4)) as ex:
             results = list(ex.map(_fetch_one, exp_dates))
         loaded = 0
         for exp_s, cd in results:
@@ -5268,7 +5298,7 @@ def fetch_yahoo_contracts_fast(ticker: str, max_expirations: int = 10) -> tuple[
                 return None
             return None
 
-        with ThreadPoolExecutor(max_workers=6) as ex:
+        with ThreadPoolExecutor(max_workers=(2 if IS_CLOUD else 6)) as ex:
             for item in ex.map(_fetch_exp, todo):
                 if item:
                     ingest_chain(item[1], item[0])
@@ -6043,7 +6073,7 @@ def _load_chain_bundle_unlocked(sym: str, dte_key: str, force: bool = False) -> 
                 LIVE_RT_RATIO[sym] = (base_scale, time.time())
 
     has_broken = any(is_broken_iv(c["iv"], c.get("bid"), c.get("ask"), c.get("is_yahoo", True)) for c in contracts[:250])
-    with ThreadPoolExecutor(max_workers=3) as ex_b:
+    with ThreadPoolExecutor(max_workers=(2 if IS_CLOUD else 3)) as ex_b:
         f_iv = ex_b.submit(fetch_intraday_series, under, sym, spot_u, base_scale, 34, ref, "5m")
         f_sf = ex_b.submit(fetch_intraday_series, under, sym, spot_u, base_scale, 220, ref, "1m")
         f_rv = ex_b.submit(fetch_realized_vol, under, sym) if has_broken else None
@@ -9533,7 +9563,7 @@ def _enrich_bars_with_tradfi_subbars(sym_u: str, tf_l: str, tf_sec: int, bars: l
                 return "", []
         return "", []
 
-    with ThreadPoolExecutor(max_workers=3) as ex_e:
+    with ThreadPoolExecutor(max_workers=(2 if IS_CLOUD else 3)) as ex_e:
         f_tv = ex_e.submit(_fetch_tv_bars_batch, tv_reqs, 3.5) if tv_reqs else None
         f_yh = ex_e.submit(_fetch_yh_pair) if yh_vol_sym else None
         f_dk = ex_e.submit(_fetch_duka_pre) if (sym_u in DUKA_JETTA_MAP and tf_l in ("m1", "m3", "m5", "m15", "m30", "h1")) else None
@@ -10260,7 +10290,7 @@ def _bn_fetch_pages(sym_u: str, sub_iv: str, sub_sec: int, pages: int, ttl_s: fl
         except Exception:
             pass
     else:
-        with ThreadPoolExecutor(max_workers=min(6, pages)) as ex:
+        with ThreadPoolExecutor(max_workers=min(2 if IS_CLOUD else 6, pages)) as ex:
             futs = [ex.submit(_one, p) for p in range(pages)]
             for f in futs:
                 try:
@@ -10391,7 +10421,7 @@ def fetch_cvd_series(symbol: str, tf: str = "m5") -> dict:
                 # Genuine tick-by-tick buyer/seller-initiated trades (isBuyerMaker) for real intra-second wicks & bin anchors!
                 return eng.fetch_json(f"https://data-api.binance.vision/api/v3/aggTrades?symbol={sym_u}USDT&limit=1000", timeout=6)
 
-            with ThreadPoolExecutor(max_workers=6) as ex:
+            with ThreadPoolExecutor(max_workers=(2 if IS_CLOUD else 6)) as ex:
                 f_main = ex.submit(_fetch_bn_main)
                 f_layers = [
                     (iv, s_sec, ex.submit(_bn_fetch_pages, sym_u, iv, s_sec, pgs, ttl_l, 9.0))
@@ -10692,7 +10722,7 @@ def fetch_cvd_series(symbol: str, tf: str = "m5") -> dict:
 
             yh_fetched: list[tuple[str, dict | None]] = []
             tv_data: dict[tuple[str, str, bool], list[tuple[int, float, float, float, float, float]]] = {}
-            with ThreadPoolExecutor(max_workers=max(2, len(yh_layers) + 1)) as ex:
+            with ThreadPoolExecutor(max_workers=(2 if IS_CLOUD else max(2, len(yh_layers) + 1))) as ex:
                 f_tv = ex.submit(_fetch_tv_bars_batch, tv_reqs, 4.5) if tv_reqs else None
                 cookie_hdr = get_yahoo_cookie_optional() if yh_sym else ""
                 f_yh = [
@@ -10970,7 +11000,7 @@ def fetch_corr_snapshot() -> dict:
                 except Exception:
                     return None
                 return None
-            with ThreadPoolExecutor(max_workers=len(missing_yh)) as ex_q:
+            with ThreadPoolExecutor(max_workers=(min(2, len(missing_yh)) if IS_CLOUD else len(missing_yh))) as ex_q:
                 for res_q in ex_q.map(_chart_q, missing_yh):
                     if res_q:
                         items[res_q[0]] = res_q[1]
@@ -11695,7 +11725,7 @@ def fetch_forex_factory_news(force: bool = False) -> dict:
         except Exception:
             return None, None
 
-    with ThreadPoolExecutor(max_workers=4) as ex:
+    with ThreadPoolExecutor(max_workers=(2 if IS_CLOUD else 4)) as ex:
         f_ff = ex.submit(_pull_ff) if need_ff else None
         f_tv = ex.submit(_fetch_tv_calendar_events) if need_tv else None
         f_nw = ex.submit(_pull_ff_nextweek) if need_nw else None
@@ -12162,11 +12192,13 @@ class H(BaseHTTPRequestHandler):
         self.send_header("X-Robots-Tag", "noindex, nofollow, noarchive, nosnippet")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Cache-Control", "private, no-store")
+        self.send_header("Connection", "close")
         if extra_headers:
             for hk, hv in extra_headers:
                 self.send_header(hk, hv)
         self.end_headers()
         self.wfile.write(payload)
+        self.close_connection = True
 
     def _is_authed(self) -> bool:
         # Public mode enabled: no login/password wall for market data & terminal UI.
@@ -12657,7 +12689,9 @@ class H(BaseHTTPRequestHandler):
             if not sym:
                 return self._send(400, b'{"error":"Invalid symbol"}')
             try:
-                return self._send(200, json.dumps(fetch_orderbook_walls(sym)).encode("utf-8"))
+                with _HEAVY_REQ_SEM:
+                    out_d = fetch_orderbook_walls(sym)
+                return self._send(200, json.dumps(out_d).encode("utf-8"))
             except Exception as e:
                 return self._send(500, json.dumps({"error": str(e)}).encode("utf-8"))
 
@@ -12693,7 +12727,9 @@ class H(BaseHTTPRequestHandler):
             if not sym:
                 return self._send(400, b'{"error":"Invalid symbol"}')
             try:
-                return self._send(200, json.dumps(fetch_orderflow_desk(sym), separators=(",", ":")).encode("utf-8"))
+                with _HEAVY_REQ_SEM:
+                    out_t = fetch_orderflow_desk(sym)
+                return self._send(200, json.dumps(out_t, separators=(",", ":")).encode("utf-8"))
             except Exception as e:
                 return self._send(500, json.dumps({"error": str(e)}).encode("utf-8"))
 
@@ -12711,7 +12747,9 @@ class H(BaseHTTPRequestHandler):
             if not sym:
                 return self._send(400, b'{"error":"Invalid symbol"}')
             try:
-                return self._send(200, json.dumps(fetch_vp_refs(sym), separators=(",", ":")).encode("utf-8"))
+                with _HEAVY_REQ_SEM:
+                    out_v = fetch_vp_refs(sym)
+                return self._send(200, json.dumps(out_v, separators=(",", ":")).encode("utf-8"))
             except Exception as e:
                 return self._send(500, json.dumps({"error": str(e)}).encode("utf-8"))
 
@@ -12721,7 +12759,9 @@ class H(BaseHTTPRequestHandler):
                 return self._send(400, b'{"error":"Invalid symbol"}')
             mode = (q.get("mode") or ["auto"])[0].lower()
             try:
-                return self._send(200, json.dumps(fetch_orderbook_heatmap(sym, mode), separators=(",", ":")).encode("utf-8"))
+                with _HEAVY_REQ_SEM:
+                    out_hm = fetch_orderbook_heatmap(sym, mode)
+                return self._send(200, json.dumps(out_hm, separators=(",", ":")).encode("utf-8"))
             except Exception as e:
                 return self._send(500, json.dumps({"error": str(e)}).encode("utf-8"))
 
@@ -12780,7 +12820,8 @@ class H(BaseHTTPRequestHandler):
             tail_only = (q.get("tail") or ["0"])[0] == "1"
             fast_first = (q.get("fast") or ["0"])[0] == "1"
             try:
-                out = fetch_superchart_candles(sym, tf, tail_only=tail_only, fast_first=fast_first)
+                with _HEAVY_REQ_SEM:
+                    out = fetch_superchart_candles(sym, tf, tail_only=tail_only, fast_first=fast_first)
                 return self._send(200, json.dumps(out, separators=(",", ":")).encode("utf-8"))
             except Exception as e:
                 return self._send(500, json.dumps({"error": str(e)}).encode("utf-8"))
@@ -12791,7 +12832,8 @@ class H(BaseHTTPRequestHandler):
                 return self._send(400, b'{"error":"Invalid symbol"}')
             tf = (q.get("tf") or ["m5"])[0]
             try:
-                out = fetch_cvd_series(sym, tf)
+                with _HEAVY_REQ_SEM:
+                    out = fetch_cvd_series(sym, tf)
                 return self._send(200, json.dumps(out, separators=(",", ":")).encode("utf-8"))
             except Exception as e:
                 return self._send(500, json.dumps({"error": str(e)}).encode("utf-8"))

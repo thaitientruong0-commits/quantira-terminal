@@ -3494,7 +3494,8 @@ async function pollRadar() {
     if (j.items && j.items.length) {
       RADAR_ITEMS = j.items;
       renderRadar(RADAR_ITEMS);
-      $('rdSub').textContent = `Live ${j.items.length}/6 assets · Updated ${new Date().toLocaleTimeString('en-GB', { hour12: false })} · Click card to switch`;
+      const totWl = Math.max(j.items.length, (SC.wlData && Array.isArray(SC.wlData.items) && SC.wlData.items.length) || 5);
+      $('rdSub').textContent = `Live ${j.items.length}/${totWl} assets · Updated ${new Date().toLocaleTimeString('en-GB', { hour12: false })} · Click card to switch`;
     }
   } catch {} finally {
     window._radarInFlight = false;

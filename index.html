@@ -5914,7 +5914,7 @@ function _scMergeBars(incoming, feedId = '') {
       byTs.set(nb.ts, nb);
       changed = true;
     } else if (nb.ts < lastCurTs) {
-      if (cur.o !== nb.o || cur.h !== nb.h || cur.l !== nb.l || cur.c !== nb.c || cur.v !== nb.v || cur.tbv !== nb.tbv || cur.qv !== nb.qv || cur.tbqv !== nb.tbqv || cur.tr !== nb.tr || cur.of_v !== nb.of_v || cur.of_tbv !== nb.of_tbv || cur.of_vwap !== nb.of_vwap || cur.of_sym !== nb.of_sym || cur.of_unit !== nb.of_unit || Boolean(cur.is_tape) !== Boolean(nb.is_tape)) {
+      if (cur.o !== nb.o || cur.h !== nb.h || cur.l !== nb.l || cur.c !== nb.c || cur.v !== nb.v || cur.tbv !== nb.tbv || cur.qv !== nb.qv || cur.tbqv !== nb.tbqv || cur.tr !== nb.tr || cur.of_v !== nb.of_v || cur.of_tbv !== nb.of_tbv || cur.of_vwap !== nb.of_vwap || cur.of_sym !== nb.of_sym || cur.of_unit !== nb.of_unit || cur.of_aggr !== nb.of_aggr || Boolean(cur.is_tape) !== Boolean(nb.is_tape)) {
         cur.o = nb.o; cur.h = nb.h; cur.l = nb.l; cur.c = nb.c; cur.v = nb.v;
         if (nb.tbv !== undefined) cur.tbv = nb.tbv; else delete cur.tbv;
         if (nb.qv !== undefined) cur.qv = nb.qv; else delete cur.qv;
@@ -5926,6 +5926,7 @@ function _scMergeBars(incoming, feedId = '') {
         if (nb.of_sym) cur.of_sym = nb.of_sym; else delete cur.of_sym;
         if (nb.of_unit) cur.of_unit = nb.of_unit; else delete cur.of_unit;
         if (nb.of_ticks) cur.of_ticks = nb.of_ticks; else delete cur.of_ticks;
+        if (nb.of_aggr) cur.of_aggr = nb.of_aggr; else delete cur.of_aggr;
         if (nb.is_tape) cur.is_tape = true; else delete cur.is_tape;
         changed = true;
       }
@@ -5944,7 +5945,7 @@ function _scMergeBars(incoming, feedId = '') {
       const effOfTbv = keepLocalOf ? cur.of_tbv : nb.of_tbv;
       const effV = (keepLocalQv && cur.tbv !== undefined && nb.v < cur.v) ? cur.v : nb.v;
       const effTbv = (keepLocalQv && cur.tbv !== undefined && nb.v < cur.v) ? cur.tbv : nb.tbv;
-      if (cur.o !== nb.o || nh !== cur.h || nl !== cur.l || nc !== cur.c || effV !== cur.v || effTbv !== cur.tbv || effQv !== cur.qv || effTbqv !== cur.tbqv || effTr !== cur.tr || effOfV !== cur.of_v || effOfTbv !== cur.of_tbv || nb.of_vwap !== cur.of_vwap || nb.of_sym !== cur.of_sym || nb.of_unit !== cur.of_unit || nb.of_ticks !== cur.of_ticks || Boolean(cur.is_tape) !== Boolean(nb.is_tape)) {
+      if (cur.o !== nb.o || nh !== cur.h || nl !== cur.l || nc !== cur.c || effV !== cur.v || effTbv !== cur.tbv || effQv !== cur.qv || effTbqv !== cur.tbqv || effTr !== cur.tr || effOfV !== cur.of_v || effOfTbv !== cur.of_tbv || nb.of_vwap !== cur.of_vwap || nb.of_sym !== cur.of_sym || nb.of_unit !== cur.of_unit || nb.of_ticks !== cur.of_ticks || nb.of_aggr !== cur.of_aggr || Boolean(cur.is_tape) !== Boolean(nb.is_tape)) {
         cur.o = nb.o; cur.h = nh; cur.l = nl; cur.c = nc; cur.v = effV;
         if (effTbv !== undefined) cur.tbv = effTbv; else delete cur.tbv;
         if (effQv !== undefined) cur.qv = effQv; else delete cur.qv;
@@ -5956,6 +5957,7 @@ function _scMergeBars(incoming, feedId = '') {
         if (nb.of_sym) cur.of_sym = nb.of_sym; else delete cur.of_sym;
         if (nb.of_unit) cur.of_unit = nb.of_unit; else delete cur.of_unit;
         if (nb.of_ticks) cur.of_ticks = nb.of_ticks; else delete cur.of_ticks;
+        if (nb.of_aggr) cur.of_aggr = nb.of_aggr; else delete cur.of_aggr;
         if (nb.is_tape) cur.is_tape = true; else delete cur.is_tape;
         changed = true;
       }
@@ -13829,6 +13831,21 @@ function _startHmLoop() {
     <div id="feedsStatusLine" style="margin-bottom:12px;padding:7px 9px;background:#f4f6f9;border:1px solid rgba(15,23,42,0.10);border-radius:8px;font-size:10.5px;color:#334155;">Đang kiểm tra trạng thái…</div>
     <form onsubmit="return false;" autocomplete="off">
     <div style="margin-bottom:12px;padding:10px;background:#f8fafc;border:1px solid rgba(15,23,42,0.10);border-radius:8px;">
+      <div style="color:#047857;font-weight:700;margin-bottom:6px;">Capital.com API (0ms WS + OHLC: GOLD · US100 · US500 · Cổ phiếu Mỹ CFD)</div>
+      <div style="display:flex;gap:6px;margin-bottom:6px;">
+        <select id="capEnv" style="background:#ffffff;color:#0f172a;border:1px solid rgba(15,23,42,0.18);border-radius:6px;padding:5px 7px;font-size:11px;">
+          <option value="live">live</option>
+          <option value="demo">demo</option>
+        </select>
+        <input id="capId" type="text" placeholder="Email đăng nhập Capital.com" autocomplete="off" style="flex:1;background:#ffffff;color:#0f172a;border:1px solid rgba(15,23,42,0.18);border-radius:6px;padding:5px 8px;font-size:11px;" />
+      </div>
+      <div style="display:flex;gap:6px;">
+        <input id="capKey" type="password" placeholder="X-CAP-API-KEY (trống = giữ nguyên)" autocomplete="off" style="flex:1;background:#ffffff;color:#0f172a;border:1px solid rgba(15,23,42,0.18);border-radius:6px;padding:5px 8px;font-size:11px;" />
+        <input id="capPwd" type="password" placeholder="API Key Password" autocomplete="off" style="flex:1;background:#ffffff;color:#0f172a;border:1px solid rgba(15,23,42,0.18);border-radius:6px;padding:5px 8px;font-size:11px;" />
+        <button id="capClearBtn" type="button" style="background:#f1f5f9;color:#be123c;border:1px solid rgba(225,29,72,0.28);border-radius:6px;padding:4px 8px;font-size:10px;font-weight:700;cursor:pointer;">CLEAR</button>
+      </div>
+    </div>
+    <div style="margin-bottom:12px;padding:10px;background:#f8fafc;border:1px solid rgba(15,23,42,0.10);border-radius:8px;">
       <div style="color:#0369a1;font-weight:700;margin-bottom:6px;">OANDA v20 (XAUUSD · USTEC · US500 spot + nến)</div>
       <div style="display:flex;gap:6px;margin-bottom:6px;">
         <select id="oaEnv" style="background:#ffffff;color:#0f172a;border:1px solid rgba(15,23,42,0.18);border-radius:6px;padding:5px 7px;font-size:11px;">
@@ -13867,10 +13884,14 @@ function _startHmLoop() {
   const modal = document.getElementById('feedsModal');
   const stEl = document.getElementById('feedsStatusLine');
   const fmtSt = (j) => {
+    const cap = j.capital_configured ? `${j.capital_live ? '● WS LIVE' : 'ON'} (${_ffEsc(j.capital_env)}${j.capital_epics_count ? `, ${j.capital_epics_count} epics` : ''})` : 'OFF';
+    const ct = j.ctrader_live ? `● WS LIVE (${_ffEsc(j.ctrader_env)})` : (j.ctrader_configured ? 'SYNCING' : 'WAIT OAUTH');
     const oa = j.oanda_configured ? `ON (${_ffEsc(j.oanda_env)}, ${_ffEsc(j.oanda_account_masked)}${j.oanda_env_override ? ', ENV' : ''})` : 'OFF';
     const tr = j.tradier_configured ? `ON (${_ffEsc(j.tradier_env)}${j.tradier_env_override ? ', ENV' : ''})` : 'OFF';
-    let t = `OANDA: <b>${oa}</b> · TRADIER: <b>${tr}</b>`;
+    let t = `CAPITAL: <b>${cap}</b> · CTRADER: <b>${ct}</b><br/>OANDA: <b>${oa}</b> · TRADIER: <b>${tr}</b>`;
+    if (j.capital_error) t += `<br/><span style="color:#be123c;">Capital: ${_ffEsc(j.capital_error)}</span>`;
     if (j.tests) {
+      if (j.tests.capital) t += `<br/>Capital test: ${j.tests.capital.ok ? '✅ ' + _ffEsc(j.tests.capital.sample) : '❌ ' + _ffEsc(j.tests.capital.error || j.tests.capital.http)}`;
       if (j.tests.oanda) t += `<br/>OANDA test: ${j.tests.oanda.ok ? '✅ ' + _ffEsc(j.tests.oanda.sample) : '❌ ' + _ffEsc(j.tests.oanda.error || j.tests.oanda.http)}`;
       if (j.tests.tradier) t += `<br/>Tradier test: ${j.tests.tradier.ok ? '✅ ' + _ffEsc(j.tests.tradier.sample) : '❌ ' + _ffEsc(j.tests.tradier.error || j.tests.tradier.http)}`;
     }
@@ -13881,19 +13902,24 @@ function _startHmLoop() {
       const r = await fetch('/api/feeds');
       if (!r.ok) return;
       const j = await r.json();
+      if (document.getElementById('capEnv')) document.getElementById('capEnv').value = j.capital_env || 'live';
       document.getElementById('oaEnv').value = j.oanda_env || 'practice';
       document.getElementById('trEnv').value = j.tradier_env || 'live';
       stEl.innerHTML = fmtSt(j);
       const b = document.getElementById('feedsBtn');
       if (b) {
         if (j.is_local === false) { b.style.display = 'none'; }
-        else { b.style.display = ''; b.textContent = (j.oanda_configured || j.tradier_configured || j.ctrader_live) ? '⚙ FEEDS: ON' : '⚙ FEEDS'; }
+        else { b.style.display = ''; b.textContent = (j.capital_live || j.capital_configured || j.oanda_configured || j.tradier_configured || j.ctrader_live) ? '⚙ FEEDS: ON' : '⚙ FEEDS'; }
       }
     } catch {}
   };
   const save = async (extra = {}) => {
     stEl.textContent = 'Đang lưu & test kết nối…';
     const body = {
+      capital_env: document.getElementById('capEnv') ? document.getElementById('capEnv').value : 'live',
+      capital_identifier: document.getElementById('capId') ? document.getElementById('capId').value.trim() : '',
+      capital_api_key: document.getElementById('capKey') ? document.getElementById('capKey').value.trim() : '',
+      capital_password: document.getElementById('capPwd') ? document.getElementById('capPwd').value.trim() : '',
       oanda_env: document.getElementById('oaEnv').value,
       oanda_account_id: document.getElementById('oaAcc').value.trim(),
       oanda_api_key: document.getElementById('oaKey').value.trim(),
@@ -13905,12 +13931,14 @@ function _startHmLoop() {
     try {
       const r = await fetch('/api/feeds', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
       const j = await r.json();
+      if (document.getElementById('capKey')) document.getElementById('capKey').value = '';
+      if (document.getElementById('capPwd')) document.getElementById('capPwd').value = '';
       document.getElementById('oaKey').value = '';
       document.getElementById('trKey').value = '';
       stEl.innerHTML = r.ok ? fmtSt(j) : `❌ ${_ffEsc(j.error || 'Error')}`;
       if (r.ok && typeof refresh === 'function') {
         const b = document.getElementById('feedsBtn');
-        if (b) b.textContent = (j.oanda_configured || j.tradier_configured) ? '⚙ FEEDS: ON' : '⚙ FEEDS';
+        if (b) b.textContent = (j.capital_live || j.capital_configured || j.oanda_configured || j.tradier_configured || j.ctrader_live) ? '⚙ FEEDS: ON' : '⚙ FEEDS';
       }
     } catch (e) {
       stEl.innerHTML = `❌ ${_ffEsc(e.message || 'Network error')}`;
@@ -13920,6 +13948,7 @@ function _startHmLoop() {
   document.getElementById('feedsCloseBtn')?.addEventListener('click', () => { modal.style.display = 'none'; });
   modal?.addEventListener('click', (e) => { if (e.target === modal) modal.style.display = 'none'; });
   document.getElementById('feedsSaveBtn')?.addEventListener('click', () => save());
+  document.getElementById('capClearBtn')?.addEventListener('click', () => save({ clear_capital: true }));
   document.getElementById('oaClearBtn')?.addEventListener('click', () => save({ clear_oanda: true }));
   document.getElementById('trClearBtn')?.addEventListener('click', () => save({ clear_tradier: true }));
   setTimeout(refresh, 1200);

@@ -229,7 +229,30 @@ YAHOO_CRUMB_FAIL_UNTIL = 0.0
 RADAR_CACHE: dict[str, dict] = {}
 RADAR_STARTED = False
 WS_HUB_STARTED = False
-WS_STATUS: dict[str, object] = {"binance": False, "tradfi": False, "biquote": False, "deribit": False, "hyperliquid": False, "ctrader": False, "binance_last": 0.0, "tradfi_last": 0.0, "biquote_last": 0.0, "deribit_last": 0.0, "hyperliquid_last": 0.0, "ctrader_last": 0.0, "spot_feeder_last": 0.0}
+WS_STATUS: dict[str, object] = {"binance": False, "tradfi": False, "biquote": False, "deribit": False, "hyperliquid": False, "ctrader": False, "capital": False, "binance_last": 0.0, "tradfi_last": 0.0, "biquote_last": 0.0, "deribit_last": 0.0, "hyperliquid_last": 0.0, "ctrader_last": 0.0, "capital_last": 0.0, "spot_feeder_last": 0.0}
+CAPITAL_EPIC_MAP: dict[str, str] = {
+    "XAUUSD": "GOLD", "XAU": "GOLD", "GOLD": "GOLD", "GC": "GOLD",
+    "XAGUSD": "SILVER", "XAG": "SILVER",
+    "USTEC": "US100", "NAS100": "US100", "NQ": "US100", "NDX": "US100",
+    "US500": "US500", "ES": "US500", "SPX": "US500", "SPXW": "US500",
+    "NVDA": "NVDA", "AAPL": "AAPL", "MSFT": "MSFT", "TSLA": "TSLA",
+    "AMD": "AMD", "AMZN": "AMZN", "GOOGL": "GOOGL", "META": "META", "AVGO": "AVGO",
+}
+CAPITAL_EPIC_TO_SYMS: dict[str, list[str]] = {}
+for _cg, _ce in CAPITAL_EPIC_MAP.items():
+    CAPITAL_EPIC_TO_SYMS.setdefault(_ce, []).append(_cg)
+CAPITAL_TF_MAP: dict[str, tuple[str, int]] = {
+    "m1": ("MINUTE", 60), "m3": ("MINUTE", 180), "m5": ("MINUTE_5", 300),
+    "m15": ("MINUTE_15", 900), "m30": ("MINUTE_30", 1800),
+    "h1": ("HOUR", 3600), "h4": ("HOUR_4", 14400), "d1": ("DAY", 86400),
+}
+CAPITAL_RES_TO_TF: dict[str, str] = {
+    "MINUTE": "m1", "MINUTE_5": "m5", "MINUTE_15": "m15", "MINUTE_30": "m30",
+    "HOUR": "h1", "HOUR_4": "h4", "DAY": "d1",
+}
+CAPITAL_BARS: dict[tuple[str, str], list[dict]] = {}
+CAPITAL_SESS: dict[str, object] = {"cst": "", "sec": "", "ts": 0.0, "env": "live"}
+CAPITAL_META: dict[str, object] = {"error": "", "epics": 0, "env": "live"}
 HL_L2_MAP: dict[str, str] = {
     "BTC": "BTC", "ETH": "ETH",
     "XAUUSD": "xyz:GOLD", "XAU": "xyz:GOLD", "GOLD": "xyz:GOLD", "GC": "xyz:GOLD",
@@ -654,6 +677,10 @@ def _load_feeds() -> dict:
         "ctrader_access_token": "",
         "ctrader_account_id": "",
         "ctrader_env": "live",
+        "capital_api_key": "",
+        "capital_identifier": "",
+        "capital_password": "",
+        "capital_env": "live",
     }
     if FEEDS_PATH.exists():
         try:
@@ -675,6 +702,10 @@ def _load_feeds() -> dict:
         "ctrader_access_token": "CTRADER_ACCESS_TOKEN",
         "ctrader_account_id": "CTRADER_ACCOUNT_ID",
         "ctrader_env": "CTRADER_ENV",
+        "capital_api_key": "CAPITAL_API_KEY",
+        "capital_identifier": "CAPITAL_IDENTIFIER",
+        "capital_password": "CAPITAL_PASSWORD",
+        "capital_env": "CAPITAL_ENV",
     }
     for k, env_name in env_map.items():
         if os.environ.get(env_name):
@@ -685,6 +716,8 @@ def _load_feeds() -> dict:
         cfg["tradier_env"] = "live"
     if cfg["ctrader_env"] not in ("demo", "live"):
         cfg["ctrader_env"] = "live"
+    if cfg["capital_env"] not in ("demo", "live"):
+        cfg["capital_env"] = "live"
     return cfg
 
 
@@ -711,6 +744,11 @@ def _feeds_public_status() -> dict:
         "ctrader_trendbars_syms": list(CTRADER_META.get("trendbars_syms") or []),
         "ctrader_auth_url": "/ctrader/auth",
         "ctrader_error": str(CTRADER_META.get("error") or ""),
+        "capital_configured": bool(FEEDS.get("capital_api_key") and FEEDS.get("capital_identifier") and FEEDS.get("capital_password")),
+        "capital_env": FEEDS.get("capital_env") or "live",
+        "capital_live": bool(WS_STATUS.get("capital")),
+        "capital_epics_count": int(CAPITAL_META.get("epics") or 0),
+        "capital_error": str(CAPITAL_META.get("error") or ""),
         "hyperliquid_live": bool(WS_STATUS.get("hyperliquid")),
     }
 
@@ -751,6 +789,15 @@ def _test_feeds_live() -> dict:
             out["tradier"] = {"ok": False, "http": e.code, "error": f"HTTP {e.code}"}
         except Exception as e:
             out["tradier"] = {"ok": False, "error": str(e)}
+    if FEEDS.get("capital_api_key") and FEEDS.get("capital_identifier") and FEEDS.get("capital_password"):
+        try:
+            bars_c = fetch_capital_candles("XAUUSD", "m1", count=1)
+            if bars_c:
+                out["capital"] = {"ok": True, "http": 200, "sample": f"GOLD {bars_c[-1]['c']} ({FEEDS.get('capital_env', 'live')})"}
+            else:
+                out["capital"] = {"ok": False, "error": str(CAPITAL_META.get("error") or "No GOLD bar returned")}
+        except Exception as e:
+            out["capital"] = {"ok": False, "error": str(e)}
     return out
 
 
@@ -8585,6 +8632,300 @@ def _ctrader_ws_loop() -> None:
         backoff = min(15.0, backoff * 1.5)
 
 
+def _capital_rest_base(env: str = "live") -> str:
+    return "https://demo-api-capital.backend-capital.com" if str(env).lower() == "demo" else "https://api-capital.backend-capital.com"
+
+
+def _capital_get_session(force: bool = False) -> tuple[str, str, str]:
+    """Authenticate POST /api/v1/session -> (CST, X-SECURITY-TOKEN, env), cached 8 min."""
+    api_key = str(FEEDS.get("capital_api_key") or "").strip()
+    ident = str(FEEDS.get("capital_identifier") or "").strip()
+    pwd = str(FEEDS.get("capital_password") or "").strip()
+    env = str(FEEDS.get("capital_env") or "live").lower()
+    if not (api_key and ident and pwd):
+        return "", "", env
+    now_t = time.time()
+    with LOCK:
+        if (not force) and CAPITAL_SESS.get("cst") and CAPITAL_SESS.get("sec") and CAPITAL_SESS.get("env") == env and (now_t - float(CAPITAL_SESS.get("ts") or 0.0)) < 480.0:
+            return str(CAPITAL_SESS["cst"]), str(CAPITAL_SESS["sec"]), env
+    base = _capital_rest_base(env)
+    payload = json.dumps({"identifier": ident, "password": pwd, "encryptedPassword": False}).encode("utf-8")
+    req = urllib.request.Request(
+        f"{base}/api/v1/session",
+        data=payload,
+        method="POST",
+        headers={"Content-Type": "application/json", "X-CAP-API-KEY": api_key, "Accept": "application/json", "User-Agent": eng.UA},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=8.0) as r:
+            cst = str(r.headers.get("CST") or "").strip()
+            sec = str(r.headers.get("X-SECURITY-TOKEN") or "").strip()
+        if not (cst and sec):
+            with LOCK:
+                CAPITAL_META["error"] = "Capital.com session missing CST/X-SECURITY-TOKEN"
+            return "", "", env
+        with LOCK:
+            CAPITAL_SESS.update({"cst": cst, "sec": sec, "ts": time.time(), "env": env})
+            CAPITAL_META["error"] = ""
+            CAPITAL_META["env"] = env
+        return cst, sec, env
+    except urllib.error.HTTPError as e:
+        with LOCK:
+            CAPITAL_META["error"] = f"Capital.com auth HTTP {e.code}"
+        return "", "", env
+    except Exception as e:
+        with LOCK:
+            CAPITAL_META["error"] = str(e)
+        return "", "", env
+
+
+def _decode_capital_price_row(row: dict) -> dict | None:
+    """Decode Capital.com REST /api/v1/prices row into canonical mid-OHLC + tick volume bar."""
+    if not isinstance(row, dict):
+        return None
+    ts_s = str(row.get("snapshotTimeUTC") or row.get("snapshotTime") or "").strip()
+    if not ts_s:
+        return None
+    try:
+        ts_val = dt.datetime.strptime(ts_s[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=dt.timezone.utc).timestamp()
+    except Exception:
+        return None
+
+    def _mid(obj) -> float:
+        if not isinstance(obj, dict):
+            return 0.0
+        b = float(obj.get("bid") or 0.0)
+        a = float(obj.get("ask") or 0.0)
+        if b > 0 and a >= b:
+            return (b + a) * 0.5
+        return b or a
+
+    op = _mid(row.get("openPrice"))
+    hi = _mid(row.get("highPrice"))
+    lo = _mid(row.get("lowPrice"))
+    cl = _mid(row.get("closePrice"))
+    if cl <= 0:
+        return None
+    if op <= 0:
+        op = cl
+    hi = max(hi if hi > 0 else cl, op, cl)
+    lo = min(lo if lo > 0 else cl, op, cl)
+    return {"ts": float(ts_val), "o": round(op, 5), "h": round(hi, 5), "l": round(lo, 5), "c": round(cl, 5), "v": float(row.get("lastTradedVolume") or 0.0)}
+
+
+def _decode_capital_ws_ohlc(p: dict) -> tuple[str, str, dict] | None:
+    """Decode Capital.com WS ohlc.event payload -> (epic, tf_l, bar)."""
+    if not isinstance(p, dict):
+        return None
+    epic = str(p.get("epic") or "").upper().strip()
+    tf_l = CAPITAL_RES_TO_TF.get(str(p.get("resolution") or "").upper().strip(), "")
+    if not (epic and tf_l):
+        return None
+    t_raw = p.get("t")
+    cl = float(p.get("c") or 0.0)
+    if t_raw is None or cl <= 0:
+        return None
+    ts_s = float(t_raw) / 1000.0 if float(t_raw) > 1e12 else float(t_raw)
+    op = float(p.get("o") or cl)
+    hi = max(float(p.get("h") or cl), op, cl)
+    lo = min(float(p.get("l") or cl), op, cl)
+    return epic, tf_l, {"ts": ts_s, "o": round(op, 5), "h": round(hi, 5), "l": round(lo, 5), "c": round(cl, 5), "v": float(p.get("volume") or 0.0)}
+
+
+def _upsert_capital_bar(epic: str, tf_l: str, bar: dict) -> None:
+    key = (epic, tf_l)
+    cap = 1500 if IS_CLOUD else 3000
+    arr = CAPITAL_BARS.get(key)
+    if arr is None:
+        CAPITAL_BARS[key] = [bar]
+        return
+    ts = bar["ts"]
+    if arr and ts > arr[-1]["ts"]:
+        arr.append(bar)
+    elif arr and ts == arr[-1]["ts"]:
+        arr[-1] = bar
+    else:
+        for idx in range(len(arr) - 1, -1, -1):
+            if arr[idx]["ts"] == ts:
+                arr[idx] = bar
+                break
+            if arr[idx]["ts"] < ts:
+                arr.insert(idx + 1, bar)
+                break
+        else:
+            arr.insert(0, bar)
+    if len(arr) > cap:
+        del arr[:-cap]
+
+
+def fetch_capital_candles(sym_u: str, tf_l: str, count: int = 500) -> list[dict]:
+    """Fetch Capital.com REST historical OHLC + merge live WS ohlc.event bars."""
+    epic = CAPITAL_EPIC_MAP.get(sym_u)
+    if not epic or tf_l not in CAPITAL_TF_MAP or sym_u in ("BTC", "ETH"):
+        return []
+    res_nm, tf_sec = CAPITAL_TF_MAP[tf_l]
+    cnt_eff = max(1, min(1000, int(count) * (3 if tf_l == "m3" else 1)))
+    rows_out: dict[float, dict] = {}
+    for attempt in range(2):
+        cst, sec, env = _capital_get_session(force=(attempt > 0))
+        if not (cst and sec):
+            break
+        base = _capital_rest_base(env)
+        url = f"{base}/api/v1/prices/{urllib.parse.quote(epic, safe='')}?resolution={res_nm}&max={cnt_eff}"
+        req = urllib.request.Request(url, headers={"CST": cst, "X-SECURITY-TOKEN": sec, "Accept": "application/json", "User-Agent": eng.UA})
+        try:
+            with urllib.request.urlopen(req, timeout=8.0) as r:
+                data = json.loads(r.read().decode("utf-8"))
+            for rw in (data.get("prices") or []):
+                dec = _decode_capital_price_row(rw)
+                if dec:
+                    rows_out[dec["ts"]] = dec
+            break
+        except urllib.error.HTTPError as e:
+            if e.code == 401 and attempt == 0:
+                continue
+            with LOCK:
+                CAPITAL_META["error"] = f"Capital.com prices HTTP {e.code} ({epic})"
+            break
+        except Exception as e:
+            with LOCK:
+                CAPITAL_META["error"] = str(e)
+            break
+    src_tf = "m1" if tf_l == "m3" else tf_l
+    with LOCK:
+        for lb in (CAPITAL_BARS.get((epic, src_tf)) or []):
+            rows_out[lb["ts"]] = lb
+    out = [rows_out[k] for k in sorted(rows_out.keys())]
+    if tf_l == "m3" and out:
+        out = _aggregate_ohlcv(out, tf_sec)
+    if len(out) > count:
+        out = out[-count:]
+    return out
+
+
+def _capital_ws_loop() -> None:
+    """Capital.com 0ms JSON WebSocket streaming (marketData.subscribe + OHLCMarketData.subscribe for non-crypto CFDs)."""
+    global TRADFI_NEXT_TID
+    backoff = 3.0
+    sub_epics = sorted(CAPITAL_EPIC_TO_SYMS.keys())
+    while True:
+        if not (FEEDS.get("capital_api_key") and FEEDS.get("capital_identifier") and FEEDS.get("capital_password")):
+            time.sleep(5.0)
+            continue
+        cst, sec, env = _capital_get_session(force=False)
+        if not (cst and sec):
+            time.sleep(min(30.0, backoff))
+            backoff = min(30.0, backoff * 1.5)
+            continue
+        sock = None
+        try:
+            host = "api-streaming-capital.backend-capital.com"
+            raw = socket.create_connection((host, 443), timeout=10.0)
+            sock = _SHARED_SSL_CTX.wrap_socket(raw, server_hostname=host)
+            sock.settimeout(75.0)
+            key = base64.b64encode(os.urandom(16)).decode("ascii")
+            sock.sendall((
+                f"GET /connect HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\nUser-Agent: {eng.UA}\r\n\r\n"
+            ).encode("ascii"))
+            head = b""
+            while b"\r\n\r\n" not in head:
+                ch = sock.recv(4096)
+                if not ch:
+                    raise EOFError("capital EOF")
+                head += ch
+            if b"101" not in head.split(b"\r\n", 1)[0]:
+                raise RuntimeError("capital WS handshake failed")
+            buf = bytearray(head.split(b"\r\n\r\n", 1)[1])
+
+            def _cap_send(dest: str, payload: dict, cid: str):
+                _ws_send_frame(sock, 1, json.dumps({"destination": dest, "correlationId": cid, "cst": cst, "securityToken": sec, "payload": payload}))
+
+            _cap_send("marketData.subscribe", {"epics": sub_epics[:40]}, "cap_q")
+            _cap_send("OHLCMarketData.subscribe", {"epics": sub_epics[:40], "resolutions": ["MINUTE", "MINUTE_5"], "type": "classic"}, "cap_o")
+            with LOCK:
+                WS_STATUS["capital"] = True
+                CAPITAL_META["epics"] = len(sub_epics[:40])
+                CAPITAL_META["env"] = env
+                CAPITAL_META["error"] = ""
+            backoff = 3.0
+            print(f"[capital-ws] Connected ({env}), subscribed {len(sub_epics[:40])} epics (quote + M1/M5 OHLC)", flush=True)
+            last_hb = time.time()
+            frag_parts: list[bytes] = []
+            while True:
+                if (time.time() - last_hb) >= 55.0:
+                    _ws_send_frame(sock, 1, json.dumps({"destination": "ping", "correlationId": "hb", "cst": cst, "securityToken": sec}))
+                    last_hb = time.time()
+                fin, op, pl = _ws_recv_frame(sock, buf)
+                if op == 9:
+                    _ws_send_frame(sock, 10, pl)
+                    continue
+                if op == 8:
+                    break
+                if op == 10:
+                    continue
+                if op in (1, 0):
+                    frag_parts.append(pl)
+                    if not fin:
+                        continue
+                    txt = b"".join(frag_parts).decode("utf-8", "ignore")
+                    frag_parts.clear()
+                else:
+                    continue
+                msg = json.loads(txt)
+                dest = str(msg.get("destination") or "")
+                p = msg.get("payload") or {}
+                now_t = time.time()
+                if dest == "quote":
+                    epic = str(p.get("epic") or "").upper().strip()
+                    g_syms = CAPITAL_EPIC_TO_SYMS.get(epic)
+                    if not g_syms:
+                        continue
+                    bid_v = float(p.get("bid") or 0.0)
+                    ask_v = float(p.get("ofr") or 0.0)
+                    if bid_v > 0 and ask_v >= bid_v:
+                        mid_v = (bid_v + ask_v) * 0.5
+                        with LOCK:
+                            WS_STATUS["capital_last"] = now_t
+                            for gs in g_syms:
+                                spec_c = TRADFI_TV_SPEC.get(gs)
+                                tv_k = spec_c[0] if spec_c else gs
+                                prev_q = dict(TRADFI_QUOTES.get(tv_k) or {})
+                                prev_lp = float(prev_q.get("lp") or 0.0)
+                                prev_q["bid"] = bid_v
+                                prev_q["ask"] = ask_v
+                                prev_q["lp"] = mid_v
+                                prev_q["ts"] = now_t
+                                prev_q["cap_src"] = epic
+                                TRADFI_QUOTES[tv_k] = prev_q
+                                if prev_lp > 0 and mid_v != prev_lp:
+                                    tid = TRADFI_NEXT_TID
+                                    TRADFI_NEXT_TID += 1
+                                    TRADFI_TAPE[tv_k].append({"id": tid, "ts_ms": int(now_t * 1000), "p": mid_v, "q": 1.0, "m": (mid_v < prev_lp), "real_vol": False})
+                                    TRADFI_TAPE_SEQ[tv_k] += 1
+                elif dest == "ohlc.event":
+                    dec = _decode_capital_ws_ohlc(p)
+                    if dec:
+                        ep, tf_ev, bar_ev = dec
+                        with LOCK:
+                            WS_STATUS["capital_last"] = now_t
+                            _upsert_capital_bar(ep, tf_ev, bar_ev)
+        except Exception as _cap_e:
+            print(f"[capital-ws] reconnect: {_cap_e}", flush=True)
+            with LOCK:
+                CAPITAL_META["error"] = str(_cap_e)
+        finally:
+            with LOCK:
+                WS_STATUS["capital"] = False
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+        time.sleep(backoff)
+        backoff = min(30.0, backoff * 1.5)
+
+
 def start_realtime_ws_hub() -> None:
     global WS_HUB_STARTED
     with LOCK:
@@ -8598,6 +8939,7 @@ def start_realtime_ws_hub() -> None:
     threading.Thread(target=_hyperliquid_ws_loop, daemon=True, name="hl-l2-ws").start()
     threading.Thread(target=_ob_heatmap_recorder_loop, daemon=True, name="hm-recorder").start()
     threading.Thread(target=_ctrader_ws_loop, daemon=True, name="ctrader-ws").start()
+    threading.Thread(target=_capital_ws_loop, daemon=True, name="capital-ws").start()
     threading.Thread(target=_deribit_ws_loop, daemon=True, name="deribit-ws").start()
     threading.Thread(target=_radar_spot_feeder_loop, daemon=True, name="radar-spot-feeder").start()
 
@@ -10417,6 +10759,49 @@ def fetch_superchart_candles(symbol: str, tf: str = "m5", tail_only: bool = Fals
                 with LOCK:
                     CANDLE_CACHE[ck] = (now_t, out_ct)
                 return out_ct
+        # Priority 0b: Capital.com 0ms WS + REST OHLC (non-crypto CFDs; explicit Demo opt-in only!)
+        cap_epic = CAPITAL_EPIC_MAP.get(sym_u)
+        if cap_epic and FEEDS.get("capital_api_key") and FEEDS.get("capital_identifier") and FEEDS.get("capital_password") and tf_l in CAPITAL_TF_MAP:
+            cap_bars = fetch_capital_candles(sym_u, tf_l, count=40 if tail_only else 1000)
+            if len(cap_bars) >= 5:
+                basis_cp = 0.0
+                b_tag_cp = ""
+                if sym_u in ("SPX", "SPXW"):
+                    if live_spot <= 0:
+                        try:
+                            qs_s = fetch_yahoo_quotes(["^SPX"])
+                            live_spot = float((qs_s.get("^SPX") or {}).get("regularMarketPrice") or 0.0)
+                        except Exception:
+                            live_spot = 0.0
+                    if live_spot > 0 and cap_bars[-1]["c"] > 0 and abs(live_spot - cap_bars[-1]["c"]) / cap_bars[-1]["c"] < 0.04:
+                        basis_cp = live_spot - cap_bars[-1]["c"]
+                        b_tag_cp = " (basis->^SPX)"
+                norm_cp = [
+                    {
+                        "ts": float(int((b["ts"] + 14400) // 86400) * 86400) if tf_l == "d1" else float(b["ts"]),
+                        "o": round(b["o"] + basis_cp, 4),
+                        "h": round(b["h"] + basis_cp, 4),
+                        "l": round(b["l"] + basis_cp, 4),
+                        "c": round(b["c"] + basis_cp, 4),
+                        "v": b["v"],
+                    }
+                    for b in cap_bars
+                ]
+                norm_cp = _sanitize_bars(norm_cp, tf_sec, tf_l)
+                norm_cp, of_tag_cp = _enrich_bars_with_tradfi_subbars(sym_u, tf_l, tf_sec, norm_cp, tail_only=tail_only)
+                cap_env_lbl = "Demo" if FEEDS.get("capital_env") == "demo" else "Live"
+                out_cp = {
+                    "symbol": sym_u,
+                    "tf": tf_l,
+                    "tf_sec": tf_sec,
+                    "source": f"Capital.com {cap_env_lbl} {cap_epic}{b_tag_cp} ({tf_l.upper()}, 0ms WS · CFD tick vol){of_tag_cp}",
+                    "feed_id": f"capital:{cap_epic}",
+                    "bars": norm_cp,
+                    "updated": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+                }
+                with LOCK:
+                    CANDLE_CACHE[ck] = (now_t, out_cp)
+                return out_cp
         # Direct OANDA v20 candles upgrade when OANDA_API_KEY is configured!
         oa_inst = OANDA_MAP.get("US500" if sym_u in ("SPX", "SPXW") else sym_u)
         if oa_inst and FEEDS.get("oanda_api_key"):
@@ -13071,7 +13456,26 @@ class H(BaseHTTPRequestHandler):
                 if body.get("tradier_env") in ("live", "sandbox") and disk.get("tradier_env") != body["tradier_env"]:
                     disk["tradier_env"] = body["tradier_env"]
                     changed = True
+            if body.get("clear_capital"):
+                disk["capital_api_key"] = ""
+                disk["capital_identifier"] = ""
+                disk["capital_password"] = ""
+                changed = True
+            else:
+                if str(body.get("capital_api_key") or "").strip():
+                    disk["capital_api_key"] = str(body["capital_api_key"]).strip()
+                    changed = True
+                if str(body.get("capital_identifier") or "").strip():
+                    disk["capital_identifier"] = str(body["capital_identifier"]).strip()
+                    changed = True
+                if str(body.get("capital_password") or "").strip():
+                    disk["capital_password"] = str(body["capital_password"]).strip()
+                    changed = True
+                if body.get("capital_env") in ("live", "demo") and disk.get("capital_env") != body["capital_env"]:
+                    disk["capital_env"] = body["capital_env"]
+                    changed = True
             if changed:
+                CAPITAL_SESS["ts"] = 0.0
                 _atomic_write_text(FEEDS_PATH, json.dumps(disk, indent=2))
                 new_feeds = _load_feeds()
                 with LOCK:

@@ -136,9 +136,9 @@ def _cloud_trim_mem() -> None:
                     _d.pop(_ok, None)
         if len(DUKA_HOUR_CACHE) > 2:
             tot_dk = sum(len(v[1]) for v in DUKA_HOUR_CACHE.values())
-            if tot_dk > 45000:
+            if tot_dk > 55000:
                 for _ok in sorted(DUKA_HOUR_CACHE, key=lambda k: DUKA_HOUR_CACHE[k][0]):
-                    if len(DUKA_HOUR_CACHE) <= 2 or tot_dk <= 45000:
+                    if len(DUKA_HOUR_CACHE) <= 2 or tot_dk <= 55000:
                         break
                     tot_dk -= len(DUKA_HOUR_CACHE[_ok][1])
                     DUKA_HOUR_CACHE.pop(_ok, None)
@@ -1307,7 +1307,7 @@ def _fetch_duka_jetta_hour(duka_sym: str, hour_ts: int) -> list[tuple[int, float
     with LOCK:
         hit = DUKA_HOUR_CACHE.get(ck)
     if hit:
-        ttl = 4.0 if is_cur_hour else (3600.0 if hit[1] else 300.0)
+        ttl = 4.0 if is_cur_hour else (3600.0 if hit[1] else 120.0)
         if (now_t - hit[0]) < ttl:
             return hit[1]
     if IS_CLOUD:
@@ -1318,7 +1318,7 @@ def _fetch_duka_jetta_hour(duka_sym: str, hour_ts: int) -> list[tuple[int, float
             with LOCK:
                 hit2 = DUKA_HOUR_CACHE.get(ck)
             if hit2:
-                ttl2 = 4.0 if is_cur_hour else (3600.0 if hit2[1] else 300.0)
+                ttl2 = 4.0 if is_cur_hour else (3600.0 if hit2[1] else 120.0)
                 if (now_t - hit2[0]) < ttl2:
                     return hit2[1]
             hit = hit2 or hit
@@ -1359,20 +1359,23 @@ def _fetch_duka_jetta_hour(duka_sym: str, hour_ts: int) -> list[tuple[int, float
             del raw, j, times, bids, asks, bvs, avs
             with LOCK:
                 DUKA_HOUR_CACHE[ck] = (now_t, out)
-                cap_dk = 4 if IS_CLOUD else 48
+                cap_dk = 8 if IS_CLOUD else 48
                 if len(DUKA_HOUR_CACHE) > cap_dk:
                     for ok_k in sorted(DUKA_HOUR_CACHE, key=lambda k: DUKA_HOUR_CACHE[k][0])[:-cap_dk]:
                         DUKA_HOUR_CACHE.pop(ok_k, None)
                 if IS_CLOUD and len(DUKA_HOUR_CACHE) > 2:
                     tot_dk = sum(len(v[1]) for v in DUKA_HOUR_CACHE.values())
-                    if tot_dk > 45000:
+                    if tot_dk > 55000:
                         for ok_k in sorted(DUKA_HOUR_CACHE, key=lambda k: DUKA_HOUR_CACHE[k][0]):
-                            if ok_k == ck or len(DUKA_HOUR_CACHE) <= 2 or tot_dk <= 45000:
+                            if ok_k == ck or len(DUKA_HOUR_CACHE) <= 2 or tot_dk <= 55000:
                                 break
                             tot_dk -= len(DUKA_HOUR_CACHE[ok_k][1])
                             DUKA_HOUR_CACHE.pop(ok_k, None)
             return out
         except Exception:
+            if not hit:
+                with LOCK:
+                    DUKA_HOUR_CACHE[ck] = (now_t, [])
             return hit[1] if hit else []
     finally:
         if IS_CLOUD:
@@ -1401,17 +1404,26 @@ def _fetch_duka_jetta_recent_ticks(
     cand_hours = [anchor_h - i * 3600 for i in range(max(1, n_hours))]
     fetched: dict[int, list[tuple[int, float, float, float, float]]] = {}
     if IS_CLOUD:
+        deadline = time.monotonic() + 6.5
         for h in cand_hours:
+            if time.monotonic() > deadline:
+                break
             try:
                 fetched[h] = _fetch_duka_jetta_hour(duka_sym, h) or []
             except Exception:
                 fetched[h] = []
         if not any(fetched.values()) and max_probe_back > n_hours:
+            empty_streak = 0
             for h in [anchor_h - i * 3600 for i in range(n_hours, max_probe_back)]:
+                if time.monotonic() > deadline or empty_streak >= 3:
+                    break
                 try:
-                    fetched[h] = _fetch_duka_jetta_hour(duka_sym, h) or []
+                    rows_p = _fetch_duka_jetta_hour(duka_sym, h) or []
+                    fetched[h] = rows_p
+                    empty_streak = 0 if rows_p else (empty_streak + 1)
                 except Exception:
                     fetched[h] = []
+                    empty_streak += 1
     else:
         with ThreadPoolExecutor(max_workers=min(8, len(cand_hours))) as ex:
             futs = {h: ex.submit(_fetch_duka_jetta_hour, duka_sym, h) for h in cand_hours}
@@ -1440,7 +1452,10 @@ def _fetch_duka_jetta_recent_ticks(
         min_a = active_h[0]
         fill_h = [min_a - i * 3600 for i in range(1, n_hours - len(active_h) + 1)]
         if IS_CLOUD:
+            fill_dl = time.monotonic() + 3.0
             for h in fill_h:
+                if time.monotonic() > fill_dl:
+                    break
                 try:
                     rows = _fetch_duka_jetta_hour(duka_sym, h) or []
                     if rows:
@@ -2664,9 +2679,11 @@ def _seed_ob_heatmap_crypto(sym_u: str, hkey: str) -> tuple[bool, str]:
 
 def _seed_ob_heatmap_duka(sym_u: str, hkey: str, ref_mid: float = 0.0) -> tuple[bool, str, bool]:
     """Seed real historical Swiss ECN Bid/Ask depth + quote-rule prints from jetta.dukascopy.com."""
-    probe_back = 24 if sym_u in CBOE_BOOK_SYMS else 12
+    probe_back = (10 if sym_u in CBOE_BOOK_SYMS else 6) if IS_CLOUD else (24 if sym_u in CBOE_BOOK_SYMS else 12)
     duka_sym, ticks = _fetch_duka_jetta_recent_ticks(sym_u, n_hours=2, max_probe_back=probe_back)
     if not ticks or len(ticks) < 10:
+        with LOCK:
+            OB_HEATMAP_META.setdefault(hkey, {})["seeded_at"] = time.time()
         return False, "", False
     # Bound slice processing work for Render Free 0.15 vCPU
     if len(ticks) > 18000:
@@ -2912,7 +2929,7 @@ def fetch_orderbook_heatmap(symbol: str, mode: str = "auto") -> dict:
             dq_len = len(OB_HEATMAP_HIST.get(hkey) or ())
             meta_cur = dict(OB_HEATMAP_META.get(hkey) or {})
         market_closed_hist = bool(meta_cur.get("market_closed_hist"))
-        if dq_len < 12 and sym_u in DUKA_JETTA_MAP and (now_t - float(meta_cur.get("seeded_at") or 0.0)) > 20.0:
+        if dq_len < 12 and sym_u in DUKA_JETTA_MAP and (now_t - float(meta_cur.get("seeded_at") or 0.0)) > 60.0:
             with OB_HEATMAP_SEED_LOCK:
                 ok_s, s_lbl, m_cls = _seed_ob_heatmap_duka(sym_u, hkey, ref_mid)
                 if ok_s:
@@ -2927,6 +2944,18 @@ def fetch_orderbook_heatmap(symbol: str, mode: str = "auto") -> dict:
             else:
                 live_book_bids = [[round(float(r["price"]), 4), round(float(r["qty"]), 4), str(r.get("tier_label") or "")] for r in live_ob["bids"][:25]]
                 live_book_asks = [[round(float(r["price"]), 4), round(float(r["qty"]), 4), str(r.get("tier_label") or "")] for r in live_ob["asks"][:25]]
+                with LOCK:
+                    _dq_chk = len(OB_HEATMAP_HIST.get(hkey) or ())
+                if _dq_chk < 1 and len(live_book_bids) >= 1 and len(live_book_asks) >= 1:
+                    _bb_e = float(live_book_bids[0][0])
+                    _ba_e = float(live_book_asks[0][0])
+                    if _bb_e > 0 and _ba_e >= _bb_e:
+                        _record_ob_heatmap_slice(
+                            hkey, int(now_t * 1000), (_bb_e + _ba_e) * 0.5, _bb_e, _ba_e,
+                            [(r[0], r[1]) for r in live_book_bids],
+                            [(r[0], r[1]) for r in live_book_asks],
+                            0.0, 0.0, [], src_lbl, unit_mode, force=True,
+                        )
 
     with LOCK:
         if hkey in OB_HEATMAP_META:
@@ -10122,6 +10151,7 @@ def _enrich_bars_with_tradfi_subbars(sym_u: str, tf_l: str, tf_sec: int, bars: l
                 b["of_vwap"] = round(max(bl, min(bh, vw_px)), 4)
                 b["of_sym"] = tv_sym if used_tv_sub else of_sym_lbl
                 b["of_unit"] = unit_lbl
+                b["of_aggr"] = "ohlc_est"
                 # Keep canonical candle volume b["v"] aligned with real exchange volume (eliminates Yahoo->Biquote 5x-14000x cliff in HUD/SVP/Histogram!)
                 if (not used_tv_sub) and sym_u not in ("SPX", "SPXW", "XAUUSD", "XAU", "XAGUSD", "XAG"):
                     b["v"] = round(tot_v, 2)
@@ -10147,6 +10177,7 @@ def _enrich_bars_with_tradfi_subbars(sym_u: str, tf_l: str, tf_sec: int, bars: l
             b["of_vwap"] = round(max(bl, min(bh, vw_px)), 4)
             b["of_sym"] = tv_sym
             b["of_unit"] = unit_lbl
+            b["of_aggr"] = "ohlc_est"
             enriched += 1
         elif eff_v > 0:
             bf = _ohlc_tick_path_buy_frac(bo, bh, bl, bc, prev_c)
@@ -10156,6 +10187,7 @@ def _enrich_bars_with_tradfi_subbars(sym_u: str, tf_l: str, tf_sec: int, bars: l
             b["of_vwap"] = round(max(bl, min(bh, vw_px)), 4)
             b["of_sym"] = of_sym_lbl
             b["of_unit"] = unit_lbl
+            b["of_aggr"] = "ohlc_est"
             enriched += 1
         prev_c = bc
 
@@ -10196,6 +10228,7 @@ def _enrich_bars_with_tradfi_subbars(sym_u: str, tf_l: str, tf_sec: int, bars: l
                 # SPX after-hours bars hold Biquote CFD ticks (~100-700), NOT composite ^SPX millions of shares — label honestly!
                 b["of_unit"] = "ticks" if (sym_u in ("SPX", "SPXW") and base_v < 100000) else unit_lbl
                 b["of_ticks"] = int(sl["ticks"])
+                b["of_aggr"] = "quote_rule"
                 tick_ov += 1
             if tick_ov > 0:
                 enriched += tick_ov
@@ -11357,8 +11390,8 @@ def fetch_cvd_series(symbol: str, tf: str = "m5") -> dict:
                     ref_ts_c = max(ref_ts_c, int(tv_main_rows[-1][0]))
                 if yh_1m_rows:
                     ref_ts_c = max(ref_ts_c, int(yh_1m_rows[-1][0]))
-                n_hr_cvd = (5 if IS_CLOUD else 6) if tf_l in ("m1", "m3", "m5") else (6 if IS_CLOUD else 8)
-                duka_sym_cvd, duka_ticks_c = _fetch_duka_jetta_recent_ticks(sym_u, ref_end_ts=(ref_ts_c or None), n_hours=n_hr_cvd, max_probe_back=12)
+                n_hr_cvd = (3 if IS_CLOUD else 6) if tf_l in ("m1", "m3", "m5") else (3 if IS_CLOUD else 8)
+                duka_sym_cvd, duka_ticks_c = _fetch_duka_jetta_recent_ticks(sym_u, ref_end_ts=(ref_ts_c or None), n_hours=n_hr_cvd, max_probe_back=(6 if IS_CLOUD else 12))
                 if duka_ticks_c:
                     d_aggs_c, d_fp_c = _aggregate_duka_ticks(duka_ticks_c, b_sec)
                     for bk_i, sl in d_aggs_c.items():

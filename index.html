@@ -1954,7 +1954,7 @@
 <main id="top" class="wrap">
   <section class="hero">
     <h1 id="heroTitle"><span id="heroSym">SPX</span> Gamma <span class="hl">Exposure</span></h1>
-    <p>Unified real-time Options Flow, Order Flow, Volume Profile (PD · PW · pON), and Pure Gamma positioning — 100% live exchange feeds with zero synthetic data.</p>
+    <p>Options Flow, Order Flow, Volume Profile (PD · PW · pON), and Gamma positioning — real executed feeds on Crypto (Binance/Deribit); TradFi quote-rule &amp; proxy splits labeled transparently.</p>
   </section>
 
   <section class="ctrl-bar">
@@ -2058,10 +2058,10 @@
             <button id="scExtraGBtn" class="sc-pill active-amber" type="button" title="Toggle G-MAX, Pure C/P Peak, Local Flips & Air Pockets">EXTRA Γ: ON</button>
             <button id="scStructBtn" class="sc-pill active-green" type="button" title="Toggle Structure & Liquidity Levels (PDH/PDL/PWH/PWL, D/W Open, Asia Hi/Lo, OR30, nPOC, pVAH/pVAL)">STRUCT: ON</button>
             <button id="scCvdBtn" class="sc-pill active-green" type="button" title="Toggle Multi-Asset CVD Sub-Panel (Binance Real Δ / CME & COMEX 1m-BVC)">CVD: ON</button>
-            <button id="scAbsBtn" class="sc-pill active-green" type="button" title="Toggle Heavy Absorption orbs (RED=Trapped Sellers bullish · GREEN=Trapped Buyers bearish · live updating)">HEAVY ABS: ON</button>
+            <button id="scAbsBtn" class="sc-pill active-green" type="button" title="Toggle Heavy Absorption orbs (computed from Vol≥1.5× + wick/2×min(B,S); RED=Trapped Sellers bullish · GREEN=Trapped Buyers bearish; Crypto=real orders, TradFi=quote-rule/OHLC est)">HEAVY ABS: ON</button>
             <button id="scHvnBtn" class="sc-pill active-amber" type="button" title="Toggle ALL high-rate High Volume Nodes (HVN) across current session, prior sessions, PD, PW & OVN VP with real empirical Absorption & Reversal %">HVN: ON</button>
-            <button id="scBigBtn" class="sc-pill active-purple" type="button" title="Toggle Big Trade bubbles (>=2.2x vol, double-ring total vol inside bubble + HOLD/BREAK)">BIG TRADE: ON</button>
-            <button id="scDeltaBtn" class="sc-pill active-green" type="button" title="Toggle Real-Time Per-Candle Delta Bubbles (blue=buyers, red-dark=sellers, live-moving candle)">DELTA BT: ON</button>
+            <button id="scBigBtn" class="sc-pill active-purple" type="button" title="Toggle Big Trade bubbles (>=2.2x vol, double-ring total vol inside bubble + HOLD/BREAK; Crypto=real executed USD, TradFi=real vol + est B/S split)">BIG TRADE: ON</button>
+            <button id="scDeltaBtn" class="sc-pill active-green" type="button" title="Toggle Per-Candle Delta Bubbles (blue=buyers, dark-red=sellers; Crypto=REAL executed Δ, TradFi=QUOTE Δ / OHLC EST Δ)">DELTA BT: ON</button>
             <button id="scDedupeBtn" class="sc-pill active-green" type="button" title="Auto-hide smaller DELTA BT bubbles overlapping HEAVY ABS / BIG TRADE bubbles (keeps live candle)">DEDUPE BT: ON</button>
             <button id="scBiasBtn" class="sc-pill active-purple" type="button" title="Toggle 3-Layer Orderflow Bias mini-card (GEX Regime + CVD + Delta BT)">OF BIAS: ON</button>
             <button id="scCorrBtn" class="sc-pill active-amber" type="button" title="Toggle Cross-Asset Correlation / Leader Strip (DXY / US10Y / NQ / ES / GC / BTC / ETH)">CORR: ON</button>
@@ -2950,6 +2950,8 @@ function connectStream(symbol, dte, opts = {}) {
   try { localStorage.setItem('gex_sym', sym); } catch {}
   $('symInput').value = sym;
   $('heroSym').textContent = sym;
+  if ($('plSym')) $('plSym').textContent = sym;
+  if ($('lvSym')) $('lvSym').textContent = sym;
   document.title = `${sym} | Quantira Terminal`;
   renderPicks(sym);
   if (typeof _updateMarketClock === 'function') _updateMarketClock();
@@ -5021,24 +5023,26 @@ function _resolveTradfiFlow(b, fpMap, fInfo) {
   const hasBarOf = (!b.is_tape && b.of_v > 0 && b.of_tbv !== undefined);
   const useFpTicks = (fp && fpMode === 6 && fpTot > 0 && (!hasBarOf || !b.of_ticks));
   const useFpSub = (fp && fpMode >= 5 && fpTot > 0 && !hasBarOf);
-  let v = 0, buyV = 0, sellV = 0, isReal = false, ofSym = b.of_sym || fInfo.code, ofUnit = b.of_unit || fInfo.unit;
+  let v = 0, buyV = 0, sellV = 0, isReal = false, aggrKind = 'ohlc_est', ofSym = b.of_sym || fInfo.code, ofUnit = b.of_unit || fInfo.unit;
   if (useFpTicks || useFpSub) {
     v = fpTot;
     buyV = Math.max(0, Number(fp[4]) || 0);
     sellV = Math.max(0, Number(fp[5]) || 0);
     isReal = true;
+    aggrKind = (fpMode === 6) ? 'quote_rule' : 'ohlc_est';
     if (useFpTicks && (SC.sym === 'SPX' || SC.sym === 'SPXW') && v < 100000) ofUnit = 'ticks';
   } else if (hasBarOf) {
     v = b.of_v;
     buyV = b.of_tbv;
     sellV = Math.max(0, b.of_v - b.of_tbv);
     isReal = true;
+    aggrKind = (b.of_aggr === 'quote_rule' || Number(b.of_ticks) > 0) ? 'quote_rule' : 'ohlc_est';
     if ((SC.sym === 'SPX' || SC.sym === 'SPXW') && v < 100000 && String(ofSym).startsWith('ECN:')) ofUnit = 'ticks';
   } else if (!b.is_tape && b.v > 0) {
     v = b.v;
     if ((SC.sym === 'SPX' || SC.sym === 'SPXW') && v < 100000) ofUnit = 'ticks';
   }
-  return { v, buyV, sellV, isReal, ofSym, ofUnit, fp, fpMode };
+  return { v, buyV, sellV, isReal, aggrKind, ofSym, ofUnit, fp, fpMode };
 }
 
 function _computeAbsorptionBubbles(bars, tf) {
@@ -5103,6 +5107,7 @@ function _computeAbsorptionBubbles(bars, tf) {
     const hasRealOfV = (!isCryA && tfFlow.isReal);
     const ofSym = isCryA ? fInfoA.code : tfFlow.ofSym;
     const ofUnit = curUnit;
+    const aggrKindA = isCryA ? 'real_exec' : tfFlow.aggrKind;
     const qv = (isCryA && !b.is_tape && b.qv > 0) ? b.qv : 0;
 
     let buyV = 0, sellV = 0, buyQv = 0, sellQv = 0;
@@ -5217,7 +5222,7 @@ function _computeAbsorptionBubbles(bars, tf) {
       side, trapped, isLive, kind, status, endIdx,
       volRatio, effVolRatio, avgV, avgQv, wickPct, isAbs: isHeavyAbs, isBig: isBigTrade,
       v: ofV, absVol, trappedVol, qv, absQv, trappedQv, binAbsQv, tr: b.tr || 0,
-      ofSym, ofUnit, buyQv, sellQv, buyV, sellV,
+      ofSym, ofUnit, aggrKind: aggrKindA, buyQv, sellQv, buyV, sellV,
     });
   }
   _ABS_CACHE = { dVer: SC.dataVer, ver: SC.barsVer, sym: SC.sym, tf, n: bn, endTs: bEnd, lastSig, fpSig, data: out };
@@ -6611,7 +6616,19 @@ function _wireSuperChart() {
   if ($('scLayersBtn') && $('scLayersPop')) {
     $('scLayersBtn').addEventListener('click', (ev) => {
       ev.stopPropagation();
-      $('scLayersPop').classList.toggle('open');
+      const pop = $('scLayersPop');
+      pop.classList.toggle('open');
+      if (pop.classList.contains('open')) {
+        pop.style.left = '';
+        pop.style.right = '0';
+        const r = pop.getBoundingClientRect();
+        if (r.left < 8) {
+          pop.style.right = 'auto';
+          pop.style.left = `${Math.round(8 - r.left)}px`;
+        } else if (r.right > window.innerWidth - 8) {
+          pop.style.right = '0';
+        }
+      }
     });
     document.addEventListener('click', (ev) => {
       if (!$('scLayersPop').contains(ev.target) && ev.target !== $('scLayersBtn')) {
@@ -8510,6 +8527,7 @@ function renderSuperChart(d) {
       const hasRealTbv = (_isCryNow && b.tbv !== undefined && b.v > 0 && !b.is_tape);
       const tfFlowD = _isCryNow ? null : _resolveTradfiFlow(b, _fpMapCvd, _fInfoNow);
       const hasRealOfV = (!_isCryNow && tfFlowD.isReal);
+      const aggrKindD = _isCryNow ? ((hasRealQv || hasRealTbv) ? 'real_exec' : 'ohlc_est') : tfFlowD.aggrKind;
       const ofSymB = _isCryNow ? _fInfoNow.code : tfFlowD.ofSym;
       const ofUnitB = _isCryNow ? _fInfoNow.unit : tfFlowD.ofUnit;
       let buyV = 0, sellV = 0, delta = 0, buyQv = 0, sellQv = 0, deltaQv = 0, isRealD = false;
@@ -8527,7 +8545,8 @@ function renderSuperChart(d) {
         buyV = tfFlowD.buyV;
         sellV = tfFlowD.sellV;
         delta = buyV - sellV;
-        isRealD = true;
+        // Reserve isRealD strictly for real executed aggressor-side trade tape (Binance/Deribit)!
+        isRealD = false;
       } else if (hasRealTbv) {
         buyV = b.tbv;
         sellV = Math.max(0, b.v - buyV);
@@ -8582,7 +8601,7 @@ function renderSuperChart(d) {
         anchorSrc = `${ofSymB} Bar HLC3`;
       }
       const effTotV = _isCryNow ? b.v : (tfFlowD.v > 0 ? tfFlowD.v : b.v);
-      deltaItems.push({ i, b, isLive, buyV, sellV, delta, buyQv, sellQv, deltaQv, hasRealQv, isRealD, anchorY, anchorSrc, realAbsQv, ofSym: ofSymB, ofUnit: ofUnitB, effTotV });
+      deltaItems.push({ i, b, isLive, buyV, sellV, delta, buyQv, sellQv, deltaQv, hasRealQv, isRealD, aggrKind: aggrKindD, anchorY, anchorSrc, realAbsQv, ofSym: ofSymB, ofUnit: ofUnitB, effTotV });
     }
     _recentDeltaItems = deltaItems.slice(-5);
     if (SC.showDeltaBT && barW >= 1.8 && deltaItems.length) {
@@ -8642,7 +8661,9 @@ function renderSuperChart(d) {
         SC._drawnBubbles.push({
           x: cx, y: cy, r: r + 2,
           a: {
-            kind: 'delta', side: isBuy ? 'bull' : 'bear', status: it.isLive ? 'LIVE' : (it.isRealD ? 'REAL Δ' : 'EST Δ'),
+            kind: 'delta', side: isBuy ? 'bull' : 'bear',
+            status: it.isLive ? 'LIVE' : (it.isRealD ? 'REAL Δ' : (it.aggrKind === 'quote_rule' ? 'QUOTE Δ' : 'EST Δ')),
+            aggrKind: it.aggrKind,
             ts: it.b.ts, levelP: it.anchorY, anchorSrc: it.anchorSrc, realAbsQv: it.realAbsQv, buyV: it.buyV, sellV: it.sellV, delta: it.delta,
             buyQv: it.buyQv, sellQv: it.sellQv, deltaQv: it.deltaQv, hasRealQv: it.hasRealQv, qv: it.b.qv || 0, tr: it.b.tr || 0,
             v: it.effTotV || (it.b.of_v > 0 ? it.b.of_v : it.b.v), isRealD: it.isRealD, ofSym: it.ofSym, ofUnit: it.ofUnit,
@@ -8703,17 +8724,20 @@ function renderSuperChart(d) {
             `Buy: ${_fmtUsdCompact(a.buyQv)} (${_fmtVolShort(a.buyV)} ${unitLbl}, ${buyPct}%)  ·  Sell: ${_fmtUsdCompact(a.sellQv)} (${_fmtVolShort(a.sellV)} ${unitLbl})`,
             `Net Δ: ${a.deltaQv >= 0 ? '+' : '-'}${_fmtUsdCompact(Math.abs(a.deltaQv))} (${a.delta >= 0 ? '+' : '-'}${_fmtVolShort(Math.abs(a.delta))} ${unitLbl})`,
             (a.realAbsQv > 0 ? `Peak Abs (2×min(B,S)): ${_fmtUsdCompact(a.realAbsQv)}  ·  ` : '') + `Total: ${_fmtUsdCompact(a.qv)}${a.tr ? ` (${a.tr.toLocaleString()} trades)` : ''}`,
-            `Source: Binance Vision ${SC.sym}USDT Real Orderflow`,
+            `Source: Binance Vision ${SC.sym}USDT · Real Executed Orders`,
           ];
         } else {
           const unitLbl = a.ofUnit || _ofUnitLabel(SC.sym);
           const vLbl = a.ofSym || _ofVenueSym(SC.sym);
+          const srcDesc = a.aggrKind === 'quote_rule'
+            ? `${vLbl} · Real Vol, Quote-Rule B/S (no executed CME tape)`
+            : `${vLbl} · Real Vol, OHLC Tick-Path B/S Est (no tape)`;
           lines = [
             `${ttl} · ${a.delta >= 0 ? 'BUYERS' : 'SELLERS'}`,
             `Anchor: ${fmtP(a.levelP)} (${a.anchorSrc || vLbl})  ·  ${_scFmtTs(a.ts, SC.tf)}`,
             `Buy: ${Math.round(a.buyV).toLocaleString()} ${unitLbl} (${buyPct}%)  ·  Sell: ${Math.round(a.sellV).toLocaleString()} ${unitLbl} (${100 - buyPct}%)`,
             `Net Δ: ${a.delta >= 0 ? '+' : '-'}${Math.round(Math.abs(a.delta)).toLocaleString()} ${unitLbl}  ·  Vol: ${Math.round(a.v || (a.buyV + a.sellV)).toLocaleString()}`,
-            `Source: ${vLbl} Real Exchange Data (Sub-Bar Tick-Path · zero crypto)`,
+            `Source: ${srcDesc}`,
           ];
         }
       } else {
@@ -8730,17 +8754,20 @@ function renderSuperChart(d) {
             `Trade Vol: ${_fmtUsdCompact(a.qv)} (${_fmtVolShort(a.v)} ${unitLbl}${a.tr ? ` · ${a.tr.toLocaleString()} trades` : ''})`,
             `Buy: ${_fmtUsdCompact(a.buyQv)}  ·  Sell: ${_fmtUsdCompact(a.sellQv)}  (${(a.effVolRatio || a.volRatio).toFixed(2)}× avg)`,
             `${a.binAbsQv > 0 ? `Bar Abs (2×min(B,S) real): ${_fmtUsdCompact(a.absQv)} · Peak Bin: ${_fmtUsdCompact(a.binAbsQv)}` : `Absorbed (2×min(B,S) real): ${_fmtUsdCompact(a.absQv)}`} (${_fmtVolShort(a.absVol)} ${unitLbl})`,
-            `Source: Binance Vision ${vLbl}${a.isLive ? ' · LIVE UPDATING' : ''}`,
+            `Source: Binance Vision ${vLbl} · Real Executed Orders${a.isLive ? ' · LIVE' : ''}`,
           ];
         } else {
           const unitLbl = a.ofUnit || _ofUnitLabel(SC.sym);
           const vLbl = a.ofSym || _ofVenueSym(SC.sym);
+          const srcDescA = a.aggrKind === 'quote_rule'
+            ? `${vLbl} · Real Vol, Quote-Rule B/S (no executed CME tape)`
+            : `${vLbl} · Real Vol, OHLC Tick-Path B/S Est (no tape)`;
           lines = [
             `${ttl} · ${a.status}`,
             `Anchor: ${fmtP(a.p)} (${a.anchorSrc || vLbl})  ·  ${_scFmtTs(a.ts, SC.tf)}`,
             `Trapped: ${Math.round(a.trappedVol || a.absVol).toLocaleString()} ${unitLbl} · Absorbed (2×min): ${Math.round(a.absVol).toLocaleString()} (${a.wickPct}% wick)`,
             `Buy: ${Math.round(a.buyV).toLocaleString()} · Sell: ${Math.round(a.sellV).toLocaleString()} · Ratio ${(a.effVolRatio || a.volRatio).toFixed(2)}× avg`,
-            `Source: ${vLbl} Real Exchange Data${a.isLive ? ' · LIVE UPDATING' : ''}`,
+            `Source: ${srcDescA}${a.isLive ? ' · LIVE' : ''}`,
           ];
         }
       }
@@ -9373,7 +9400,7 @@ function renderSuperChart(d) {
     } else {
       stripEl.style.display = 'flex';
       const fInfoS = _getFeedInfo(SC.sym);
-      const vSrcTag = fInfoS.isCrypto ? `Binance Vision ${fInfoS.code} Real 2×min(B,S) · Quote USD` : `${fInfoS.label} · ${fInfoS.unit} (zero crypto)`;
+      const vSrcTag = fInfoS.isCrypto ? `Binance Vision ${fInfoS.code} · Real Executed Orders (2×min(B,S))` : `${fInfoS.label} · Real Vol + Quote-Rule/OHLC Est Δ (no CME tape)`;
       const chips = _absStripItems.map((a) => {
         const cHex = a.side === 'bull' ? '#047857' : '#be123c';
         const stCol = a.status === 'HOLD' ? cHex : '#475569';
@@ -11742,7 +11769,12 @@ connectStream(initialSym, '0dte');
     const uLbl = j.unit_label || _ofUnitLabel(j.symbol || SC.sym);
     const fmtVal = (v) => isUnits ? _fmtVolShort(Math.abs(v)) : fU(v).replace(/^[+-]/, '');
     const fmtValS = (v) => isUnits ? ((v >= 0 ? '+' : '-') + _fmtVolShort(Math.abs(v))) : fU(v);
-    if (tm) tm.textContent = `${j.ws_live ? '● LIVE · ' : ''}${j.source ? j.source.slice(0, 38) + ' · ' : ''}${j.updated || ''}`;
+    if (tm) {
+      const srcFull = String(j.source || '');
+      const srcShort = srcFull.length > 52 ? srcFull.slice(0, 50).trimEnd() + '…' : srcFull;
+      tm.textContent = `${j.ws_live ? '● LIVE · ' : ''}${srcShort ? srcShort + ' · ' : ''}${j.updated || ''}`;
+      tm.title = srcFull;
+    }
     if (fm) fm.textContent = `POC ${j.poc_price != null ? fmtP(j.poc_price) : '—'} · step ${j.step}`;
     if (spEl && j.tape_speed) {
       const s = j.tape_speed;
@@ -11760,11 +11792,11 @@ connectStream(initialSym, '0dte');
     if (tb) {
       const _stTb = tb.scrollTop;
       const rows = j.tape || [];
-      tb.innerHTML = rows.length ? `<table class="dk-tbl"><thead><tr><th>Time (VN)</th><th>Side</th><th>Price</th><th>${isUnits ? `Vol (${uLbl})` : 'Size'}</th><th>${isUnits ? 'Type' : 'USD'}</th></tr></thead><tbody>` +
+      tb.innerHTML = rows.length ? `<table class="dk-tbl"><thead><tr><th>Time (VN)</th><th>Side</th><th>Price</th><th>${isUnits ? `Vol (${uLbl})` : 'Size'}</th><th>${isUnits ? 'Flag' : 'USD'}</th></tr></thead><tbody>` +
         rows.map((t) => {
           const c = t.side === 'BUY' ? '#047857' : '#be123c';
           const tmTxt = t.ts_ms ? _fmtVnClock(t.ts_ms) : t.time;
-          const tailCell = isUnits ? (t.big ? '<span class="dk-pill warn">HIGH</span>' : uLbl) : `$${Number(t.usd).toLocaleString()}`;
+          const tailCell = isUnits ? (t.big ? '<span class="dk-pill warn">HIGH</span>' : '—') : `$${Number(t.usd).toLocaleString()}`;
           return `<tr class="${t.big ? 'is-big' : ''}"><td style="color:#64748b;">${_ffEsc(tmTxt)}</td><td style="color:${c};font-weight:700;">${_ffEsc(t.side)}</td><td>${fmtP(t.price)}</td><td>${Number(t.qty).toLocaleString(undefined, { maximumFractionDigits: isUnits ? 1 : 4 })}</td><td style="font-weight:${t.big ? 700 : 500};">${tailCell}</td></tr>`;
         }).join('') + `</tbody></table>` : `<div class="dk-note">Waiting for live prints…</div>`;
       tb.scrollTop = _stTb;
@@ -11786,7 +11818,13 @@ connectStream(initialSym, '0dte');
     const el = document.getElementById('optFlowBody');
     const srcEl = document.getElementById('optFlowSrc');
     const sumEl = document.getElementById('optFlowSum');
+    const metaEl = document.getElementById('optFlowMeta');
     if (srcEl) srcEl.textContent = `${j.ws_live ? '● WS 0.1s · ' : ''}${j.source || ''} · ${j.updated || ''}`;
+    if (metaEl && /Loading/.test(metaEl.textContent || '')) {
+      metaEl.textContent = j.mode === 'live_trades'
+        ? `${j.ws_live ? '● Deribit WS 0.1s Live Option Trades' : '● Deribit Option Trades'} · ${j.symbol || SC.sym} · ${j.updated || ''}`
+        : `OPRA chain Vol/OI · ${j.symbol || SC.sym} · ${j.updated || ''}`;
+    }
     if (!el) return;
     if (j.error && !(j.items && j.items.length)) {
       el.innerHTML = `<div class="dk-note">${_ffEsc(j.error)}</div>`; return;
@@ -12700,20 +12738,20 @@ function _hmUpdateGaugesAndMeta(d) {
     pEl.className = tp >= 2 ? 'hm-g-up' : 'hm-g-fl';
   }
   const perf = document.getElementById('hmPerfBadge');
-  if (perf) {
-    if (HM.wsLive) {
-      perf.className = 'hm-live-pill';
-      const fpsTag = HM.fps >= 3 ? ` ${HM.fps}fps` : (VISIBLE_PANELS.size > 0 && !HM.full && !HM.split && !VISIBLE_PANELS.has('liq-heatmap') ? ' BG' : '');
-      perf.textContent = `● WS LIVE${fpsTag} · ${HM.wsRate.toFixed(1)}/s`;
-      perf.title = `Browser-direct ${HM.wsKind === 'binance' ? 'Binance 100ms' : 'Hyperliquid HIP-3'} WebSocket (zero server hop)`;
-    } else if (HM.mode === 'ecn') {
-      perf.className = 'hm-live-pill is-off';
-      perf.textContent = `● ECN POLL ${HM.fps || 0}fps`;
-    } else {
-      perf.className = 'hm-live-pill is-off';
-      perf.textContent = `● SYNCING ${HM.fps || 0}fps`;
+    if (perf) {
+      if (HM.wsLive) {
+        perf.className = 'hm-live-pill';
+        const fpsTag = HM.fps >= 3 ? ` ${HM.fps}fps` : (VISIBLE_PANELS.size > 0 && !HM.full && !HM.split && !VISIBLE_PANELS.has('liq-heatmap') ? ' BG' : '');
+        perf.textContent = `● WS LIVE${fpsTag} · ${HM.wsRate.toFixed(1)}/s`;
+        perf.title = `Browser-direct ${HM.wsKind === 'binance' ? 'Binance 100ms' : 'Hyperliquid HIP-3 Perp (not CME/Spot)'} WebSocket`;
+      } else if (HM.mode === 'ecn' || (!_HM_BIN_MAP[HM.sym] && !_HM_HL_MAP[HM.sym])) {
+        perf.className = 'hm-live-pill is-off';
+        perf.textContent = HM.loading ? '● LOADING ECN…' : `● ECN/CBOE ${HM.fps ? HM.fps + 'fps' : 'SNAP'}`;
+      } else {
+        perf.className = 'hm-live-pill is-off';
+        perf.textContent = `● SYNCING ${HM.fps || 0}fps`;
+      }
     }
-  }
   const qEl = document.getElementById('hmQuote');
   if (qEl) {
     qEl.textContent = (d.best_bid > 0 && d.best_ask > 0)
@@ -12874,15 +12912,20 @@ function renderLiqHeatmap() {
   const hud = document.getElementById('hmHud');
   const d = HM.data;
   if (!d || !d.supported || !Array.isArray(d.slices) || !d.slices.length) {
-    if (hud) {
-      hud.textContent = HM.loading
-        ? `Connecting ${HM.sym} real Exchange WS L2…`
-        : (d && d.reason ? d.reason : `No live L2 heatmap data for ${HM.sym || 'symbol'} right now.`);
-    }
-    ctx.fillStyle = '#64748b';
+    const noWs = !_HM_BIN_MAP[HM.sym] && !_HM_HL_MAP[HM.sym];
+    const msgTxt = HM.loading
+      ? `Connecting ${HM.sym} ${noWs ? 'native Cboe / ECN book' : 'real Exchange WS L2'}…`
+      : (d && d.reason ? d.reason : `No live L2 heatmap data for ${HM.sym || 'symbol'} right now.`);
+    if (hud) hud.textContent = msgTxt;
+    ctx.fillStyle = '#94a3b8';
     ctx.font = '600 12px JetBrains Mono, monospace';
     ctx.textAlign = 'center';
-    ctx.fillText(HM.loading ? `Connecting live WebSocket orderbook for ${HM.sym}…` : 'Awaiting live orderbook snapshots', cw / 2, ch / 2);
+    ctx.fillText(msgTxt, cw / 2, ch / 2);
+    const pb = document.getElementById('hmPerfBadge');
+    if (pb && !HM.wsLive && noWs) {
+      pb.className = 'hm-live-pill is-off';
+      pb.textContent = HM.loading ? '● LOADING ECN…' : '● ECN CLOSED';
+    }
     return;
   }
 

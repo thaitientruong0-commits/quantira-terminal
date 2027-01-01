@@ -241,7 +241,23 @@ HL_L2_MAP: dict[str, str] = {
 }
 HL_L2_BOOK: dict[str, dict] = {}
 CTRADER_DEPTH_BOOK: dict[str, dict] = {}
-CTRADER_META: dict[str, object] = {"symbols": [], "accounts": 0, "error": ""}
+CTRADER_BARS: dict[tuple[str, str], list[dict]] = {}
+CTRADER_SYM_IDS: dict[str, tuple[int, str]] = {}
+CTRADER_PENDING: dict[str, dict] = {}
+CTRADER_SEND_FN = None
+CTRADER_MSG_SEQ = 0
+CTRADER_ACC_ID = 0
+CTRADER_IS_LIVE = False
+CTRADER_TF_MAP: dict[str, tuple[int, int]] = {
+    "m1": (1, 60), "m3": (3, 180), "m5": (5, 300), "m15": (7, 900),
+    "m30": (8, 1800), "h1": (9, 3600), "h4": (10, 14400), "d1": (12, 86400),
+}
+CTRADER_PERIOD_TO_TF: dict[object, str] = {
+    1: "m1", "M1": "m1", 3: "m3", "M3": "m3", 5: "m5", "M5": "m5",
+    7: "m15", "M15": "m15", 8: "m30", "M30": "m30", 9: "h1", "H1": "h1",
+    10: "h4", "H4": "h4", 12: "d1", "D1": "d1",
+}
+CTRADER_META: dict[str, object] = {"symbols": [], "accounts": 0, "error": "", "is_live": False, "trendbars_syms": []}
 CTRADER_SYM_ALIASES: dict[str, tuple[str, ...]] = {
     "XAUUSD": ("XAUUSD", "XAU/USD", "XAUUSD.A", "XAUUSD.R", "GOLD", "GOLD.SPOT"),
     "XAU": ("XAUUSD", "XAU/USD", "GOLD"),
@@ -637,7 +653,7 @@ def _load_feeds() -> dict:
         "ctrader_client_secret": "",
         "ctrader_access_token": "",
         "ctrader_account_id": "",
-        "ctrader_env": "demo",
+        "ctrader_env": "live",
     }
     if FEEDS_PATH.exists():
         try:
@@ -668,7 +684,7 @@ def _load_feeds() -> dict:
     if cfg["tradier_env"] not in ("live", "sandbox"):
         cfg["tradier_env"] = "live"
     if cfg["ctrader_env"] not in ("demo", "live"):
-        cfg["ctrader_env"] = "demo"
+        cfg["ctrader_env"] = "live"
     return cfg
 
 
@@ -688,9 +704,12 @@ def _feeds_public_status() -> dict:
         "ctrader_app_ready": bool(FEEDS.get("ctrader_client_id") and FEEDS.get("ctrader_client_secret")),
         "ctrader_configured": ct_ok,
         "ctrader_account_id": ct_acc,
-        "ctrader_env": FEEDS.get("ctrader_env") or "demo",
+        "ctrader_env": FEEDS.get("ctrader_env") or "live",
+        "ctrader_is_live_account": bool(CTRADER_META.get("is_live")),
         "ctrader_live": bool(WS_STATUS.get("ctrader")),
         "ctrader_symbols": list(CTRADER_META.get("symbols") or []),
+        "ctrader_trendbars_syms": list(CTRADER_META.get("trendbars_syms") or []),
+        "ctrader_auth_url": "/ctrader/auth",
         "ctrader_error": str(CTRADER_META.get("error") or ""),
         "hyperliquid_live": bool(WS_STATUS.get("hyperliquid")),
     }
@@ -8053,22 +8072,218 @@ def _hyperliquid_ws_loop() -> None:
         backoff = min(8.0, backoff * 1.5)
 
 
+def _select_ctrader_account(accs: list[dict], configured_env: str = "live") -> tuple[dict | None, str]:
+    """Always prioritize isLive=true broker account; never silently disguise demo/sandbox as live."""
+    if not accs:
+        return None, "No cTrader trading account linked to cTID yet."
+    live_acc = next((a for a in accs if a.get("isLive")), None)
+    if live_acc:
+        return live_acc, ""
+    if str(configured_env or "live").lower() == "demo":
+        return accs[0], ""
+    return None, "No Live (isLive=true) cTrader broker account linked to cTID — skipping demo/sandbox."
+
+
+def _decode_ctrader_trendbar(tb: dict, fallback_period: object = 1) -> tuple[str, dict] | None:
+    """Decode ProtoOATrendbar (low + deltaOpen/High/Close, scaled 1/100000, utcTimestampInMinutes)."""
+    if not isinstance(tb, dict) or tb.get("low") is None:
+        return None
+    ts_min = tb.get("utcTimestampInMinutes")
+    if ts_min is None:
+        return None
+    p_key = tb.get("period")
+    tf_l = CTRADER_PERIOD_TO_TF.get(p_key if p_key is not None else fallback_period)
+    if not tf_l:
+        return None
+    low_i = int(tb["low"])
+    op = (low_i + int(tb.get("deltaOpen") or 0)) / 100000.0
+    hi = (low_i + int(tb.get("deltaHigh") or 0)) / 100000.0
+    lo = low_i / 100000.0
+    cl = (low_i + int(tb.get("deltaClose") or 0)) / 100000.0
+    if cl <= 0 or hi < lo:
+        return None
+    hi = max(hi, op, cl)
+    lo = min(lo, op, cl)
+    return tf_l, {
+        "ts": float(int(ts_min) * 60),
+        "o": round(op, 5),
+        "h": round(hi, 5),
+        "l": round(lo, 5),
+        "c": round(cl, 5),
+        "v": float(tb.get("volume") or 0.0),
+    }
+
+
+def _decode_ctrader_ticks(tick_data: list[dict]) -> list[dict]:
+    """Decode ProtoOAGetTickDataRes.tickData (newest-first, delta timestamp ms, tick/100000)."""
+    if not tick_data:
+        return []
+    out: list[dict] = []
+    abs_ts = 0
+    for i, item in enumerate(tick_data):
+        if not isinstance(item, dict) or item.get("timestamp") is None or item.get("tick") is None:
+            continue
+        raw_ts = int(item["timestamp"])
+        if i == 0:
+            abs_ts = raw_ts
+        else:
+            abs_ts = (abs_ts + raw_ts) if raw_ts <= 0 else (abs_ts - raw_ts)
+        price = round(float(item["tick"]) / 100000.0, 5)
+        if price > 0 and abs_ts > 0:
+            out.append({"ts_ms": abs_ts, "price": price})
+    out.sort(key=lambda x: x["ts_ms"])
+    return out
+
+
+def _upsert_ctrader_bar(sym_u: str, tf_l: str, bar: dict) -> None:
+    key = (sym_u, tf_l)
+    cap = 1500 if IS_CLOUD else 3000
+    arr = CTRADER_BARS.get(key)
+    if arr is None:
+        CTRADER_BARS[key] = [bar]
+        return
+    ts = bar["ts"]
+    if arr and ts > arr[-1]["ts"]:
+        arr.append(bar)
+    elif arr and ts == arr[-1]["ts"]:
+        arr[-1] = bar
+    else:
+        for idx in range(len(arr) - 1, -1, -1):
+            if arr[idx]["ts"] == ts:
+                arr[idx] = bar
+                break
+            if arr[idx]["ts"] < ts:
+                arr.insert(idx + 1, bar)
+                break
+        else:
+            arr.insert(0, bar)
+    if len(arr) > cap:
+        del arr[:-cap]
+
+
+def _ct_rpc(pt_req: int, payload: dict, timeout: float = 8.0) -> tuple[dict | None, str]:
+    """Thread-safe RPC over the active authenticated cTrader Open API JSON WebSocket."""
+    global CTRADER_MSG_SEQ
+    with LOCK:
+        send_fn = CTRADER_SEND_FN
+        if send_fn is None or not WS_STATUS.get("ctrader"):
+            return None, "cTrader WS not connected"
+        CTRADER_MSG_SEQ += 1
+        mid = f"rpc_{CTRADER_MSG_SEQ}"
+        ev = threading.Event()
+        slot: dict = {"ev": ev, "res": None, "err": ""}
+        CTRADER_PENDING[mid] = slot
+    try:
+        send_fn(pt_req, payload, mid)
+        if not ev.wait(timeout=timeout):
+            return None, f"cTrader RPC timeout ({pt_req})"
+        if slot["err"]:
+            return None, str(slot["err"])
+        return slot["res"], ""
+    except Exception as exc:
+        return None, str(exc)
+    finally:
+        with LOCK:
+            CTRADER_PENDING.pop(mid, None)
+
+
+def fetch_ctrader_trendbars(sym_u: str, tf_l: str, count: int = 600) -> list[dict]:
+    """Fetch historical ProtoOAGetTrendbarsReq (2137) + merge live ProtoOASpotEvent trendbars."""
+    if sym_u in ("BTC", "ETH") or tf_l not in CTRADER_TF_MAP:
+        return []
+    with LOCK:
+        sym_meta = CTRADER_SYM_IDS.get(sym_u)
+        acc_id = CTRADER_ACC_ID
+        ws_ok = bool(WS_STATUS.get("ctrader"))
+    if not (ws_ok and sym_meta and acc_id > 0):
+        return []
+    s_id, _b_nm = sym_meta
+    period_id, tf_sec = CTRADER_TF_MAP[tf_l]
+    cnt_eff = max(10, min(5000, int(count)))
+    to_ms = int(time.time() * 1000)
+    span_mult = 3.5 if tf_l in ("m1", "m3", "m5", "m15", "m30") else 1.8
+    from_ms = max(0, to_ms - int(tf_sec * max(cnt_eff + 20, 60) * 1000 * span_mult))
+    res, _err = _ct_rpc(2137, {
+        "ctidTraderAccountId": acc_id,
+        "symbolId": s_id,
+        "period": period_id,
+        "fromTimestamp": from_ms,
+        "toTimestamp": to_ms,
+        "count": cnt_eff,
+    }, timeout=8.0)
+    merged: dict[float, dict] = {}
+    if isinstance(res, dict):
+        for tb in (res.get("trendbar") or []):
+            dec = _decode_ctrader_trendbar(tb, fallback_period=period_id)
+            if dec and dec[0] == tf_l:
+                merged[dec[1]["ts"]] = dec[1]
+    with LOCK:
+        for lb in (CTRADER_BARS.get((sym_u, tf_l)) or []):
+            merged[lb["ts"]] = lb
+    out = [merged[k] for k in sorted(merged.keys())]
+    if len(out) > cnt_eff:
+        out = out[-cnt_eff:]
+    return out
+
+
+def fetch_ctrader_ticks(sym_u: str, from_ms: int, to_ms: int, quote_type: str = "BID") -> dict:
+    """Fetch historical ProtoOAGetTickDataReq (2145) ticks (clamped to Spotware's 1-week max)."""
+    if sym_u in ("BTC", "ETH"):
+        return {"symbol": sym_u, "supported": False, "ticks": [], "reason": "Crypto uses Binance/Hyperliquid trade tape."}
+    with LOCK:
+        sym_meta = CTRADER_SYM_IDS.get(sym_u)
+        acc_id = CTRADER_ACC_ID
+        ws_ok = bool(WS_STATUS.get("ctrader"))
+        is_live = CTRADER_IS_LIVE
+    if not (ws_ok and sym_meta and acc_id > 0):
+        return {"symbol": sym_u, "supported": False, "ticks": [], "reason": "cTrader Open API not connected/authenticated."}
+    s_id, b_nm = sym_meta
+    qt_str = "ASK" if str(quote_type).upper() == "ASK" else "BID"
+    qt_code = 2 if qt_str == "ASK" else 1
+    end_eff = min(int(to_ms), 2147483646000)
+    start_eff = max(0, min(int(from_ms), end_eff - 1000))
+    if (end_eff - start_eff) > 604800000:
+        start_eff = end_eff - 604800000
+    res, err = _ct_rpc(2145, {
+        "ctidTraderAccountId": acc_id,
+        "symbolId": s_id,
+        "type": qt_code,
+        "fromTimestamp": start_eff,
+        "toTimestamp": end_eff,
+    }, timeout=10.0)
+    if res is None:
+        return {"symbol": sym_u, "supported": False, "ticks": [], "reason": err}
+    ticks = _decode_ctrader_ticks(res.get("tickData") or [])
+    env_tag = "Live" if is_live else "Demo"
+    return {
+        "symbol": sym_u,
+        "supported": True,
+        "is_live": is_live,
+        "quote_type": qt_str,
+        "has_more": bool(res.get("hasMore")),
+        "count": len(ticks),
+        "ticks": ticks,
+        "source": f"cTrader {env_tag} Historical Ticks ({b_nm}, {qt_str}, no aggressor side)",
+    }
+
+
 def _ctrader_ws_loop() -> None:
-    """cTrader Open API JSON WebSocket Level 2 DOM + Live Spot Ticks (auto-discovers Demo/Live accounts via 2149!)."""
-    global TRADFI_NEXT_TID
+    """cTrader Open API 2.0 JSON WS: Live Account priority, L2 DOM (2156/2155), Spots (2127/2131), Trendbars (2135/2137/2138), Ticks (2145/2146)."""
+    global TRADFI_NEXT_TID, CTRADER_SEND_FN, CTRADER_ACC_ID, CTRADER_IS_LIVE
     backoff = 2.0
     while True:
         cid = str(FEEDS.get("ctrader_client_id") or "").strip()
         csec = str(FEEDS.get("ctrader_client_secret") or "").strip()
         tok = str(FEEDS.get("ctrader_access_token") or "").strip()
         acc_s = str(FEEDS.get("ctrader_account_id") or "").strip()
-        env = str(FEEDS.get("ctrader_env") or "demo").lower()
+        env = str(FEEDS.get("ctrader_env") or "live").lower()
         if not (cid and csec and tok):
             time.sleep(3.0)
             continue
         acc_id = int(acc_s) if acc_s.isdigit() else 0
         host = "live.ctraderapi.com" if env == "live" else "demo.ctraderapi.com"
         sock = None
+        ct_sock_lock = threading.Lock()
         try:
             ctx = _SHARED_SSL_CTX
             raw = socket.create_connection((host, 5036), timeout=10.0)
@@ -8090,19 +8305,24 @@ def _ctrader_ws_loop() -> None:
             buf = bytearray(head.split(b"\r\n\r\n", 1)[1])
 
             def _ct_send(pt: int, payload: dict, mid: str = "1"):
-                _ws_send_frame(sock, 1, json.dumps({"clientMsgId": mid, "payloadType": pt, "payload": payload}))
+                frame = json.dumps({"clientMsgId": mid, "payloadType": pt, "payload": payload})
+                with ct_sock_lock:
+                    _ws_send_frame(sock, 1, frame)
 
             _ct_send(2100, {"clientId": cid, "clientSecret": csec}, "app_auth")
             id_to_syms: dict[int, tuple[str, list[str]]] = {}  # symbolId -> (broker_name, [gex_syms])
+            pending_tb_subs: list[int] = []
             last_hb = time.time()
             frag_parts: list[bytes] = []
             while True:
                 if (time.time() - last_hb) >= 15.0:
-                    _ws_send_frame(sock, 1, '{"payloadType":51}')
+                    with ct_sock_lock:
+                        _ws_send_frame(sock, 1, '{"payloadType":51}')
                     last_hb = time.time()
                 fin, op, pl = _ws_recv_frame(sock, buf)
                 if op == 9:
-                    _ws_send_frame(sock, 10, pl)
+                    with ct_sock_lock:
+                        _ws_send_frame(sock, 10, pl)
                     continue
                 if op == 8:
                     break
@@ -8118,14 +8338,28 @@ def _ctrader_ws_loop() -> None:
                     continue
                 msg = json.loads(txt)
                 pt = int(msg.get("payloadType") or 0)
+                mid_in = str(msg.get("clientMsgId") or "")
                 p = msg.get("payload") or {}
                 if pt == 2142:
                     err_desc = f"{p.get('errorCode')}: {p.get('description')}"
                     print(f"[ctrader-ws] OA error: {err_desc}", flush=True)
                     with LOCK:
-                        CTRADER_META["error"] = err_desc
+                        slot_e = CTRADER_PENDING.get(mid_in)
+                        if slot_e is not None:
+                            slot_e["err"] = err_desc
+                            slot_e["ev"].set()
+                        else:
+                            CTRADER_META["error"] = err_desc
                     if "INVALID_ACCESS_TOKEN" in err_desc or "CH_ACCESS_TOKEN_INVALID" in err_desc:
                         break
+                elif pt in (2138, 2146):
+                    with LOCK:
+                        slot_r = CTRADER_PENDING.get(mid_in)
+                        if slot_r is not None:
+                            slot_r["res"] = p
+                            slot_r["ev"].set()
+                elif pt == 2165:
+                    continue
                 elif pt == 2101:
                     if acc_id > 0:
                         _ct_send(2102, {"ctidTraderAccountId": acc_id, "accessToken": tok}, "acc_auth")
@@ -8135,15 +8369,14 @@ def _ctrader_ws_loop() -> None:
                     accs = p.get("ctidTraderAccount") or []
                     with LOCK:
                         CTRADER_META["accounts"] = len(accs)
-                    if not accs:
-                        msg_e = "No cTrader trading account linked to cTID yet (create a free Demo account first)."
-                        print(f"[ctrader-ws] {msg_e}", flush=True)
+                    chosen, sel_err = _select_ctrader_account(accs, configured_env=env)
+                    if not chosen:
+                        print(f"[ctrader-ws] {sel_err}", flush=True)
                         with LOCK:
-                            CTRADER_META["error"] = msg_e
-                        time.sleep(20.0)
+                            CTRADER_META["error"] = sel_err
+                            CTRADER_META["is_live"] = False
+                        time.sleep(30.0)
                         break
-                    # Prefer demo account for zero-risk market data; fallback to first available account
-                    chosen = next((a for a in accs if not a.get("isLive")), accs[0])
                     acc_id = int(chosen.get("ctidTraderAccountId") or 0)
                     want_env = "live" if chosen.get("isLive") else "demo"
                     try:
@@ -8160,15 +8393,21 @@ def _ctrader_ws_loop() -> None:
                         break
                     _ct_send(2102, {"ctidTraderAccountId": acc_id, "accessToken": tok}, "acc_auth")
                 elif pt == 2103:
+                    is_live_acc = (env == "live")
                     with LOCK:
                         WS_STATUS["ctrader"] = True
+                        CTRADER_SEND_FN = _ct_send
+                        CTRADER_ACC_ID = acc_id
+                        CTRADER_IS_LIVE = is_live_acc
+                        CTRADER_META["is_live"] = is_live_acc
                         CTRADER_META["error"] = ""
                     backoff = 2.0
-                    print(f"[ctrader-ws] Authenticated account {acc_id} on {host}", flush=True)
+                    print(f"[ctrader-ws] Authenticated {'LIVE' if is_live_acc else 'DEMO'} account {acc_id} on {host}", flush=True)
                     _ct_send(2114, {"ctidTraderAccountId": acc_id}, "syms")
                 elif pt == 2115:
                     sub_ids = []
                     matched_names = []
+                    sym_id_map: dict[str, tuple[int, str]] = {}
                     for s_obj in (p.get("symbol") or []):
                         s_nm = str(s_obj.get("symbolName") or "").upper().strip()
                         s_id = int(s_obj.get("symbolId") or 0)
@@ -8182,12 +8421,30 @@ def _ctrader_ws_loop() -> None:
                             id_to_syms[s_id] = (s_nm, hits)
                             sub_ids.append(s_id)
                             matched_names.append(f"{s_nm}->{hits[0]}")
+                            for gs in hits:
+                                prev_m = sym_id_map.get(gs)
+                                if prev_m is None or s_nm == gs:
+                                    sym_id_map[gs] = (s_id, s_nm)
+                    pending_tb_subs = list(sub_ids)
                     with LOCK:
+                        CTRADER_SYM_IDS.clear()
+                        CTRADER_SYM_IDS.update(sym_id_map)
                         CTRADER_META["symbols"] = sorted(set(matched_names))
-                    print(f"[ctrader-ws] Subscribing {len(sub_ids)} non-crypto symbols: {matched_names[:12]}", flush=True)
+                        CTRADER_META["trendbars_syms"] = sorted(sym_id_map.keys())
+                    print(f"[ctrader-ws] Subscribing {len(sub_ids)} non-crypto symbols (L2+Spot+Trendbars): {matched_names[:12]}", flush=True)
                     if sub_ids:
-                        _ct_send(2155, {"ctidTraderAccountId": acc_id, "symbolId": sub_ids}, "depth_sub")
+                        _ct_send(2156, {"ctidTraderAccountId": acc_id, "symbolId": sub_ids}, "depth_sub")
                         _ct_send(2127, {"ctidTraderAccountId": acc_id, "symbolId": sub_ids, "subscribeToSpotTimestamp": True}, "spot_sub")
+                elif pt == 2128:
+                    # Spot subscription confirmed -> subscribe live M1 & M5 trendbars (2135 requires active 2127 first!)
+                    if pending_tb_subs:
+                        tb_ids = list(pending_tb_subs)
+                        pending_tb_subs.clear()
+                        for s_id in tb_ids:
+                            _ct_send(2135, {"ctidTraderAccountId": acc_id, "symbolId": s_id, "period": 1}, f"tb_m1_{s_id}")
+                            _ct_send(2135, {"ctidTraderAccountId": acc_id, "symbolId": s_id, "period": 5}, f"tb_m5_{s_id}")
+                            if len(tb_ids) > 15:
+                                time.sleep(0.025)
                 elif pt == 2131:
                     s_id = int(p.get("symbolId") or 0)
                     meta = id_to_syms.get(s_id)
@@ -8196,11 +8453,19 @@ def _ctrader_ws_loop() -> None:
                     b_nm, g_syms = meta
                     bid_r = p.get("bid")
                     ask_r = p.get("ask")
+                    tb_list = p.get("trendbar") or []
                     now_t = time.time()
                     bid_v = float(bid_r) / 100000.0 if bid_r is not None else 0.0
                     ask_v = float(ask_r) / 100000.0 if ask_r is not None else 0.0
                     with LOCK:
                         WS_STATUS["ctrader_last"] = now_t
+                        if tb_list:
+                            for tb in tb_list:
+                                dec = _decode_ctrader_trendbar(tb)
+                                if dec:
+                                    tf_tb, bar_tb = dec
+                                    for gs in g_syms:
+                                        _upsert_ctrader_bar(gs, tf_tb, bar_tb)
                         for gs in g_syms:
                             spec_c = TRADFI_TV_SPEC.get(gs)
                             tv_k = spec_c[0] if spec_c else gs
@@ -8231,7 +8496,7 @@ def _ctrader_ws_loop() -> None:
                                         "real_vol": False,
                                     })
                                     TRADFI_TAPE_SEQ[tv_k] += 1
-                elif pt == 2158:
+                elif pt == 2155:
                     s_id = int(p.get("symbolId") or 0)
                     meta = id_to_syms.get(s_id)
                     if not meta:
@@ -8275,6 +8540,13 @@ def _ctrader_ws_loop() -> None:
         finally:
             with LOCK:
                 WS_STATUS["ctrader"] = False
+                CTRADER_SEND_FN = None
+                CTRADER_IS_LIVE = False
+                CTRADER_META["is_live"] = False
+                for _mid_k, _sl in list(CTRADER_PENDING.items()):
+                    _sl["err"] = "cTrader WS disconnected"
+                    _sl["ev"].set()
+                CTRADER_PENDING.clear()
             if sock is not None:
                 try:
                     sock.close()
@@ -10067,6 +10339,51 @@ def fetch_superchart_candles(symbol: str, tf: str = "m5", tail_only: bool = Fals
             src_lbl = f"Binance Vision {sym_u}USDT ({tf_l.upper()}, {y0}-{y1} real OHLCV)"
             feed_id = f"binance:{sym_u}USDT"
     elif sym_u in BIQUOTE_MAP or sym_u in ("SPX", "SPXW"):
+        # Priority 0: Live cTrader Open API 2.0 Trendbars (isLive=true broker account only; never crypto/demo!)
+        with LOCK:
+            ct_ok_sc = bool(WS_STATUS.get("ctrader") and CTRADER_IS_LIVE)
+            ct_sym_sc = CTRADER_SYM_IDS.get(sym_u)
+        if ct_ok_sc and ct_sym_sc and tf_l in CTRADER_TF_MAP:
+            ct_bars = fetch_ctrader_trendbars(sym_u, tf_l, count=40 if tail_only else 1000)
+            if len(ct_bars) >= 5:
+                b_nm_ct = ct_sym_sc[1]
+                basis_ct = 0.0
+                b_tag_ct = ""
+                if sym_u in ("SPX", "SPXW"):
+                    if live_spot <= 0:
+                        try:
+                            qs_s = fetch_yahoo_quotes(["^SPX"])
+                            live_spot = float((qs_s.get("^SPX") or {}).get("regularMarketPrice") or 0.0)
+                        except Exception:
+                            live_spot = 0.0
+                    if live_spot > 0 and ct_bars[-1]["c"] > 0 and abs(live_spot - ct_bars[-1]["c"]) / ct_bars[-1]["c"] < 0.04:
+                        basis_ct = live_spot - ct_bars[-1]["c"]
+                        b_tag_ct = " (basis->^SPX)"
+                norm_ct = [
+                    {
+                        "ts": float(int((b["ts"] + 14400) // 86400) * 86400) if tf_l == "d1" else float(b["ts"]),
+                        "o": round(b["o"] + basis_ct, 4),
+                        "h": round(b["h"] + basis_ct, 4),
+                        "l": round(b["l"] + basis_ct, 4),
+                        "c": round(b["c"] + basis_ct, 4),
+                        "v": b["v"],
+                    }
+                    for b in ct_bars
+                ]
+                norm_ct = _sanitize_bars(norm_ct, tf_sec, tf_l)
+                norm_ct, of_tag_ct = _enrich_bars_with_tradfi_subbars(sym_u, tf_l, tf_sec, norm_ct, tail_only=tail_only)
+                out_ct = {
+                    "symbol": sym_u,
+                    "tf": tf_l,
+                    "tf_sec": tf_sec,
+                    "source": f"cTrader Live Trendbars {b_nm_ct}{b_tag_ct} ({tf_l.upper()}, tick vol){of_tag_ct}",
+                    "feed_id": f"ctrader:{b_nm_ct}",
+                    "bars": norm_ct,
+                    "updated": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+                }
+                with LOCK:
+                    CANDLE_CACHE[ck] = (now_t, out_ct)
+                return out_ct
         # Direct OANDA v20 candles upgrade when OANDA_API_KEY is configured!
         oa_inst = OANDA_MAP.get("US500" if sym_u in ("SPX", "SPXW") else sym_u)
         if oa_inst and FEEDS.get("oanda_api_key"):
@@ -12789,7 +13106,7 @@ class H(BaseHTTPRequestHandler):
             if not cid:
                 return self._send(400, b"<h2>Quantira Terminal</h2><p>ctrader_client_id not configured yet.</p>", "text/html; charset=utf-8")
             auth_url = (
-                "https://id.ctrader.com/my/settings/openapi/grantingaccess/"
+                "https://openapi.ctrader.com/apps/auth"
                 f"?client_id={urllib.parse.quote(cid)}"
                 f"&redirect_uri={urllib.parse.quote('http://localhost:8765/ctrader/callback')}"
                 "&scope=accounts&product=web"
@@ -12854,6 +13171,27 @@ class H(BaseHTTPRequestHandler):
             if run_test:
                 out["tests"] = _test_feeds_live()
             return self._send(200, json.dumps(out).encode("utf-8"))
+
+        if u.path == "/api/ctrader_ticks":
+            sym = _clean_symbol((q.get("symbol") or ["XAUUSD"])[0])
+            if not sym:
+                return self._send(400, b'{"error":"Invalid symbol"}')
+            q_type = "ASK" if (q.get("type") or ["BID"])[0].upper() == "ASK" else "BID"
+            try:
+                mins = max(1, min(10080, int((q.get("minutes") or ["15"])[0])))
+            except Exception:
+                mins = 15
+            to_ms = int(time.time() * 1000)
+            from_ms = to_ms - mins * 60000
+            if not _HEAVY_REQ_SEM.acquire(timeout=12.0 if IS_CLOUD else 20.0):
+                return self._send(503, b'{"error":"Server busy, retry"}')
+            try:
+                out_tk = fetch_ctrader_ticks(sym, from_ms, to_ms, quote_type=q_type)
+                return self._send(200, json.dumps(out_tk, separators=(",", ":")).encode("utf-8"))
+            except Exception as e:
+                return self._send(500, json.dumps({"error": str(e)}).encode("utf-8"))
+            finally:
+                _HEAVY_REQ_SEM.release()
 
         if u.path == "/api/depth":
             sym = _clean_symbol((q.get("symbol") or ["BTC"])[0])

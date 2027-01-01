@@ -2059,9 +2059,9 @@
             <button id="scStructBtn" class="sc-pill active-green" type="button" title="Toggle Structure & Liquidity Levels (PDH/PDL/PWH/PWL, D/W Open, Asia Hi/Lo, OR30, nPOC, pVAH/pVAL)">STRUCT: ON</button>
             <button id="scCvdBtn" class="sc-pill active-green" type="button" title="Toggle Multi-Asset CVD Sub-Panel (Binance Real Δ / CME & COMEX 1m-BVC)">CVD: ON</button>
             <button id="scAbsBtn" class="sc-pill active-green" type="button" title="Toggle Heavy Absorption orbs (computed from Vol≥1.5× + wick/2×min(B,S); RED=Trapped Sellers bullish · GREEN=Trapped Buyers bearish; Crypto=real orders, TradFi=quote-rule/OHLC est)">HEAVY ABS: ON</button>
-            <button id="scHvnBtn" class="sc-pill active-amber" type="button" title="Master toggle for HVN Resistance & Support bands (PW · PD · OVN · Developing VP, strictly >34% reversal rate)">HVN: ON</button>
-            <button id="scHvnResBtn" class="sc-pill active-amber" type="button" title="Toggle HVN Resistance bands (>34% reversal rate above price)">HVN RES: ON</button>
-            <button id="scHvnSupBtn" class="sc-pill active-green" type="button" title="Toggle HVN Support bands (>34% reversal rate below price)">HVN SUP: ON</button>
+            <button id="scHvnBtn" class="sc-pill active-amber" type="button" title="Master toggle for HVN Resistance & Support bands (2023–2027 Daily + PW · PD · OVN · Developing VP, strictly >34% reversal rate)">HVN: ON</button>
+            <button id="scHvnResBtn" class="sc-pill active-amber" type="button" title="Toggle HVN Resistance bands (>34% reversal rate, 2023–2027 + PW/PD/OVN/DEV)">HVN RES: ON</button>
+            <button id="scHvnSupBtn" class="sc-pill active-green" type="button" title="Toggle HVN Support bands (>34% reversal rate, 2023–2027 + PW/PD/OVN/DEV)">HVN SUP: ON</button>
             <button id="scBigBtn" class="sc-pill active-purple" type="button" title="Toggle Big Trade bubbles (>=2.2x vol, double-ring total vol inside bubble + HOLD/BREAK; Crypto=real executed USD, TradFi=real vol + est B/S split)">BIG TRADE: ON</button>
             <button id="scDeltaBtn" class="sc-pill active-green" type="button" title="Toggle Per-Candle Delta Bubbles (blue=buyers, dark-red=sellers; Crypto=REAL executed Δ, TradFi=QUOTE Δ / OHLC EST Δ)">DELTA BT: ON</button>
             <button id="scDedupeBtn" class="sc-pill active-green" type="button" title="Auto-hide smaller DELTA BT bubbles overlapping HEAVY ABS / BIG TRADE bubbles (keeps live candle)">DEDUPE BT: ON</button>
@@ -5240,7 +5240,7 @@ function _computeHvnZones(bars, tf, isReplay = false) {
   const fpMap = (cd && cd.fp) ? cd.fp : null;
   const fpSig = cd ? `${cd.updated || ''}:${Object.keys(fpMap || {}).length}` : '';
   const vpSrv = (!isReplay && SC.vpRefsData && SC.vpRefsData.symbol === SC.sym) ? SC.vpRefsData : null;
-  const vpSig = vpSrv ? `${vpSrv.symbol || ''}:${vpSrv.updated || ''}:${(vpSrv.pw && vpSrv.pw.hvns ? vpSrv.pw.hvns.length : 0)}:${(vpSrv.pd && vpSrv.pd.hvns ? vpSrv.pd.hvns.length : 0)}:${(vpSrv.pon && vpSrv.pon.hvns ? vpSrv.pon.hvns.length : 0)}:${(vpSrv.prev_hvns || []).length}` : '';
+  const vpSig = vpSrv ? `${vpSrv.symbol || ''}:${vpSrv.updated || ''}:${(vpSrv.pw && vpSrv.pw.hvns ? vpSrv.pw.hvns.length : 0)}:${(vpSrv.pd && vpSrv.pd.hvns ? vpSrv.pd.hvns.length : 0)}:${(vpSrv.pon && vpSrv.pon.hvns ? vpSrv.pon.hvns.length : 0)}:${(vpSrv.prev_hvns || []).length}:${(vpSrv.hist_hvns || []).length}:${(vpSrv.hist_meta && vpSrv.hist_meta.to) || ''}` : '';
   const _cNowRaw = bn ? bars[bn - 1].c : 0;
   const _cBucket = _cNowRaw > 0 ? Math.round(_cNowRaw / Math.max(_cNowRaw * 0.0005, 1e-6)) : 0;
   if (_HVN_CACHE.dVer === SC.dataVer && _HVN_CACHE.sym === SC.sym && _HVN_CACHE.tf === tf && _HVN_CACHE.n === bn && _HVN_CACHE.endTs === bEnd && _HVN_CACHE.cBkt === _cBucket && _HVN_CACHE.fpSig === fpSig && _HVN_CACHE.vpSig === vpSig && _HVN_CACHE.rp === (isReplay ? 1 : 0) && _HVN_CACHE.data) {
@@ -5288,7 +5288,8 @@ function _computeHvnZones(bars, tf, isReplay = false) {
   if (!(gHi > gLo) || items.length < 15) return [];
 
   const avgRng = rngCnt > 0 ? (sumRng / rngCnt) : (gHi - gLo) / 80;
-  const minSep = Math.max(0.0009 * ((gLo + gHi) * 0.5), 0.85 * avgRng);
+  const _midPx = (gLo + gHi) * 0.5;
+  const minSep = Math.max(0.0007 * _midPx, Math.min(0.85 * avgRng, 0.0045 * _midPx));
   let atrSum = 0, atrCnt = 0;
   for (let i = Math.max(0, bars.length - 20); i < bars.length; i++) {
     const rr = bars[i].h - bars[i].l;
@@ -5433,11 +5434,51 @@ function _computeHvnZones(bars, tf, isReplay = false) {
     if (vpSrv.pd) addSrvHvns(vpSrv.pd.hvns, 'PD');
     if (vpSrv.pon) addSrvHvns(vpSrv.pon.hvns, 'OVN');
     if (Array.isArray(vpSrv.prev_hvns)) addSrvHvns(vpSrv.prev_hvns, 'HIST');
+    if (Array.isArray(vpSrv.hist_hvns)) {
+      vpSrv.hist_hvns.forEach((nd) => {
+        if (!nd || !(nd.p_hi > nd.p_lo) || !(nd.vol > 0)) return;
+        const srcs = Array.isArray(nd.sources) && nd.sources.length ? nd.sources : [nd.src || '23-27'];
+        candidates.push({
+          pLo: Number(nd.p_lo), pHi: Number(nd.p_hi), midP: Number(nd.mid),
+          originIdx: 0,
+          vol: Number(nd.vol), buyV: Number(nd.buy_v || 0), sellV: Number(nd.sell_v || 0),
+          src: srcs[0], extraSources: srcs.slice(1),
+          preScored: true,
+          histTests: Number(nd.tests || 0),
+          histReversals: Number(nd.reversals || 0),
+          histRevPct: (nd.rev_pct !== null && nd.rev_pct !== undefined) ? Number(nd.rev_pct) : null,
+          histAbsEffPct: Number(nd.abs_eff_pct || 0),
+          histUntested: Boolean(nd.untested),
+          histDispPct: Number(nd.disp_pct || 0),
+          histPass34: Boolean(nd.pass34),
+          histMitigated: Boolean(nd.mitigated),
+          histFrom: (vpSrv.hist_meta && vpSrv.hist_meta.from) || '2023-01-01',
+          histTo: (vpSrv.hist_meta && vpSrv.hist_meta.to) || '',
+        });
+      });
+    }
   }
 
   // Score every candidate against post-origin price action + video-matched mitigation freeze!
+  // Pre-scored 2023–present multi-year daily HVNs keep their real 4Y daily reversal rates (NOT overwritten by 5d M5 bars!)
   const maxJ = bars.length - 1;
   const scored = candidates.map((c) => {
+    const buyPct = Math.round((c.buyV / Math.max(c.vol, 1e-9)) * 100);
+    const domPct = Math.max(buyPct, 100 - buyPct);
+    const isAbove = c.midP > curClose;
+    const role = isAbove ? 'RES' : 'SUP';
+    const domSide = isAbove ? 'bear' : 'bull';
+    const srcInit = c.extraSources && c.extraSources.length ? [c.src, ...c.extraSources] : [c.src];
+    if (c.preScored) {
+      return {
+        ...c, originIdx: 0, mitigated: false, endIdx: maxJ,
+        buyPct, domPct,
+        absEffPct: c.histAbsEffPct,
+        tests: c.histTests, reversals: c.histReversals, revPct: c.histRevPct,
+        untested: c.histUntested, dispPct: c.histDispPct, pass34: c.histPass34, pct: c.histDispPct,
+        role, domSide, sources: srcInit, isHist4Y: true,
+      };
+    }
     let tests = 0, reversals = 0, lastTouch = -99;
     let mitigated = false, mitigateIdx = maxJ, exitedCluster = false;
     const oIdx = Math.max(0, Math.min(maxJ, c.originIdx || 0));
@@ -5477,14 +5518,9 @@ function _computeHvnZones(bars, tf, isReplay = false) {
     const dispPct = untested ? absEffPct : revPct;
     const pass34 = dispPct > 34;
     const pct = dispPct;
-    const buyPct = Math.round((c.buyV / Math.max(c.vol, 1e-9)) * 100);
-    const domPct = Math.max(buyPct, 100 - buyPct);
-    const isAbove = c.midP > curClose;
-    const role = isAbove ? 'RES' : 'SUP';
-    const domSide = isAbove ? 'bear' : 'bull';
     return {
       ...c, originIdx: oIdx, mitigated, endIdx, buyPct, domPct, absEffPct, tests, reversals, revPct, untested, dispPct, pass34, pct, role, domSide,
-      sources: [c.src],
+      sources: srcInit, isHist4Y: false,
     };
   });
 
@@ -5494,7 +5530,8 @@ function _computeHvnZones(bars, tf, isReplay = false) {
   for (const cand of scored) {
     const hit = merged.find((z) => Math.abs(z.midP - cand.midP) < minSep);
     if (hit) {
-      if (!hit.sources.includes(cand.src)) hit.sources.push(cand.src);
+      cand.sources.forEach((sTag) => { if (!hit.sources.includes(sTag)) hit.sources.push(sTag); });
+      if (cand.isHist4Y && !hit.isHist4Y) hit.hasHist4YConf = true;
       if (cand.originIdx < hit.originIdx) hit.originIdx = cand.originIdx;
       if (cand.vol > hit.vol) hit.vol = cand.vol;
       // Keep untouched extension if any merged source is untouched
@@ -5504,8 +5541,20 @@ function _computeHvnZones(bars, tf, isReplay = false) {
     }
   }
 
-  const coreSet = new Set(['PW', 'PD', 'OVN', 'DEV']);
-  const srcRank = (s) => (s === 'PW' ? 0 : (s === 'PD' ? 1 : (s === 'OVN' ? 2 : (s === 'DEV' ? 3 : 4))));
+  const coreSet = new Set(['PW', 'PD', 'OVN', 'DEV', 'Y27', 'Y26', 'Y25', 'Y24', 'Y23', '23-27']);
+  const srcRank = (s) => {
+    if (s === 'PW') return 0;
+    if (s === 'PD') return 1;
+    if (s === 'OVN') return 2;
+    if (s === 'DEV') return 3;
+    if (s === 'Y27') return 4;
+    if (s === 'Y26') return 5;
+    if (s === 'Y25') return 6;
+    if (s === 'Y24') return 7;
+    if (s === 'Y23') return 8;
+    if (/^\d{2}-\d{2}$/.test(s)) return 9;
+    return 10;
+  };
   const rankBand = (a, b2) => {
     const aCore = a.sources.some((s) => coreSet.has(s)) ? 1 : 0;
     const bCore = b2.sources.some((s) => coreSet.has(s)) ? 1 : 0;
@@ -8892,13 +8941,15 @@ function renderSuperChart(d) {
         const z = hitH.z;
         const absHit = _absAllRaw.some((a) => a.isAbs && a.p >= z.pLo * 0.9992 && a.p <= z.pHi * 1.0008);
         const srcList = Array.isArray(z.sources) ? z.sources.join(', ') : (z.srcLabel || 'DEV');
-        const stTxt = z.mitigated && bars[z.endIdx] ? `MITIGATED @ ${_scFmtTs(bars[z.endIdx].ts, SC.tf)} (frozen)` : 'UNTOUCHED (extending live)';
+        const stTxt = z.isHist4Y && !z.mitigated
+          ? `2023–2027 DAILY HVN (${z.histMitigated ? 'prior daily touch · ' : 'untouched daily · '}extending live)`
+          : (z.mitigated && bars[z.endIdx] ? `MITIGATED @ ${_scFmtTs(bars[z.endIdx].ts, SC.tf)} (frozen)` : 'UNTOUCHED (extending live)');
         const hLines = [
           `HVN ${z.role === 'RES' ? 'RESISTANCE' : 'SUPPORT'} [${srcList}] · ${z.tier === 'primary' ? 'AMBER STRONG' : 'SLATE'} · ${z.untested ? `~${z.dispPct}% (untested proxy)` : `${z.dispPct}% rev`}`,
           `Range: ${fmtP(z.pLo)} – ${fmtP(z.pHi)}  (Mid ${fmtP(z.midP)})`,
           `Status: ${stTxt}`,
           `Volume: ${_fmtVolShort(z.vol)} ${_ofUnitLabel(SC.sym)} · Buy ${z.buyPct}% / Sell ${100 - z.buyPct}% (Dom ${z.domPct || Math.max(z.buyPct, 100 - z.buyPct)}%)`,
-          `Abs Eff (2×min/vol): ${z.absEffPct}% · Reversal Rate: ${z.tests > 0 ? `${z.reversals}/${z.tests} (${z.revPct}%)` : 'Untested yet'}`,
+          `Abs Eff (2×min/vol): ${z.absEffPct}% · ${z.isHist4Y ? '4Y Daily Rev' : 'Reversal Rate'}: ${z.tests > 0 ? `${z.reversals}/${z.tests} (${z.revPct}%)` : 'Untested yet'}${z.hasHist4YConf ? ' · +2023–2027 HVN confluence' : ''}`,
         ];
         if (absHit) hLines.push('⚡ HEAVY ABS CONFLUENCE AT THIS HVN');
         ctx.save();

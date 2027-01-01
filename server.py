@@ -128,7 +128,7 @@ def _cloud_trim_mem() -> None:
         return
     with LOCK:
         for _d, _cap in (
-            (CACHE, 4), (OPT_FLOW_CACHE, 3), (VP_REFS_CACHE, 2),
+            (CACHE, 4), (OPT_FLOW_CACHE, 3), (VP_REFS_CACHE, 2), (HIST_HVN_CACHE, 4),
             (SKEW_CACHE, 2), (EM_STATS_CACHE, 3), (TAPE_CACHE, 3),
         ):
             if len(_d) > _cap:
@@ -3415,6 +3415,7 @@ def get_watchlist_snapshot() -> dict:
 
 
 VP_REFS_CACHE: dict[str, tuple[float, dict]] = {}
+HIST_HVN_CACHE: dict[str, tuple[float, dict]] = {}
 
 
 def _is_us_dst_utc(ts_sec: float) -> bool:
@@ -3542,7 +3543,16 @@ def _is_market_open_now(sym: str, ts_sec: float | None = None) -> tuple[bool, st
     return False, "CLOSED"
 
 
-def _extract_hvns_from_bars(bars_slice: list[dict], lo: float, hi: float, n_bins: int = 160, max_nodes: int = 6) -> list[dict]:
+def _extract_hvns_from_bars(
+    bars_slice: list[dict],
+    lo: float,
+    hi: float,
+    n_bins: int = 160,
+    max_nodes: int = 6,
+    min_sep_override: float | None = None,
+    min_mult: float = 1.28,
+    p_quant: float = 0.68,
+) -> list[dict]:
     """Extract real smoothed High Volume Node (HVN) bands with origin_ts and directional flow."""
     if not bars_slice or not (hi > lo):
         return []
@@ -3560,9 +3570,14 @@ def _extract_hvns_from_bars(bars_slice: list[dict], lo: float, hi: float, n_bins
         bh = float(b["h"])
         bc = float(b["c"])
         rng = max(0.0, bh - bl)
-        bf = max(0.05, min(0.95, (bc - bl) / rng)) if rng > 0 else 0.5
-        bv = v * bf
-        sv = v - bv
+        tbv_raw = b.get("tbv")
+        if tbv_raw is not None and 0.0 <= float(tbv_raw) <= v:
+            bv = float(tbv_raw)
+            sv = v - bv
+        else:
+            bf = max(0.05, min(0.95, (bc - bl) / rng)) if rng > 0 else 0.5
+            bv = v * bf
+            sv = v - bv
         b0 = max(0, min(n_bins - 1, int((bl - lo) / step)))
         b1 = max(b0, min(n_bins - 1, int((bh - lo) / step)))
         span = b1 - b0 + 1
@@ -3585,14 +3600,14 @@ def _extract_hvns_from_bars(bars_slice: list[dict], lo: float, hi: float, n_bins
     if not nz:
         return []
     med = nz[len(nz) // 2]
-    p68 = nz[int(len(nz) * 0.68)]
-    min_peak = max(p68, med * 1.28)
+    pq_val = nz[int(len(nz) * p_quant)]
+    min_peak = max(pq_val, med * min_mult)
     peaks = [(k, sm[k]) for k in range(1, n_bins - 1) if sm[k] >= sm[k - 1] and sm[k] >= sm[k + 1] and sm[k] >= min_peak]
     if not peaks:
         best_k = max(range(n_bins), key=lambda k: sm[k])
         peaks = [(best_k, sm[best_k])]
     peaks.sort(key=lambda x: -x[1])
-    min_sep = max((hi - lo) * 0.045, step * 3.0)
+    min_sep = float(min_sep_override) if (min_sep_override is not None and min_sep_override > 0) else max((hi - lo) * 0.045, step * 3.0)
     nodes: list[dict] = []
     for pk_k, pk_val in peaks:
         k_lo = pk_k
@@ -3702,6 +3717,270 @@ def _calc_vp_summary_py(bars_slice: list[dict], n_bins: int = 800, va_frac: floa
         "bars": len(bars_slice),
         "vol": round(tot_v, 2),
     }
+
+
+def _score_hist_hvns(nodes: list[dict], d_bars: list[dict]) -> list[dict]:
+    """Score multi-year (2023-present) daily HVN bands on real daily OHLCV using rolling 20-day ATR."""
+    n = len(d_bars)
+    if not nodes or n < 10:
+        return []
+    ts_arr = [float(b["ts"]) for b in d_bars]
+    rngs = [max(0.0, float(b["h"]) - float(b["l"])) for b in d_bars]
+    atr_arr = [0.0] * n
+    s_win = 0.0
+    for idx in range(n):
+        s_win += rngs[idx]
+        if idx >= 20:
+            s_win -= rngs[idx - 20]
+        cnt = min(idx + 1, 20)
+        atr_arr[idx] = s_win / cnt if cnt > 0 else 0.0
+
+    def _idx_ts(t_val: float) -> int:
+        lo_i, hi_i = 0, n - 1
+        while lo_i < hi_i:
+            mid_i = (lo_i + hi_i) >> 1
+            if ts_arr[mid_i] < t_val:
+                lo_i = mid_i + 1
+            else:
+                hi_i = mid_i
+        return lo_i
+
+    scored: list[dict] = []
+    for nd in nodes:
+        p_lo = float(nd["p_lo"])
+        p_hi = float(nd["p_hi"])
+        mid_p = float(nd["mid"])
+        vol = float(nd["vol"])
+        buy_v = float(nd.get("buy_v") or 0.0)
+        sell_v = float(nd.get("sell_v") or 0.0)
+        o_idx = max(0, min(n - 1, _idx_ts(float(nd.get("start_ts") or ts_arr[0]))))
+        tests = 0
+        reversals = 0
+        last_touch = -99
+        mitigated = False
+        mitigate_ts = 0.0
+        exited = False
+        for j in range(o_idx + 1, n):
+            bj = d_bars[j]
+            bl = float(bj["l"])
+            bh = float(bj["h"])
+            touches = (bl <= p_hi and bh >= p_lo)
+            if not exited and not touches and j >= o_idx + 2:
+                exited = True
+            if not mitigated and exited and touches:
+                mitigated = True
+                mitigate_ts = ts_arr[j]
+            if j - last_touch < 3:
+                continue
+            atr_j = max(atr_arr[j], mid_p * 0.002)
+            if bl <= p_hi + 0.15 * atr_j and bh >= p_lo - 0.15 * atr_j:
+                tests += 1
+                last_touch = j
+                from_above = float(d_bars[max(0, j - 1)]["c"]) >= mid_p
+                held = True
+                rejected = False
+                end_f = min(n - 1, j + 5)
+                for f in range(j, end_f + 1):
+                    bf = d_bars[f]
+                    bc_f = float(bf["c"])
+                    if from_above:
+                        if bc_f < p_lo - 0.15 * atr_j:
+                            held = False
+                            break
+                        if float(bf["h"]) >= p_hi + 0.45 * atr_j or (f > j and bc_f >= mid_p + 0.25 * atr_j):
+                            rejected = True
+                    else:
+                        if bc_f > p_hi + 0.15 * atr_j:
+                            held = False
+                            break
+                        if float(bf["l"]) <= p_lo - 0.45 * atr_j or (f > j and bc_f <= mid_p - 0.25 * atr_j):
+                            rejected = True
+                if held and rejected:
+                    reversals += 1
+        abs_eff_pct = round(((2.0 * min(buy_v, sell_v)) / max(vol, 1e-9)) * 100.0)
+        rev_pct = round((reversals / tests) * 100.0) if tests > 0 else None
+        untested = (tests == 0)
+        disp_pct = abs_eff_pct if untested else int(rev_pct)  # type: ignore[arg-type]
+        pass34 = disp_pct > 34
+        scored.append({
+            "p_lo": p_lo,
+            "p_hi": p_hi,
+            "mid": mid_p,
+            "vol": vol,
+            "buy_v": buy_v,
+            "sell_v": sell_v,
+            "start_ts": float(nd.get("start_ts") or ts_arr[o_idx]),
+            "src": str(nd.get("src") or "23-27"),
+            "sources": [str(nd.get("src") or "23-27")],
+            "tests": tests,
+            "reversals": reversals,
+            "rev_pct": rev_pct,
+            "abs_eff_pct": abs_eff_pct,
+            "untested": untested,
+            "disp_pct": disp_pct,
+            "pass34": pass34,
+            "mitigated": mitigated,
+            "mitigate_ts": mitigate_ts,
+            "pre_scored": True,
+        })
+    return scored
+
+
+def _fetch_hist_hvns_2023(sym_u: str, live_spot: float = 0.0) -> tuple[list[dict], dict]:
+    """Fetch 2023-01-01 to present daily OHLCV, extract composite + yearly HVNs, score on 4Y daily reactions, keep strictly >34%."""
+    now_t = time.time()
+    ttl = 21600.0  # 6h cache (4Y daily HVNs barely move intraday)
+    with LOCK:
+        hit = HIST_HVN_CACHE.get(sym_u)
+    raw_entry = hit[1] if (hit and (now_t - hit[0]) < ttl) else None
+    if raw_entry is None:
+        p1_sec = int(dt.datetime(2023, 1, 1, tzinfo=dt.timezone.utc).timestamp())
+        p1_ms = p1_sec * 1000
+        d_bars: list[dict] = []
+        src_lbl = ""
+        is_cry = sym_u in ("BTC", "ETH")
+        if is_cry:
+            by_ts: dict[float, dict] = {}
+            try:
+                cur_ms = p1_ms
+                for _ in range(3):
+                    u_bn = f"https://data-api.binance.vision/api/v3/klines?symbol={sym_u}USDT&interval=1d&startTime={cur_ms}&limit=1000"
+                    rows = eng.fetch_json(u_bn, timeout=6)
+                    if not rows:
+                        break
+                    for r in rows:
+                        cl = float(r[4])
+                        if cl <= 0:
+                            continue
+                        ts_s = float(r[0]) / 1000.0
+                        op_f = float(r[1]) if float(r[1]) > 0 else cl
+                        v_f = max(0.0, float(r[5] or 0.0))
+                        tbv_f = max(0.0, min(v_f, float(r[9] or 0.0))) if len(r) > 9 else 0.0
+                        by_ts[ts_s] = {
+                            "ts": ts_s, "o": op_f,
+                            "h": max(float(r[2]), op_f, cl),
+                            "l": min(float(r[3]), op_f, cl),
+                            "c": cl, "v": v_f, "tbv": tbv_f,
+                        }
+                    if len(rows) < 1000:
+                        break
+                    cur_ms = int(rows[-1][0]) + 86400000
+                if len(by_ts) >= 100:
+                    d_bars = [by_ts[k] for k in sorted(by_ts)]
+                    src_lbl = f"Binance Vision {sym_u}USDT (1d 2023→)"
+            except Exception:
+                d_bars = []
+        if not d_bars:
+            if is_cry:
+                yh_sym = f"{sym_u}-USD"
+            elif sym_u in ("USTEC", "NQ", "NAS100"):
+                yh_sym = "NQ=F"
+            elif sym_u in ("US500", "ES", "SPX", "SPXW"):
+                yh_sym = "ES=F"
+            elif sym_u in ("XAUUSD", "XAU", "GOLD", "GC"):
+                yh_sym = "GC=F"
+            else:
+                yh_sym, _ = ALIASES.get(sym_u, (sym_u, None))
+            try:
+                cookie_hdr = get_yahoo_cookie_optional()
+                enc = urllib.parse.quote(yh_sym, safe="")
+                url_y = f"https://query2.finance.yahoo.com/v8/finance/chart/{enc}?interval=1d&period1={p1_sec}&period2={int(now_t) + 86400}"
+                data_y = _yahoo_get_json(url_y, cookie_hdr, timeout=10)
+                res_y = data_y["chart"]["result"][0]
+                ts_l = res_y.get("timestamp") or []
+                q0 = (res_y.get("indicators") or {}).get("quote", [{}])[0]
+                ops, his, los, cls, vls = q0.get("open") or [], q0.get("high") or [], q0.get("low") or [], q0.get("close") or [], q0.get("volume") or []
+                for idx_y, (t_y, op_y, hi_y, lo_y, cl_y) in enumerate(zip(ts_l, ops, his, los, cls)):
+                    if cl_y is None or float(cl_y) <= 0:
+                        continue
+                    cf = float(cl_y)
+                    of = float(op_y) if op_y is not None and float(op_y) > 0 else cf
+                    hf = max(float(hi_y) if hi_y is not None and float(hi_y) > 0 else cf, of, cf)
+                    lf = min(float(lo_y) if lo_y is not None and float(lo_y) > 0 else cf, of, cf)
+                    vf = float(vls[idx_y]) if idx_y < len(vls) and vls[idx_y] is not None and float(vls[idx_y]) > 0 else 0.0
+                    d_bars.append({"ts": float(int(float(t_y) // 86400) * 86400), "o": of, "h": hf, "l": lf, "c": cf, "v": vf})
+                if d_bars:
+                    src_lbl = f"Yahoo {yh_sym} (1d 2023→)"
+            except Exception:
+                d_bars = []
+
+        if len(d_bars) < 30:
+            if hit and hit[1]:
+                raw_entry = hit[1]
+            else:
+                return [], {"from": "2023-01-01", "to": "", "bars": 0, "source": ""}
+        else:
+            d0 = dt.datetime.fromtimestamp(d_bars[0]["ts"], dt.timezone.utc).strftime("%Y-%m-%d")
+            d1 = dt.datetime.fromtimestamp(d_bars[-1]["ts"], dt.timezone.utc).strftime("%Y-%m-%d")
+            y_tag_all = f"{d0[2:4]}-{d1[2:4]}"
+            g_lo = min(b["l"] for b in d_bars)
+            g_hi = max(b["h"] for b in d_bars)
+            raw_nodes: list[dict] = []
+            # 1) Full 2023-present composite HVNs
+            comp_sep = max((g_hi - g_lo) * 0.018, ((g_lo + g_hi) * 0.5) * 0.0045)
+            for nd in _extract_hvns_from_bars(d_bars, g_lo, g_hi, n_bins=200, max_nodes=16, min_sep_override=comp_sep, min_mult=1.18, p_quant=0.60):
+                raw_nodes.append({**nd, "src": y_tag_all})
+            # 2) Per-calendar-year HVNs (Y23, Y24, Y25, Y26, Y27...)
+            yr_map: dict[int, list[dict]] = {}
+            for b in d_bars:
+                yr = dt.datetime.fromtimestamp(b["ts"], dt.timezone.utc).year
+                yr_map.setdefault(yr, []).append(b)
+            for yr in sorted(yr_map):
+                y_bars = yr_map[yr]
+                if len(y_bars) < 10:
+                    continue
+                y_lo = min(b["l"] for b in y_bars)
+                y_hi = max(b["h"] for b in y_bars)
+                y_sep = max((y_hi - y_lo) * 0.025, ((y_lo + y_hi) * 0.5) * 0.004)
+                for nd in _extract_hvns_from_bars(y_bars, y_lo, y_hi, n_bins=120, max_nodes=7, min_sep_override=y_sep, min_mult=1.15, p_quant=0.58):
+                    raw_nodes.append({**nd, "src": f"Y{yr % 100:02d}"})
+            scored_all = _score_hist_hvns(raw_nodes, d_bars)
+            scored_all.sort(key=lambda x: (-int(x["pass34"]), -int(x["disp_pct"]), -float(x["vol"])))
+            merged_h: list[dict] = []
+            for cand in scored_all:
+                sep_m = max(cand["mid"] * 0.0045, 1e-6)
+                hit_m = next((z for z in merged_h if abs(z["mid"] - cand["mid"]) < sep_m), None)
+                if hit_m:
+                    if cand["src"] not in hit_m["sources"]:
+                        hit_m["sources"].append(cand["src"])
+                    if cand["vol"] > hit_m["vol"]:
+                        hit_m["vol"] = cand["vol"]
+                else:
+                    merged_h.append(cand)
+            pass_nodes = [z for z in merged_h if z["pass34"]]
+            pass_nodes.sort(key=lambda x: -x["mid"])
+            raw_entry = {
+                "nodes": pass_nodes[:60],
+                "last_c": float(d_bars[-1]["c"]),
+                "meta": {"from": d0, "to": d1, "bars": len(d_bars), "source": src_lbl, "count": len(pass_nodes[:60])},
+            }
+            with LOCK:
+                HIST_HVN_CACHE[sym_u] = (now_t, raw_entry)
+                cap_hh = 6 if IS_CLOUD else 24
+                if len(HIST_HVN_CACHE) > cap_hh:
+                    for ok_h in sorted(HIST_HVN_CACHE, key=lambda k: HIST_HVN_CACHE[k][0])[:-cap_hh]:
+                        HIST_HVN_CACHE.pop(ok_h, None)
+
+    need_basis = sym_u in ("USTEC", "NQ", "NAS100", "US500", "ES", "SPX", "SPXW", "XAUUSD", "XAU")
+    last_c = float(raw_entry.get("last_c") or 0.0)
+    basis = 0.0
+    if need_basis and live_spot > 0 and last_c > 0 and abs(live_spot - last_c) / last_c < 0.04:
+        basis = live_spot - last_c
+    out_nodes: list[dict] = []
+    for nd in raw_entry.get("nodes") or []:
+        if basis != 0.0:
+            out_nodes.append({
+                **nd,
+                "p_lo": round(float(nd["p_lo"]) + basis, 4),
+                "p_hi": round(float(nd["p_hi"]) + basis, 4),
+                "mid": round(float(nd["mid"]) + basis, 4),
+            })
+        else:
+            out_nodes.append(nd)
+    meta = dict(raw_entry.get("meta") or {})
+    if basis != 0.0:
+        meta["basis_applied"] = round(basis, 4)
+    return out_nodes, meta
 
 
 def fetch_vp_refs(symbol: str) -> dict:
@@ -4006,19 +4285,23 @@ def fetch_vp_refs(symbol: str) -> dict:
             struct_refs["w_open"] = round(float(cur_w_list[0].get("o", cur_w_list[0]["c"])), 4)
             struct_refs["w_key"] = w_keys[-1]
 
-    # Real HVNs from up to 6 earlier completed sessions (beyond PD/PW/pON, zero extra API calls!)
+    # Real HVNs from up to 12 earlier completed sessions (beyond PD/PW/pON, zero extra API calls!)
     prev_hvns: list[dict] = []
     if d_keys:
         pd_k_ex = pd_pick if "pd_pick" in locals() else ""
-        prior_dks = [k for k in d_keys if k != pd_k_ex and k != now_dk][-6:]
+        prior_dks = [k for k in d_keys if k != pd_k_ex and k != now_dk][-12:]
         for p_dk in prior_dks:
             p_bars = day_map.get(p_dk) or []
             if len(p_bars) < 6:
                 continue
             p_lo_d = min(x["l"] for x in p_bars)
             p_hi_d = max(x["h"] for x in p_bars)
-            for nd in _extract_hvns_from_bars(p_bars, p_lo_d, p_hi_d, n_bins=120, max_nodes=3):
+            for nd in _extract_hvns_from_bars(p_bars, p_lo_d, p_hi_d, n_bins=120, max_nodes=4):
                 prev_hvns.append({**nd, "src": p_dk[5:]})
+
+    # Real 2023-present multi-year daily HVNs (composite + yearly Y23/Y24/Y25/Y26/Y27), strictly >34% reversal rate!
+    hist_spot = float(bars[-1]["c"]) if bars else 0.0
+    hist_hvns, hist_meta = _fetch_hist_hvns_2023(sym_u, hist_spot)
 
     out = {
         "symbol": sym_u,
@@ -4026,7 +4309,9 @@ def fetch_vp_refs(symbol: str) -> dict:
         "pd": pd_res,
         "pw": pw_res,
         "pon": pon_res,
-        "prev_hvns": prev_hvns[-18:],
+        "prev_hvns": prev_hvns[-36:],
+        "hist_hvns": hist_hvns,
+        "hist_meta": hist_meta,
         "struct": struct_refs,
         "days_covered": len(d_keys),
         "weeks_covered": len(w_keys),

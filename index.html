@@ -2059,7 +2059,9 @@
             <button id="scStructBtn" class="sc-pill active-green" type="button" title="Toggle Structure & Liquidity Levels (PDH/PDL/PWH/PWL, D/W Open, Asia Hi/Lo, OR30, nPOC, pVAH/pVAL)">STRUCT: ON</button>
             <button id="scCvdBtn" class="sc-pill active-green" type="button" title="Toggle Multi-Asset CVD Sub-Panel (Binance Real Δ / CME & COMEX 1m-BVC)">CVD: ON</button>
             <button id="scAbsBtn" class="sc-pill active-green" type="button" title="Toggle Heavy Absorption orbs (computed from Vol≥1.5× + wick/2×min(B,S); RED=Trapped Sellers bullish · GREEN=Trapped Buyers bearish; Crypto=real orders, TradFi=quote-rule/OHLC est)">HEAVY ABS: ON</button>
-            <button id="scHvnBtn" class="sc-pill active-amber" type="button" title="Toggle HVN Resistance & Support bands (PW · PD · OVN · Developing VP, video-matched mitigation freeze + Abs/Rev %)">HVN: ON</button>
+            <button id="scHvnBtn" class="sc-pill active-amber" type="button" title="Master toggle for HVN Resistance & Support bands (PW · PD · OVN · Developing VP, strictly >34% reversal rate)">HVN: ON</button>
+            <button id="scHvnResBtn" class="sc-pill active-amber" type="button" title="Toggle HVN Resistance bands (>34% reversal rate above price)">HVN RES: ON</button>
+            <button id="scHvnSupBtn" class="sc-pill active-green" type="button" title="Toggle HVN Support bands (>34% reversal rate below price)">HVN SUP: ON</button>
             <button id="scBigBtn" class="sc-pill active-purple" type="button" title="Toggle Big Trade bubbles (>=2.2x vol, double-ring total vol inside bubble + HOLD/BREAK; Crypto=real executed USD, TradFi=real vol + est B/S split)">BIG TRADE: ON</button>
             <button id="scDeltaBtn" class="sc-pill active-green" type="button" title="Toggle Per-Candle Delta Bubbles (blue=buyers, dark-red=sellers; Crypto=REAL executed Δ, TradFi=QUOTE Δ / OHLC EST Δ)">DELTA BT: ON</button>
             <button id="scDedupeBtn" class="sc-pill active-green" type="button" title="Auto-hide smaller DELTA BT bubbles overlapping HEAVY ABS / BIG TRADE bubbles (keeps live candle)">DEDUPE BT: ON</button>
@@ -3509,7 +3511,7 @@ const SC = {
   sym: '', tf: 'm5', tfSec: 300, source: '', feedId: '', bars: [], loading: false,
   barW: 9, rightOffset: 10, yLo: 0, yHi: 0, yInit: false, yAuto: false,
   cvdYLo: 0, cvdYHi: 0, cvdYInit: false, cvdYAuto: true, cvdPaneH: 146,
-  showSvp: true, showVwap: true, showGexProf: true, showFlow: true, showMtf: true, showExtraG: true, showStruct: true, showHeavyAbs: true, showHvn: true, showBigTrade: true, showDeltaBT: true, showCvd: true,
+  showSvp: true, showVwap: true, showGexProf: true, showFlow: true, showMtf: true, showExtraG: true, showStruct: true, showHeavyAbs: true, showHvn: true, showHvnRes: true, showHvnSup: true, showBigTrade: true, showDeltaBT: true, showCvd: true,
   dedupeBT: true, showBias: true, showCorr: true,
   showVpLevels: true, extendVpLines: true, showGaps: true, showIbLvn: true, showWvwapDpoc: true, showSweepFvg: false,
   showRvol: true, showCorridor: true, showChecklist: true, showSkew: true, showNews: true,
@@ -3528,9 +3530,9 @@ const SC = {
 };
 const _SC_VIEW_KEY = 'gex_sc_view_v1';
 const _SC_PRESETS = {
-  clean: { showSvp: true, showVwap: true, showGexProf: false, showFlow: false, showMtf: false, showExtraG: false, showStruct: false, showHeavyAbs: false, showHvn: false, showBigTrade: false, showDeltaBT: false, showCvd: true, showBias: false, showVpLevels: false, extendVpLines: false, showGaps: false, showIbLvn: false, showWvwapDpoc: false, showSweepFvg: false, showRvol: false, showCorridor: true, showChecklist: false, showSkew: false, levelMode: 'minimal' },
-  gex:   { showSvp: true, showVwap: true, showGexProf: true, showFlow: true, showMtf: true, showExtraG: true, showStruct: true, showHeavyAbs: false, showHvn: true, showBigTrade: false, showDeltaBT: false, showCvd: true, showBias: true, showVpLevels: true, extendVpLines: true, showGaps: true, showIbLvn: true, showWvwapDpoc: true, showSweepFvg: false, showRvol: true, showCorridor: true, showChecklist: true, showSkew: true, levelMode: 'key' },
-  flow:  { showSvp: true, showVwap: true, showGexProf: false, showFlow: false, showMtf: false, showExtraG: false, showStruct: true, showHeavyAbs: true, showHvn: true, showBigTrade: true, showDeltaBT: true, showCvd: true, dedupeBT: true, showBias: true, showVpLevels: true, extendVpLines: true, showGaps: true, showIbLvn: true, showWvwapDpoc: true, showSweepFvg: true, showRvol: true, showCorridor: true, showChecklist: true, showSkew: true, levelMode: 'minimal' },
+  clean: { showSvp: true, showVwap: true, showGexProf: false, showFlow: false, showMtf: false, showExtraG: false, showStruct: false, showHeavyAbs: false, showHvn: false, showHvnRes: false, showHvnSup: false, showBigTrade: false, showDeltaBT: false, showCvd: true, showBias: false, showVpLevels: false, extendVpLines: false, showGaps: false, showIbLvn: false, showWvwapDpoc: false, showSweepFvg: false, showRvol: false, showCorridor: true, showChecklist: false, showSkew: false, levelMode: 'minimal' },
+  gex:   { showSvp: true, showVwap: true, showGexProf: true, showFlow: true, showMtf: true, showExtraG: true, showStruct: true, showHeavyAbs: false, showHvn: true, showHvnRes: true, showHvnSup: true, showBigTrade: false, showDeltaBT: false, showCvd: true, showBias: true, showVpLevels: true, extendVpLines: true, showGaps: true, showIbLvn: true, showWvwapDpoc: true, showSweepFvg: false, showRvol: true, showCorridor: true, showChecklist: true, showSkew: true, levelMode: 'key' },
+  flow:  { showSvp: true, showVwap: true, showGexProf: false, showFlow: false, showMtf: false, showExtraG: false, showStruct: true, showHeavyAbs: true, showHvn: true, showHvnRes: true, showHvnSup: true, showBigTrade: true, showDeltaBT: true, showCvd: true, dedupeBT: true, showBias: true, showVpLevels: true, extendVpLines: true, showGaps: true, showIbLvn: true, showWvwapDpoc: true, showSweepFvg: true, showRvol: true, showCorridor: true, showChecklist: true, showSkew: true, levelMode: 'minimal' },
 };
 function _saveScView() {
   try {
@@ -3538,7 +3540,7 @@ function _saveScView() {
       tf: SC.tf, levelMode: SC.levelMode, wheelZoom: SC.wheelZoom, preset: SC.preset, cvdPaneH: SC.cvdPaneH,
       showSvp: SC.showSvp, showVwap: SC.showVwap, showGexProf: SC.showGexProf, showFlow: SC.showFlow,
       showMtf: SC.showMtf, showExtraG: SC.showExtraG, showStruct: SC.showStruct,
-      showHeavyAbs: SC.showHeavyAbs, showHvn: SC.showHvn, showBigTrade: SC.showBigTrade, showDeltaBT: SC.showDeltaBT, showCvd: SC.showCvd,
+      showHeavyAbs: SC.showHeavyAbs, showHvn: SC.showHvn, showHvnRes: SC.showHvnRes, showHvnSup: SC.showHvnSup, showBigTrade: SC.showBigTrade, showDeltaBT: SC.showDeltaBT, showCvd: SC.showCvd,
       dedupeBT: SC.dedupeBT, showBias: SC.showBias, showCorr: SC.showCorr,
       showVpLevels: SC.showVpLevels, extendVpLines: SC.extendVpLines, showGaps: SC.showGaps,
       showIbLvn: SC.showIbLvn, showWvwapDpoc: SC.showWvwapDpoc, showSweepFvg: SC.showSweepFvg,
@@ -3552,7 +3554,7 @@ function _loadScView() {
     const raw = localStorage.getItem(_SC_VIEW_KEY);
     if (!raw) return;
     const p = JSON.parse(raw);
-    ['showSvp', 'showVwap', 'showGexProf', 'showFlow', 'showMtf', 'showExtraG', 'showStruct', 'showHeavyAbs', 'showHvn', 'showBigTrade', 'showDeltaBT', 'showCvd', 'dedupeBT', 'showBias', 'showCorr', 'showVpLevels', 'extendVpLines', 'showGaps', 'showIbLvn', 'showWvwapDpoc', 'showSweepFvg', 'showRvol', 'showCorridor', 'showChecklist', 'showSkew', 'showNews', 'showCharm', 'showVanna', 'showSpeed', 'showMaxPain', 'showL2Walls', 'showAlerts', 'wheelZoom'].forEach((k) => {
+    ['showSvp', 'showVwap', 'showGexProf', 'showFlow', 'showMtf', 'showExtraG', 'showStruct', 'showHeavyAbs', 'showHvn', 'showHvnRes', 'showHvnSup', 'showBigTrade', 'showDeltaBT', 'showCvd', 'dedupeBT', 'showBias', 'showCorr', 'showVpLevels', 'extendVpLines', 'showGaps', 'showIbLvn', 'showWvwapDpoc', 'showSweepFvg', 'showRvol', 'showCorridor', 'showChecklist', 'showSkew', 'showNews', 'showCharm', 'showVanna', 'showSpeed', 'showMaxPain', 'showL2Walls', 'showAlerts', 'wheelZoom'].forEach((k) => {
       if (typeof p[k] === 'boolean') SC[k] = p[k];
     });
     if (['key', 'all20', 'minimal'].includes(p.levelMode)) SC.levelMode = p.levelMode;
@@ -3628,6 +3630,8 @@ function _syncToolbarFromSC() {
   setP('scCvdBtn', SC.showCvd, 'CVD', 'active-green');
   setP('scAbsBtn', SC.showHeavyAbs, 'HEAVY ABS', 'active-green');
   setP('scHvnBtn', SC.showHvn, 'HVN', 'active-amber');
+  setP('scHvnResBtn', SC.showHvn && SC.showHvnRes, 'HVN RES', 'active-amber');
+  setP('scHvnSupBtn', SC.showHvn && SC.showHvnSup, 'HVN SUP', 'active-green');
   setP('scBigBtn', SC.showBigTrade, 'BIG TRADE', 'active-purple');
   setP('scDeltaBtn', SC.showDeltaBT, 'DELTA BT', 'active-green');
   setP('scDedupeBtn', SC.dedupeBT, 'DEDUPE BT', 'active-green');
@@ -3671,7 +3675,7 @@ function _syncToolbarFromSC() {
     $('scLvlBtn').className = SC.levelMode === 'key' ? 'sc-pill active-amber' : (SC.levelMode === 'all20' ? 'sc-pill active-green' : 'sc-pill');
   }
   document.querySelectorAll('[data-scpreset]').forEach((b) => b.classList.toggle('active', b.dataset.scpreset === SC.preset));
-  const onCnt = ['showSvp', 'showVwap', 'showGexProf', 'showFlow', 'showMtf', 'showExtraG', 'showStruct', 'showHeavyAbs', 'showHvn', 'showBigTrade', 'showDeltaBT', 'showCvd', 'dedupeBT', 'showBias', 'showCorr', 'showVpLevels', 'extendVpLines', 'showGaps', 'showIbLvn', 'showWvwapDpoc', 'showSweepFvg', 'showRvol', 'showCorridor', 'showChecklist', 'showSkew', 'showNews', 'showCharm', 'showVanna', 'showSpeed', 'showMaxPain', 'showL2Walls', 'showAlerts'].filter((k) => SC[k]).length;
+  const onCnt = ['showSvp', 'showVwap', 'showGexProf', 'showFlow', 'showMtf', 'showExtraG', 'showStruct', 'showHeavyAbs', 'showHvn', 'showHvnRes', 'showHvnSup', 'showBigTrade', 'showDeltaBT', 'showCvd', 'dedupeBT', 'showBias', 'showCorr', 'showVpLevels', 'extendVpLines', 'showGaps', 'showIbLvn', 'showWvwapDpoc', 'showSweepFvg', 'showRvol', 'showCorridor', 'showChecklist', 'showSkew', 'showNews', 'showCharm', 'showVanna', 'showSpeed', 'showMaxPain', 'showL2Walls', 'showAlerts'].filter((k) => SC[k]).length;
   if ($('scLayersBtn')) $('scLayersBtn').textContent = `LAYERS ${onCnt}▾`;
 }
 
@@ -3981,7 +3985,7 @@ function _startVpRefsSync(symU) {
   if (SC.vpRefsTimer) clearInterval(SC.vpRefsTimer);
   _fetchVpRefs(symU);
   SC.vpRefsTimer = setInterval(() => {
-    if (PAUSED || !SC.sym || (!SC.showVpLevels && !SC.showIbLvn) || document.hidden) return;
+    if (PAUSED || !SC.sym || (!SC.showVpLevels && !SC.showIbLvn && !SC.showHvn) || document.hidden) return;
     _fetchVpRefs(SC.sym);
   }, 180000);
 }
@@ -5236,7 +5240,7 @@ function _computeHvnZones(bars, tf, isReplay = false) {
   const fpMap = (cd && cd.fp) ? cd.fp : null;
   const fpSig = cd ? `${cd.updated || ''}:${Object.keys(fpMap || {}).length}` : '';
   const vpSrv = (!isReplay && SC.vpRefsData && SC.vpRefsData.symbol === SC.sym) ? SC.vpRefsData : null;
-  const vpSig = vpSrv ? `${vpSrv.updated || ''}:${(vpSrv.prev_hvns || []).length}` : '';
+  const vpSig = vpSrv ? `${vpSrv.symbol || ''}:${vpSrv.updated || ''}:${(vpSrv.pw && vpSrv.pw.hvns ? vpSrv.pw.hvns.length : 0)}:${(vpSrv.pd && vpSrv.pd.hvns ? vpSrv.pd.hvns.length : 0)}:${(vpSrv.pon && vpSrv.pon.hvns ? vpSrv.pon.hvns.length : 0)}:${(vpSrv.prev_hvns || []).length}` : '';
   const _cNowRaw = bn ? bars[bn - 1].c : 0;
   const _cBucket = _cNowRaw > 0 ? Math.round(_cNowRaw / Math.max(_cNowRaw * 0.0005, 1e-6)) : 0;
   if (_HVN_CACHE.dVer === SC.dataVer && _HVN_CACHE.sym === SC.sym && _HVN_CACHE.tf === tf && _HVN_CACHE.n === bn && _HVN_CACHE.endTs === bEnd && _HVN_CACHE.cBkt === _cBucket && _HVN_CACHE.fpSig === fpSig && _HVN_CACHE.vpSig === vpSig && _HVN_CACHE.rp === (isReplay ? 1 : 0) && _HVN_CACHE.data) {
@@ -5284,7 +5288,7 @@ function _computeHvnZones(bars, tf, isReplay = false) {
   if (!(gHi > gLo) || items.length < 15) return [];
 
   const avgRng = rngCnt > 0 ? (sumRng / rngCnt) : (gHi - gLo) / 80;
-  const minSep = Math.max(0.0014 * ((gLo + gHi) * 0.5), 1.1 * avgRng);
+  const minSep = Math.max(0.0009 * ((gLo + gHi) * 0.5), 0.85 * avgRng);
   let atrSum = 0, atrCnt = 0;
   for (let i = Math.max(0, bars.length - 20); i < bars.length; i++) {
     const rr = bars[i].h - bars[i].l;
@@ -5397,17 +5401,17 @@ function _computeHvnZones(bars, tf, isReplay = false) {
   if (sKeys.length) {
     const curSessItems = sessMap.get(sKeys[sKeys.length - 1]);
     if (curSessItems && curSessItems.length >= 5) {
-      candidates.push(..._extractLocalPeaks(curSessItems, 96, 6, 'DEV', 1.22, 0.65));
+      candidates.push(..._extractLocalPeaks(curSessItems, 96, 10, 'DEV', 1.15, 0.58));
     }
   }
   // 1b) Composite HVNs across ALL loaded bars (up to 2000 bars — fills gaps when session is early!)
-  candidates.push(..._extractLocalPeaks(items, 160, 10, 'DEV', 1.28, 0.68));
+  candidates.push(..._extractLocalPeaks(items, 160, 18, 'DEV', 1.18, 0.60));
 
   // 1c) Per-session HVNs across prior sessions inside bars (up to 10 most recent prior sessions)
   const sStart = Math.max(0, sKeys.length - 11);
   for (let si = sStart; si < sKeys.length - 1; si++) {
     const ago = sKeys.length - 1 - si;
-    candidates.push(..._extractLocalPeaks(sessMap.get(sKeys[si]), 80, 3, `S-${ago}`, 1.22, 0.65));
+    candidates.push(..._extractLocalPeaks(sessMap.get(sKeys[si]), 80, 5, `S-${ago}`, 1.15, 0.58));
   }
 
   // 3) Server multi-week Volume Profile HVNs: PD, PW, OVN (pON) & older prior days (skipped in Bar Replay for zero look-ahead)
@@ -5469,20 +5473,23 @@ function _computeHvnZones(bars, tf, isReplay = false) {
     const endIdx = mitigated ? Math.max(oIdx + 1, Math.min(maxJ, mitigateIdx)) : maxJ;
     const absEffPct = Math.round(((2 * Math.min(c.buyV, c.sellV)) / Math.max(c.vol, 1e-9)) * 100);
     const revPct = tests > 0 ? Math.round((reversals / tests) * 100) : null;
-    const pct = tests >= 2 ? revPct : (tests === 1 ? Math.round(0.60 * revPct + 0.40 * absEffPct) : absEffPct);
+    const untested = tests === 0;
+    const dispPct = untested ? absEffPct : revPct;
+    const pass34 = dispPct > 34;
+    const pct = dispPct;
     const buyPct = Math.round((c.buyV / Math.max(c.vol, 1e-9)) * 100);
     const domPct = Math.max(buyPct, 100 - buyPct);
     const isAbove = c.midP > curClose;
     const role = isAbove ? 'RES' : 'SUP';
     const domSide = isAbove ? 'bear' : 'bull';
     return {
-      ...c, originIdx: oIdx, mitigated, endIdx, buyPct, domPct, absEffPct, tests, reversals, revPct, pct, role, domSide,
+      ...c, originIdx: oIdx, mitigated, endIdx, buyPct, domPct, absEffPct, tests, reversals, revPct, untested, dispPct, pass34, pct, role, domSide,
       sources: [c.src],
     };
   });
 
-  // Merge overlapping bands: keep highest-rate / highest-volume band and union all confluent source tags!
-  scored.sort((a, b2) => (b2.pct - a.pct) || (b2.vol - a.vol));
+  // Merge overlapping bands: prefer passing >34% reversal nodes, keep highest rate / volume and union source tags!
+  scored.sort((a, b2) => (Number(b2.pass34) - Number(a.pass34)) || (b2.dispPct - a.dispPct) || (b2.vol - a.vol));
   const merged = [];
   for (const cand of scored) {
     const hit = merged.find((z) => Math.abs(z.midP - cand.midP) < minSep);
@@ -5504,32 +5511,18 @@ function _computeHvnZones(bars, tf, isReplay = false) {
     const bCore = b2.sources.some((s) => coreSet.has(s)) ? 1 : 0;
     const aUnt = a.mitigated ? 0 : 1;
     const bUnt = b2.mitigated ? 0 : 1;
-    return (b2.pct - a.pct) || (bCore - aCore) || (bUnt - aUnt) || (b2.sources.length - a.sources.length) || (b2.vol - a.vol);
+    return (b2.dispPct - a.dispPct) || (bCore - aCore) || (bUnt - aUnt) || (b2.sources.length - a.sources.length) || (b2.vol - a.vol);
   };
-  const pickSide = (pool, maxN) => {
-    if (!pool.length) return [];
-    const sorted = pool.slice().sort(rankBand);
-    const out = sorted.filter((z) => z.pct >= 60);
-    // Guarantee nearest untouched/core zone on this side is always included!
-    const nearest = pool.slice().sort((a, b2) => Math.abs(a.midP - curClose) - Math.abs(b2.midP - curClose))[0];
-    if (nearest && !out.includes(nearest)) out.unshift(nearest);
-    if (out.length < 3) {
-      for (const z of sorted) {
-        if (!out.includes(z)) out.push(z);
-        if (out.length >= 3) break;
-      }
-    }
-    return out.slice(0, maxN);
-  };
+  // Strict >34% reversal filter with NO <=34% fallback and NO artificial per-side cap
+  const pickSide = (pool) => pool.filter((z) => z.pass34).sort(rankBand);
 
-  // Guarantee BOTH HVN Resistance (above price) AND HVN Support (below price) from PW/PD/OVN/DEV!
   const resPool = merged.filter((z) => z.role === 'RES');
   const supPool = merged.filter((z) => z.role === 'SUP');
-  const picked = pickSide(resPool, 8).concat(pickSide(supPool, 8));
+  const picked = pickSide(resPool).concat(pickSide(supPool));
   picked.forEach((z) => {
     z.sources.sort((a, b2) => srcRank(a) - srcRank(b2));
     z.srcLabel = z.sources.length > 2 ? `${z.sources[0]}+${z.sources.length - 1}` : z.sources.join('·');
-    z.tier = (z.pct >= 72 || z.sources.length >= 2) ? 'primary' : 'secondary';
+    z.tier = (z.dispPct >= 65 || z.sources.length >= 2) ? 'primary' : 'secondary';
   });
   picked.sort((a, b2) => b2.midP - a.midP);
   const zones = picked;
@@ -6149,6 +6142,7 @@ async function loadSuperChart(sym, tf = SC.tf) {
   if (symChanged) {
     if (typeof window.__hmSyncSymbol === 'function') window.__hmSyncSymbol(symU);
     if (SC._secTimer) clearTimeout(SC._secTimer);
+    if (SC._vpDelayTimer) clearTimeout(SC._vpDelayTimer);
     if (SC._cvdDelayTimer) clearTimeout(SC._cvdDelayTimer);
     if (SC.corrData) _renderCorrBar();
   }
@@ -6227,11 +6221,17 @@ async function loadSuperChart(sym, tf = SC.tf) {
       _fetchCvdSeries(symU, tfL, seq);
       _startCvdSync();
     }, 180);
+    if (symChanged || !SC.vpRefsData || SC.vpRefsData.symbol !== symU) {
+      if (SC._vpDelayTimer) clearTimeout(SC._vpDelayTimer);
+      SC._vpDelayTimer = setTimeout(() => {
+        if (symU !== SC.sym || PAUSED) return;
+        _startVpRefsSync(symU);
+      }, 350);
+    }
     if (symChanged) {
       if (SC._secTimer) clearTimeout(SC._secTimer);
       SC._secTimer = setTimeout(() => {
-        if (seq !== SC.reqSeq || symU !== SC.sym || PAUSED) return;
-        _startVpRefsSync(symU);
+        if (symU !== SC.sym || PAUSED) return;
         _startCorrSync();
         _startSkewSync();
       }, 1850);
@@ -6702,6 +6702,24 @@ function _wireSuperChart() {
   toggleFlag('scStructBtn', 'showStruct');
   toggleFlag('scAbsBtn', 'showHeavyAbs');
   toggleFlag('scHvnBtn', 'showHvn');
+  const toggleHvnSide = (id, key) => {
+    const el = $(id);
+    if (!el) return;
+    el.addEventListener('click', () => {
+      if (!SC.showHvn) {
+        SC.showHvn = true;
+        SC[key] = true;
+      } else {
+        SC[key] = !SC[key];
+      }
+      SC.preset = 'custom';
+      _syncToolbarFromSC();
+      _saveScView();
+      scheduleSuperChart();
+    });
+  };
+  toggleHvnSide('scHvnResBtn', 'showHvnRes');
+  toggleHvnSide('scHvnSupBtn', 'showHvnSup');
   toggleFlag('scBigBtn', 'showBigTrade');
   toggleFlag('scDeltaBtn', 'showDeltaBT');
   toggleFlag('scDedupeBtn', 'dedupeBT');
@@ -7443,11 +7461,13 @@ function renderSuperChart(d) {
   SC._drawnHvns = [];
   const _hvnLabelsPending = [];
   let _hvnNearRes = null, _hvnNearSup = null, _hvnResCnt = 0, _hvnSupCnt = 0;
-  if (SC.showHvn) {
+  if (SC.showHvn && (SC.showHvnRes || SC.showHvnSup)) {
     const _hvnZones = _computeHvnZones(bars, SC.tf, isReplay);
     const _hvnRefC = bars.length ? bars[bars.length - 1].c : 0;
     const _liveEdgeX = Math.min(padL + pw - 2, xOfIdx(bars.length - 1));
     _hvnZones.forEach((z) => {
+      if (z.role === 'RES' && !SC.showHvnRes) return;
+      if (z.role === 'SUP' && !SC.showHvnSup) return;
       if (z.role === 'RES') {
         _hvnResCnt++;
         if (!_hvnNearRes || Math.abs(z.midP - _hvnRefC) < Math.abs(_hvnNearRes.midP - _hvnRefC)) _hvnNearRes = z;
@@ -7481,7 +7501,7 @@ function renderSuperChart(d) {
       }
       ctx.restore();
       const pillTxtV = _fmtVolShort(z.vol);
-      const pillTxtP = `${z.pct}%`;
+      const pillTxtP = z.untested ? `~${z.dispPct}%` : `${z.dispPct}%`;
       const srcTxt = z.srcLabel || 'DEV';
       const roleTxt = isRes ? 'RES' : 'SUP';
       const hitBox = { x0, x1, yTop, yBot, pillX0: x1 - 120, pillX1: x1, pillY: yMid, z };
@@ -8548,7 +8568,7 @@ function renderSuperChart(d) {
       // Anchor right-aligned at the band's actual right edge (frozen at mitigating bar OR live candle edge!)
       const px0 = Math.max(padL + 2, Math.min(padL + pw - tw - 2, hp.x1 - tw - 2));
       let py = Math.max(padT + 9, Math.min(padT + ph - 9, hp.y));
-      for (let g = 0; g < 12; g++) {
+      for (let g = 0; g < 24; g++) {
         const hit = placedPills.some((p2) => Math.abs(p2.y - py) < 13 && !(px0 + tw < p2.x0 - 2 || px0 > p2.x1 + 2));
         if (!hit) break;
         py = py + 13 <= padT + ph - 9 ? py + 13 : Math.max(padT + 9, py - 13);
@@ -8874,7 +8894,7 @@ function renderSuperChart(d) {
         const srcList = Array.isArray(z.sources) ? z.sources.join(', ') : (z.srcLabel || 'DEV');
         const stTxt = z.mitigated && bars[z.endIdx] ? `MITIGATED @ ${_scFmtTs(bars[z.endIdx].ts, SC.tf)} (frozen)` : 'UNTOUCHED (extending live)';
         const hLines = [
-          `HVN ${z.role === 'RES' ? 'RESISTANCE' : 'SUPPORT'} [${srcList}] · ${z.tier === 'primary' ? 'AMBER STRONG' : 'SLATE'} · ${z.pct}%`,
+          `HVN ${z.role === 'RES' ? 'RESISTANCE' : 'SUPPORT'} [${srcList}] · ${z.tier === 'primary' ? 'AMBER STRONG' : 'SLATE'} · ${z.untested ? `~${z.dispPct}% (untested proxy)` : `${z.dispPct}% rev`}`,
           `Range: ${fmtP(z.pLo)} – ${fmtP(z.pHi)}  (Mid ${fmtP(z.midP)})`,
           `Status: ${stTxt}`,
           `Volume: ${_fmtVolShort(z.vol)} ${_ofUnitLabel(SC.sym)} · Buy ${z.buyPct}% / Sell ${100 - z.buyPct}% (Dom ${z.domPct || Math.max(z.buyPct, 100 - z.buyPct)}%)`,
@@ -9461,7 +9481,7 @@ function renderSuperChart(d) {
     (vpRefParts.length ? `<span>${vpRefParts.join(' · ')}</span>` : '') +
     (vwapTxt ? `<span>${vwapTxt}</span>` : '') +
     (_showAnyBubble ? `<span>ABS <b>${_absVisCnt}</b> · BT <b>${_bigVisCnt}</b></span>` : '') +
-    (SC.showHvn ? `<span>HVN <b style="color:#b91c1c;">R:${_hvnNearRes ? fmtP(_hvnNearRes.midP) + ' (' + _hvnNearRes.srcLabel + ')' : '—'}</b> <b style="color:#047857;">S:${_hvnNearSup ? fmtP(_hvnNearSup.midP) + ' (' + _hvnNearSup.srcLabel + ')' : '—'}</b> [${_hvnResCnt}R/${_hvnSupCnt}S]</span>` : '') +
+    (SC.showHvn && (SC.showHvnRes || SC.showHvnSup) ? `<span>HVN>34% <b style="color:${SC.showHvnRes ? '#b91c1c' : '#94a3b8'};">R:${SC.showHvnRes ? (_hvnNearRes ? fmtP(_hvnNearRes.midP) + ' (' + _hvnNearRes.srcLabel + ' ' + (_hvnNearRes.untested ? '~' : '') + _hvnNearRes.dispPct + '%)' : '—') : 'OFF'}</b> <b style="color:${SC.showHvnSup ? '#047857' : '#94a3b8'};">S:${SC.showHvnSup ? (_hvnNearSup ? fmtP(_hvnNearSup.midP) + ' (' + _hvnNearSup.srcLabel + ' ' + (_hvnNearSup.untested ? '~' : '') + _hvnNearSup.dispPct + '%)' : '—') : 'OFF'}</b> [${_hvnResCnt}R/${_hvnSupCnt}S]</span>` : '') +
     (_liveDeltaInfo ? `<span style="color:${_liveDeltaInfo.delta >= 0 ? '#1d4ed8' : '#be123c'};font-weight:700;">LIVE Δ ${_liveDeltaInfo.delta >= 0 ? '+' : '-'}${_liveDeltaInfo.hasRealQv ? _fmtUsdCompact(Math.abs(_liveDeltaInfo.deltaQv)) : _fmtVolShort(Math.abs(_liveDeltaInfo.delta))}</span>` : '');
   if (hudHtml !== _SC_DOM_LAST.scHud) { _SC_DOM_LAST.scHud = hudHtml; $('scHud').innerHTML = hudHtml; }
   const stripEl = $('scAbsStrip');

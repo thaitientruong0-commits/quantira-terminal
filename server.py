@@ -3987,10 +3987,28 @@ def fetch_vp_refs(symbol: str) -> dict:
     """Real multi-week 5m Volume Profile reference levels (PW, PD, pON POC/VAH/VAL; 800 rows / 70% VA)."""
     sym_u = symbol.upper().replace("/", "").strip()
     now_t = time.time()
-    ttl = 180.0 if sym_u in ("BTC", "ETH") else 300.0
+    is_cry = sym_u in ("BTC", "ETH")
+    is_globex_vp = sym_u in ("USTEC", "NQ", "NAS100", "US500", "ES", "XAUUSD", "XAU", "GOLD", "GC", "XAGUSD", "XAG")
+    mkt_open_vp = _is_market_open_now(sym_u, now_t)[0]
+    if is_cry:
+        now_utc_dt = dt.datetime.fromtimestamp(now_t, dt.timezone.utc)
+        now_sess_d = now_utc_dt.date()
+        now_in_on = (now_utc_dt.hour >= 21 or now_utc_dt.hour < 7)
+        now_dk = now_sess_d.strftime("%Y-%m-%d")
+        now_wk = f"W-{(now_sess_d - dt.timedelta(days=now_sess_d.weekday())).strftime('%Y-%m-%d')}"
+        roll_key = f"{now_dk}|{now_wk}|{'ON' if now_in_on else 'DAY'}"
+    else:
+        ny_now_s = _ny_dt(now_t)
+        now_sess_d = ((ny_now_s + dt.timedelta(days=1)).date() if ny_now_s.hour >= 18 else ny_now_s.date()) if is_globex_vp else ny_now_s.date()
+        now_hm_s = ny_now_s.hour * 60 + ny_now_s.minute
+        now_in_on = (now_hm_s >= 960 or now_hm_s < 570)
+        now_dk = now_sess_d.strftime("%Y-%m-%d")
+        now_wk = f"W-{(now_sess_d - dt.timedelta(days=now_sess_d.weekday())).strftime('%Y-%m-%d')}"
+        roll_key = f"{now_dk}|{now_wk}|{'ON' if now_in_on else 'RTH'}|{1 if mkt_open_vp else 0}"
+    ttl = 180.0 if is_cry else 300.0
     with LOCK:
         hit = VP_REFS_CACHE.get(sym_u)
-    if hit and (now_t - hit[0]) < ttl:
+    if hit and (now_t - hit[0]) < ttl and hit[1].get("_roll_key") == roll_key:
         return hit[1]
 
     bars: list[dict] = []
@@ -4132,11 +4150,16 @@ def fetch_vp_refs(symbol: str) -> dict:
         else:
             d_ny = _ny_dt(ts_i)
             hm = d_ny.hour * 60 + d_ny.minute
-            # Globex/NY trading day rolls at 18:00 NY (so Sunday evening belongs to Monday's session & week)
-            d_obj = (d_ny + dt.timedelta(days=1)).date() if d_ny.hour >= 18 else d_ny.date()
-            in_on = (hm >= 960 or hm < 570)
-            s_ny = d_ny + dt.timedelta(days=1) if hm >= 960 else d_ny
-            b_tag = s_ny.strftime("%Y-%m-%d")
+            # Globex futures/metals roll trading day at 18:00 NY; US equities/ETFs stay on NY calendar date (04:00–20:00 NY)
+            d_obj = ((d_ny + dt.timedelta(days=1)).date() if d_ny.hour >= 18 else d_ny.date()) if is_globex_vp else d_ny.date()
+            # Skip Friday post-close 16:00–20:00 NY stub so weekends/Sunday night never pick a 1h Friday stub as pON
+            if d_ny.weekday() == 4 and hm >= 960:
+                in_on = False
+                b_tag = ""
+            else:
+                in_on = (hm >= 960 or hm < 570)
+                s_ny = d_ny + dt.timedelta(days=1) if hm >= 960 else d_ny
+                b_tag = s_ny.strftime("%Y-%m-%d")
         dk = d_obj.strftime("%Y-%m-%d")
         day_map.setdefault(dk, []).append(b)
         wk_mon = (d_obj - dt.timedelta(days=d_obj.weekday())).strftime("%Y-%m-%d")
@@ -4151,20 +4174,13 @@ def fetch_vp_refs(symbol: str) -> dict:
 
     d_keys = sorted(day_map)
     w_keys = sorted(wk_map)
-    if is_cry:
-        now_sess_d = dt.datetime.fromtimestamp(now_t, dt.timezone.utc).date()
-    else:
-        ny_now_s = _ny_dt(now_t)
-        now_sess_d = (ny_now_s + dt.timedelta(days=1)).date() if ny_now_s.hour >= 18 else ny_now_s.date()
-    now_dk = now_sess_d.strftime("%Y-%m-%d")
-    now_wk = f"W-{(now_sess_d - dt.timedelta(days=now_sess_d.weekday())).strftime('%Y-%m-%d')}"
-    mkt_open_vp = _is_market_open_now(sym_u, now_t)[0]
 
     pd_res = None
     if d_keys:
         vol_d_keys = [k for k in d_keys if sum(1 for x in day_map[k] if x["v"] > 0) >= 2]
         cand_dk = vol_d_keys or d_keys
-        if len(cand_dk) >= 2 and (mkt_open_vp and (cand_dk[-1] == now_dk or day_map[cand_dk[-1]][-1]["ts"] >= now_t - 900.0)):
+        is_last_live = (cand_dk[-1] == now_dk) if is_cry else (mkt_open_vp and (cand_dk[-1] == now_dk or day_map[cand_dk[-1]][-1]["ts"] >= now_t - 900.0))
+        if len(cand_dk) >= 2 and is_last_live:
             pd_pick = cand_dk[-2]
         else:
             pd_pick = cand_dk[-1]
@@ -4172,7 +4188,8 @@ def fetch_vp_refs(symbol: str) -> dict:
 
     pw_res = None
     if w_keys:
-        wk_done_weekend = (not is_cry) and (now_sess_d.weekday() >= 5 or (now_sess_d.weekday() == 4 and not mkt_open_vp))
+        is_hol_fri = (not is_cry) and (now_sess_d.weekday() == 4) and bool(_us_market_holiday_name(now_sess_d))
+        wk_done_weekend = (not is_cry) and (now_sess_d.weekday() >= 5 or is_hol_fri or (now_sess_d.weekday() == 4 and ny_now_s.hour >= 16 and not mkt_open_vp))
         wk_still_live = (not wk_done_weekend) and (w_keys[-1] == now_wk or (mkt_open_vp and wk_map[w_keys[-1]][-1]["ts"] >= now_t - 900.0))
         if len(w_keys) >= 2 and wk_still_live:
             pw_pick = w_keys[-2]
@@ -4180,17 +4197,12 @@ def fetch_vp_refs(symbol: str) -> dict:
             pw_pick = w_keys[-1]
         pw_res = _calc_vp_summary_py(wk_map[pw_pick], 800, 0.70, pw_pick)
     pon_res = None
-    if on_blocks:
-        last_tag, last_blk = on_blocks[-1]
-        if is_cry:
-            now_hr = dt.datetime.fromtimestamp(now_t, dt.timezone.utc).hour
-            now_in_on = (now_hr >= 21 or now_hr < 7)
-        else:
-            ny_now = _ny_dt(now_t)
-            now_hm = ny_now.hour * 60 + ny_now.minute
-            now_in_on = (now_hm >= 960 or now_hm < 570)
+    full_on_blocks = [(tg, bl) for tg, bl in on_blocks if len(bl) >= 6]
+    use_on_blocks = full_on_blocks or on_blocks
+    if use_on_blocks:
+        last_tag, last_blk = use_on_blocks[-1]
         still_open = now_in_on and (last_blk[-1]["ts"] >= now_t - 900.0)
-        pick_tag, pick_blk = on_blocks[-2] if (still_open and len(on_blocks) >= 2) else (last_tag, last_blk)
+        pick_tag, pick_blk = use_on_blocks[-2] if (still_open and len(use_on_blocks) >= 2) else (last_tag, last_blk)
         if len(pick_blk) >= 3:
             pon_res = _calc_vp_summary_py(pick_blk, 800, 0.70, pick_tag)
 
@@ -4316,6 +4328,7 @@ def fetch_vp_refs(symbol: str) -> dict:
         "days_covered": len(d_keys),
         "weeks_covered": len(w_keys),
         "updated": dt.datetime.now(dt.timezone.utc).strftime("%H:%M:%S UTC"),
+        "_roll_key": roll_key,
     }
     cache_ok = bool(pd_res or pw_res or pon_res) and (sym_u not in ("USTEC", "NQ", "NAS100", "US500", "ES", "SPX", "SPXW", "XAUUSD", "XAU") or "basis->" in source_lbl)
     if cache_ok:
@@ -6598,10 +6611,12 @@ def _load_chain_bundle_unlocked(sym: str, dte_key: str, force: bool = False) -> 
                     LAST_VALID_SCALE[f"{sym}|{under}"] = base_scale
     elif ref:
         under_open = _is_market_open_now(under, now_t)[0]
+        scale_ok = False
         with LOCK:
             prev_sc = LAST_VALID_SCALE.get(f"{sym}|{under}", 0.0)
         if (not under_open) and prev_sc > 0:
             base_scale = prev_sc
+            scale_ok = True
         else:
             qs = {} if IS_CLOUD else fetch_yahoo_quotes([ref, under])
             live_u, _, _ = _yahoo_eff_quote(qs.get(under))
@@ -6625,10 +6640,19 @@ def _load_chain_bundle_unlocked(sym: str, dte_key: str, force: bool = False) -> 
                     pass
             if ref_px_live > 0 and spot_u > 0:
                 base_scale = ref_px_live / spot_u
-            if base_scale > 0:
+                scale_ok = True
+            elif prev_sc > 0:
+                base_scale = prev_sc
+                scale_ok = True
+            else:
+                scale_ok = False
+            min_ok_sc = 1.5 if sym in ("USTEC", "NQ", "NAS100", "US500", "ES", "XAUUSD", "XAU", "GOLD", "GC") else 0.0
+            if scale_ok and base_scale > min_ok_sc:
                 with LOCK:
                     LAST_VALID_SCALE[f"{sym}|{under}"] = base_scale
-        if sym in ("USTEC", "NQ", "NAS100", "US500", "ES") and base_scale > 0:
+            else:
+                scale_ok = False
+        if sym in ("USTEC", "NQ", "NAS100", "US500", "ES") and ((not under_open and prev_sc > 1.5) or scale_ok) and base_scale > 1.5:
             with LOCK:
                 LIVE_RT_RATIO[sym] = (base_scale, time.time())
 
@@ -6787,14 +6811,28 @@ def build_gex_levels(
     near_pin = [k for k in strikes if abs(k - S) / max(S, 1e-6) <= 0.015]
     if len(near_pin) < 3:
         near_pin = sorted(strikes, key=lambda k: abs(k - S))[:5]
+    pin_pos_unused = [k for k in near_pin if k not in used_k and abs(k - S) / max(S, 1e-6) <= 0.01 and net[k] > 0]
+    pin_pos_any = [k for k in near_pin if net[k] > 0]
     pin_unused = [k for k in near_pin if k not in used_k and abs(k - S) / max(S, 1e-6) <= 0.01]
-    pin_k = max(pin_unused, key=lambda k: abs(net[k])) if pin_unused else max(near_pin, key=lambda k: abs(net[k]))
+    if pin_pos_unused:
+        pin_k = max(pin_pos_unused, key=lambda k: net[k])
+    elif pin_pos_any:
+        pin_k = max(pin_pos_any, key=lambda k: net[k])
+    elif pin_unused:
+        pin_k = max(pin_unused, key=lambda k: abs(net[k]))
+    else:
+        pin_k = max(near_pin, key=lambda k: abs(net[k]))
     pn_v = by_k[pin_k]
     pin_note = " (trùng Wall)" if pin_k in (call_wall, put_wall) else ""
+    pin_desc = (
+        f"Điểm ghim giá +GEX gần Spot nhất — Hút giá đi ngang quanh vùng đáo hạn{pin_note}"
+        if net[pin_k] > 0
+        else f"Vùng nhạy cảm gần Spot (-GEX, không ghim giá){pin_note}"
+    )
     items.append(make_item(
         "PIN", "GAMMA PIN", "core", "CORE", sc(pin_k),
         net[pin_k], pn_v["call"], pn_v["put"],
-        f"Điểm ghim giá gần Spot nhất — Hút giá đi ngang quanh vùng đáo hạn{pin_note}",
+        pin_desc,
     ))
     used_k.add(pin_k)
 
@@ -11613,8 +11651,6 @@ def fetch_superchart_candles(symbol: str, tf: str = "m5", tail_only: bool = Fals
                             if abs(ov["ts"] - last_fut_ts) <= max(tf_sec * 3, 900) and ov["c"] > 0:
                                 ratio = tmp[-1]["c"] / ov["c"]
                                 v_rat = (tmp[-1]["v"] / ov["v"]) if (tmp[-1]["v"] > 0 and ov["v"] > 0) else 1.0
-                                with LOCK:
-                                    LIVE_RT_RATIO[sym_u] = (ratio, time.time())
                                 fresher = [b for b in p_bars if b["ts"] > last_fut_ts]
                                 for b in fresher:
                                     sv = round(b["v"] * v_rat, 2) if b["v"] > 0 else 0.0

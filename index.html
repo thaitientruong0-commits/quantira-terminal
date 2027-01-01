@@ -3978,6 +3978,7 @@ async function _fetchVpRefs(symU) {
     const j = await r.json();
     if (seq !== SC.vpRefsSeq || symU !== SC.sym) return;
     SC.vpRefsData = j;
+    SC._vpRefsLastFetch = Date.now();
     scheduleSuperChart();
   } catch {}
 }
@@ -3985,9 +3986,17 @@ function _startVpRefsSync(symU) {
   if (SC.vpRefsTimer) clearInterval(SC.vpRefsTimer);
   _fetchVpRefs(symU);
   SC.vpRefsTimer = setInterval(() => {
-    if (PAUSED || !SC.sym || (!SC.showVpLevels && !SC.showIbLvn && !SC.showHvn) || document.hidden) return;
+    if (PAUSED || !SC.sym || (!SC.showVpLevels && !SC.showIbLvn && !SC.showHvn && !SC.showStruct) || document.hidden) return;
     _fetchVpRefs(SC.sym);
-  }, 180000);
+  }, 90000);
+  if (!window._vpVisWired) {
+    window._vpVisWired = true;
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden && !PAUSED && SC.sym && (SC.showVpLevels || SC.showIbLvn || SC.showHvn || SC.showStruct)) {
+        if (Date.now() - (SC._vpRefsLastFetch || 0) > 60000) _fetchVpRefs(SC.sym);
+      }
+    });
+  }
 }
 
 function _computeVpRefProfiles(bars, tf) {
@@ -3996,6 +4005,7 @@ function _computeVpRefProfiles(bars, tf) {
   if (_REF_VP_CACHE.key === ck && _REF_VP_CACHE.data) return _REF_VP_CACHE.data;
   const res = { pd: null, pw: null, pon: null };
   if (n < 6 || tf === 'd1') { _REF_VP_CACHE.key = ck; _REF_VP_CACHE.data = res; return res; }
+  const isCry = SC.sym === 'BTC' || SC.sym === 'ETH';
   const dayMap = new Map(), wkMap = new Map();
   for (let i = 0; i < n; i++) {
     const dk = _scAnchorKey(bars[i].ts, 'session');
@@ -4005,18 +4015,21 @@ function _computeVpRefProfiles(bars, tf) {
     if (!wkMap.has(wk)) wkMap.set(wk, []);
     wkMap.get(wk).push(i);
   }
+  const nowS = Date.now() / 1000;
+  const lastBarClosed = bars[n - 1].ts < (nowS - 3600);
   const dKeys = Array.from(dayMap.keys());
-  if (dKeys.length >= 2) {
-    const idx = dayMap.get(dKeys[dKeys.length - 2]);
+  if (dKeys.length >= 1) {
+    const dPickKey = (lastBarClosed || dKeys.length < 2) ? dKeys[dKeys.length - 1] : dKeys[dKeys.length - 2];
+    const idx = dayMap.get(dPickKey);
     res.pd = _calcVpSummary(idx.map((j) => bars[j]), idx, 800, 0.70);
   }
   const wKeys = Array.from(wkMap.keys());
-  if (wKeys.length >= 2) {
-    const idx = wkMap.get(wKeys[wKeys.length - 2]);
+  if (wKeys.length >= 1) {
+    const wPickKey = (lastBarClosed || wKeys.length < 2) ? wKeys[wKeys.length - 1] : wKeys[wKeys.length - 2];
+    const idx = wkMap.get(wPickKey);
     res.pw = _calcVpSummary(idx.map((j) => bars[j]), idx, 800, 0.70);
   }
-  // Previous Overnight (completed block): crypto 21:00–07:00 UTC | traditional 16:00–09:30 NY
-  const isCry = SC.sym === 'BTC' || SC.sym === 'ETH';
+  // Previous Overnight (completed block): crypto 21:00–07:00 UTC | traditional 16:00–09:30 NY (skip Fri post-close weekend stub!)
   const onBlocks = [];
   let curBlk = null;
   for (let i = 0; i < n; i++) {
@@ -4029,23 +4042,26 @@ function _computeVpRefProfiles(bars, tf) {
       const shiftDt = new Date((hr >= 21 ? ts + 86400 : ts) * 1000);
       bTag = shiftDt.toISOString().slice(0, 10);
     } else {
+      const np = _nyParts(ts);
       const hm = _nyHm(ts);
+      const nyDow = new Date(Date.UTC(np.y, np.mo - 1, np.d)).getUTCDay();
+      if (nyDow === 5 && hm >= 960) continue; // skip Friday 16:00–20:00 NY weekend stub
       inOn = (hm >= 960 || hm < 570);
-      const nyDay = _nyDateStr(hm >= 960 ? ts + 86400 : ts);
-      bTag = nyDay;
+      bTag = _nyDateStr(hm >= 960 ? ts + 86400 : ts);
     }
     if (inOn) {
       if (!curBlk || curBlk.tag !== bTag) { curBlk = { tag: bTag, idx: [i] }; onBlocks.push(curBlk); }
       else curBlk.idx.push(i);
     }
   }
-  if (onBlocks.length >= 1) {
-    const lastBlk = onBlocks[onBlocks.length - 1];
+  const fullOn = onBlocks.filter((blk) => blk.idx.length >= 6);
+  const useOn = fullOn.length ? fullOn : onBlocks;
+  if (useOn.length >= 1) {
+    const lastBlk = useOn[useOn.length - 1];
     const lastBlkTs = bars[lastBlk.idx[lastBlk.idx.length - 1]].ts;
-    const nowS = Date.now() / 1000;
     const nowInOn = isCry ? ((new Date().getUTCHours() >= 21) || (new Date().getUTCHours() < 7)) : ((_nyHm(nowS) >= 960) || (_nyHm(nowS) < 570));
     const lastIsStillOpen = nowInOn && (lastBlkTs >= nowS - 900);
-    const pick = (lastIsStillOpen && onBlocks.length >= 2) ? onBlocks[onBlocks.length - 2] : lastBlk;
+    const pick = (lastIsStillOpen && useOn.length >= 2) ? useOn[useOn.length - 2] : lastBlk;
     if (pick && pick.idx.length >= 3) {
       res.pon = _calcVpSummary(pick.idx.map((j) => bars[j]), pick.idx, 800, 0.70);
     }
@@ -5136,8 +5152,9 @@ function _computeAbsorptionBubbles(bars, tf) {
     }
 
     // Video-matched ATAS/NinjaTrader Heavy Absorption (trapped buyers at highs = GREEN bearish; trapped sellers at lows = RED bullish)
-    const topCond = effVolRatio >= 1.50 && (upperWick / rng >= 0.30 || (b.h - b.c) / rng >= 0.32 || (effVolRatio >= 1.85 && body / rng <= 0.38 && buyV >= sellV)) && (buyV >= sellV * 0.82 || upperWick / rng >= 0.42);
-    const botCond = effVolRatio >= 1.50 && (lowerWick / rng >= 0.30 || (b.c - b.l) / rng >= 0.32 || (effVolRatio >= 1.85 && body / rng <= 0.38 && sellV > buyV)) && (sellV >= buyV * 0.82 || lowerWick / rng >= 0.42);
+    const absEffRatio = (2 * Math.min(buyV, sellV)) / Math.max(ofV, 1e-9);
+    const topCond = effVolRatio >= 1.50 && (upperWick / rng >= 0.30 || (b.h - b.c) / rng >= 0.32 || (effVolRatio >= 1.85 && body / rng <= 0.38 && buyV >= sellV)) && (buyV >= sellV * 0.82 || (upperWick / rng >= 0.42 && absEffRatio >= 0.30));
+    const botCond = effVolRatio >= 1.50 && (lowerWick / rng >= 0.30 || (b.c - b.l) / rng >= 0.32 || (effVolRatio >= 1.85 && body / rng <= 0.38 && sellV > buyV)) && (sellV >= buyV * 0.82 || (lowerWick / rng >= 0.42 && absEffRatio >= 0.30));
     const isHeavyAbs = topCond || botCond;
     const isBigTrade = volRatio >= 2.2;
     if (!isHeavyAbs && !isBigTrade) continue;
@@ -5184,7 +5201,7 @@ function _computeAbsorptionBubbles(bars, tf) {
       ? Math.max(b.l, Math.min(b.h, (kind === 'big') ? fp[2] : fp[0]))
       : ((fp && (fpMode === 6 || fpMode === 5 || fpMode === 0)) ? (b.l + Math.max(0, Math.min(1, (kind === 'big') ? fp[2] : fp[0])) * rng) : NaN);
     if (isHeavyAbs && trapped === 'buyers') {
-      if (Number.isFinite(fpPeakP) && fpPeakP >= b.l + rng * 0.45) {
+      if (Number.isFinite(fpPeakP) && fpPeakP >= b.l + rng * 0.55) {
         anchorP = fpPeakP;
         anchorSrc = isCryA ? (fpMode === 2 ? 'Binance aggTrades bin' : 'Binance 1s/1m real VWAP') : `${ofSym} Real Peak`;
       } else {
@@ -5192,7 +5209,7 @@ function _computeAbsorptionBubbles(bars, tf) {
         anchorSrc = `${ofSym} Upper Wick Absorption`;
       }
     } else if (isHeavyAbs && trapped === 'sellers') {
-      if (Number.isFinite(fpPeakP) && fpPeakP <= b.l + rng * 0.55) {
+      if (Number.isFinite(fpPeakP) && fpPeakP <= b.l + rng * 0.45) {
         anchorP = fpPeakP;
         anchorSrc = isCryA ? (fpMode === 2 ? 'Binance aggTrades bin' : 'Binance 1s/1m real VWAP') : `${ofSym} Real Peak`;
       } else {
@@ -7901,7 +7918,7 @@ function renderSuperChart(d) {
     if (SC.levelMode === 'key' || SC.levelMode === 'minimal') {
       levels.push({ p: d.call_wall, lbl: attachFlow(d.call_wall, `Call Wall ▲▲▲ ${fmtP(d.call_wall)}`), col: '#047857', band: 'rgba(5, 150, 105, 0.11)', w: 1.9, dash: [], major: true, prio: 1 });
       levels.push({ p: d.put_wall, lbl: attachFlow(d.put_wall, `Put Wall ▼▼▼ ${fmtP(d.put_wall)}`), col: '#dc2626', band: 'rgba(220, 38, 38, 0.12)', w: 1.9, dash: [], major: true, prio: 1 });
-      levels.push({ p: d.flip, lbl: `Zero Gamma ${fmtP(d.flip)}`, col: '#0f172a', band: 'rgba(15, 23, 42, 0.08)', w: 1.7, dash: [], major: true, prio: 1 });
+      levels.push({ p: d.flip, lbl: d.flip_exists === false ? `Inflection (No Flip) ${fmtP(d.flip)}` : `Zero Gamma ${fmtP(d.flip)}`, col: '#0f172a', band: 'rgba(15, 23, 42, 0.08)', w: d.flip_exists === false ? 1.2 : 1.7, dash: d.flip_exists === false ? [4, 4] : [], major: true, prio: 1 });
       if (lvMap.has('ABS')) {
         const ab = lvMap.get('ABS');
         levels.push({ p: ab.price, lbl: attachFlow(ab.price, `ABS Peak ${fmtP(ab.price)} (${fmtUsdSign(ab.net || 0)})`), col: '#0369a1', band: null, w: 1.15, dash: [5, 4], major: true, prio: 2 });
@@ -8471,8 +8488,8 @@ function renderSuperChart(d) {
         ctx.lineWidth = 1.45;
         ctx.strokeStyle = isTrappedBuy ? '#10b981' : '#ef4444';
         ctx.stroke();
-        // Centered crisp bold volume integer (trapped aggressive volume)
-        const bLbl = useUsdB ? _fmtUsdCompact(a.trappedQv || a.absQv) : _fmtVolShort(Math.round(a.trappedVol || a.absVol));
+        // Centered crisp bold absorption volume (2×min(B,S), matches tooltip & Levels panel!)
+        const bLbl = useUsdB ? _fmtUsdCompact(a.absQv || a.trappedQv) : _fmtVolShort(Math.round(a.absVol || a.trappedVol));
         ctx.font = '700 9px JetBrains Mono, monospace';
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
@@ -10117,21 +10134,25 @@ function renderKPIs(d) {
   $('kPWSub').textContent = `${pwPct >= 0 ? '+' : ''}${pwPct.toFixed(2)}% from spot`;
 
   $('kFlip').textContent = fmtP(d.flip);
-  $('kFlipSub').textContent = d.spot >= d.flip ? 'spot above · stabilising' : 'spot below · accelerating';
+  $('kFlipSub').textContent = d.flip_exists === false ? (d.net_gex >= 0 ? 'all +GEX · no zero crossing' : 'all -GEX · no zero crossing') : (d.spot >= d.flip ? 'spot above · stabilising' : 'spot below · accelerating');
 
   $('kEM').textContent = `±${fmtP(d.em)}`;
   $('kEMSub').textContent = `${fmtP(d.spot - d.em)}–${fmtP(d.spot + d.em)} · ${d.iv}% IV · ${d.front_exp}`;
 }
 
 function renderImplies(d) {
-  const posReg = d.net_gex >= 0 && d.spot >= d.flip;
+  const noFlip = d.flip_exists === false;
+  const posReg = noFlip ? (d.net_gex >= 0) : (d.net_gex >= 0 && d.spot >= d.flip);
   const aboveFlip = d.spot >= d.flip;
+  const flipLine = noFlip
+    ? `<strong>Zero Gamma Flip (${fmtP(d.flip)}):</strong> No zero-crossing in ±12% range (${d.net_gex >= 0 ? 'one-sided +GEX chain' : 'one-sided -GEX chain'}; line marks nearest-zero inflection).`
+    : `<strong>Zero Gamma Flip (${fmtP(d.flip)}):</strong> Spot is currently <strong>${aboveFlip ? 'ABOVE' : 'BELOW'}</strong> the flip. ${aboveFlip ? 'Downside dips are cushioned unless spot loses the flip decisively.' : 'Market is in the destabilising pocket — avoid blind fading until price reclaims the flip.'}`;
   const items = [
     `<strong>Regime:</strong> Net GEX is <strong style="color:${posReg ? 'var(--pos-hi)' : 'var(--neg-hi)'}">${fmtUsdSign(d.net_gex)}</strong>. ${posReg ? 'Dealers sit net long gamma — rallies tend to be sold and dips absorbed (volatility should stay compressed).' : 'Dealers sit net short gamma — hedging chases directional moves and amplifies intraday swings.'}`,
     `<strong>Expected Move (1-SD):</strong> Options price <strong>±${fmtP(d.em)}</strong> (${fmtP(d.spot - d.em)} to ${fmtP(d.spot + d.em)}) at <strong>${d.iv}% ATM IV</strong> into ${d.front_exp}.`,
     `<strong>Wall Band:</strong> Put Wall at <strong>${fmtP(d.put_wall)}</strong> to Call Wall at <strong>${fmtP(d.call_wall)}</strong> (${fmtP(Math.abs(d.call_wall - d.put_wall))} pts wide). Expect responsive hedging on first test; watch sweeps & reclaims.`,
     `<strong>Heaviest Strikes Near Spot (±3%):</strong> ${(d.heavy || []).map(fmtP).join(' · ') || '—'}. These act as primary liquidity magnets and pivot zones.`,
-    `<strong>Zero Gamma Flip (${fmtP(d.flip)}):</strong> Spot is currently <strong>${aboveFlip ? 'ABOVE' : 'BELOW'}</strong> the flip. ${aboveFlip ? 'Downside dips are cushioned unless spot loses the flip decisively.' : 'Market is in the destabilising pocket — avoid blind fading until price reclaims the flip.'}`,
+    flipLine,
     `<strong>Caveat:</strong> Open Interest reflects prior-close positioning. Confirm every wall reaction with live candles / order flow.`
   ];
   $('impliesList').innerHTML = items.map((t) => `<div class="imp-item">${t}</div>`).join('');

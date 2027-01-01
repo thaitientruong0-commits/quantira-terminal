@@ -1912,6 +1912,74 @@
   .corr-chip .cp-fl { color: #475569 !important; font-weight: 600; }
   .sc-skew-hdr { color: #334155 !important; }
 
+  /* Session Stats (TrueVision-style multi-asset probabilities) */
+  .ss-ctrl { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .ss-sym-pill { font-family: 'JetBrains Mono', monospace; font-size: 10.5px; font-weight: 700; padding: 3px 9px; border-radius: 999px; background: rgba(37, 99, 235, 0.10); color: #1d4ed8; border: 1px solid rgba(37, 99, 235, 0.25); }
+  .ss-lang { display: inline-flex; border: 1px solid rgba(15, 23, 42, 0.14); border-radius: 8px; overflow: hidden; background: #f8fafc; }
+  .ss-lang button { border: 0; background: transparent; padding: 4px 8px; font: 700 10px 'JetBrains Mono', monospace; color: #475569; cursor: pointer; }
+  .ss-lang button.active { background: #0f172a; color: #ffffff; }
+  .ss-bar-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin: 10px 0 14px; padding-bottom: 10px; border-bottom: 1px solid rgba(15, 23, 42, 0.08); }
+  .ss-tabs, .ss-ranges, .ss-subtabs { display: flex; gap: 5px; flex-wrap: wrap; align-items: center; }
+  .ss-tab { border: 1px solid rgba(15, 23, 42, 0.12); background: #f8fafc; color: #334155; padding: 6px 12px; border-radius: 9px; font: 700 11px 'Inter', sans-serif; cursor: pointer; transition: all .15s ease; }
+  .ss-tab:hover { background: #eef2ff; color: #1d4ed8; }
+  .ss-tab.active { background: #0f172a; color: #ffffff; border-color: #0f172a; }
+  .ss-rbtn, .ss-sbtn { border: 1px solid rgba(15, 23, 42, 0.12); background: #ffffff; color: #475569; padding: 4px 9px; border-radius: 7px; font: 700 10px 'JetBrains Mono', monospace; cursor: pointer; }
+  .ss-rbtn.active, .ss-sbtn.active { background: rgba(37, 99, 235, 0.12); color: #1d4ed8; border-color: rgba(37, 99, 235, 0.42); }
+  .ss-top-grid { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(240px, 0.85fr); gap: 12px; margin-bottom: 12px; }
+  .ss-card { background: #ffffff; border: 1px solid rgba(15, 23, 42, 0.09); border-radius: 12px; padding: 14px; }
+  .ss-q { font-size: 15px; font-weight: 700; color: #0f172a; margin: 0 0 8px; }
+  .ss-hero-row { display: flex; align-items: baseline; gap: 14px; flex-wrap: wrap; margin-bottom: 10px; }
+  .ss-kpi-big { font-family: 'JetBrains Mono', monospace; font-size: 34px; font-weight: 800; color: #1d4ed8; line-height: 1; letter-spacing: -0.02em; }
+  .ss-kpi-sub { font-size: 12.5px; color: #475569; }
+  .ss-cb-heroes { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-bottom: 12px; }
+  .ss-cb-hero { background: #f8fafc; border: 1px solid rgba(15, 23, 42, 0.08); border-radius: 10px; padding: 12px; }
+  .ss-cb-hero .lbl { font: 700 10px 'JetBrains Mono', monospace; color: #64748b; text-transform: uppercase; letter-spacing: .04em; }
+  .ss-cb-hero .val { font: 800 28px 'JetBrains Mono', monospace; color: #1d4ed8; margin-top: 4px; line-height: 1.05; }
+  .ss-stack { display: flex; height: 22px; border-radius: 999px; overflow: hidden; background: #e2e8f0; gap: 2px; margin: 8px 0 8px; }
+  .ss-seg { height: 100%; transition: width .28s ease; }
+  .ss-seg.p1 { background: #3b82f6; }
+  .ss-seg.p2 { background: #64748b; }
+  .ss-seg.p3 { background: #cbd5e1; }
+  .ss-seg.p4 { background: #0f172a; }
+  .ss-legend { display: flex; gap: 14px; flex-wrap: wrap; font: 600 11px 'JetBrains Mono', monospace; color: #334155; }
+  .ss-legend i { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 5px; vertical-align: middle; }
+  .ss-note-hdr { font: 700 10.5px 'JetBrains Mono', monospace; color: #0369a1; text-transform: uppercase; letter-spacing: .05em; margin-bottom: 6px; }
+  .ss-note-txt { font-size: 12.5px; color: #334155; line-height: 1.5; margin: 0; }
+  .ss-meta-tiny { font: 500 10px 'JetBrains Mono', monospace; color: #64748b; margin-top: 8px; }
+  .ss-chart-wrap { background: #0b1120; border: 1px solid #1e293b; border-radius: 12px; padding: 12px; margin-bottom: 12px; color: #e2e8f0; }
+  .ss-chart-hdr { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+  .ss-chart-title { font: 700 12px 'Inter', sans-serif; color: #f8fafc; }
+  .ss-chart-meta { font: 500 10.5px 'JetBrains Mono', monospace; color: #94a3b8; }
+  .ss-chart-wrap .ss-sbtn { background: #1e293b; color: #cbd5e1; border-color: #334155; }
+  .ss-chart-wrap .ss-sbtn.active { background: #3b82f6; color: #ffffff; border-color: #60a5fa; }
+  .ss-svg { width: 100%; height: auto; display: block; }
+  .ss-streak-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+  .ss-streak-lbl { font: 700 10.5px 'JetBrains Mono', monospace; color: #475569; margin-right: 4px; }
+  .ss-pill-day { padding: 4px 10px; border-radius: 999px; font: 700 10.5px 'JetBrains Mono', monospace; border: 1px solid rgba(15, 23, 42, 0.14); color: #64748b; background: #f8fafc; }
+  .ss-pill-day.hit { background: rgba(59, 130, 246, 0.16); border-color: rgba(37, 99, 235, 0.45); color: #1d4ed8; }
+  .ss-comp-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr); gap: 12px; align-items: center; }
+  .ss-comp-btns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+  .ss-cbtn { text-align: left; padding: 9px 10px; border-radius: 9px; border: 1px solid rgba(15, 23, 42, 0.12); background: #f8fafc; color: #1e293b; font: 600 11.5px 'Inter', sans-serif; cursor: pointer; }
+  .ss-cbtn.active { background: #0f172a; color: #ffffff; border-color: #0f172a; }
+  .ss-comp-out { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  .ss-comp-stat { background: #f8fafc; border: 1px solid rgba(15, 23, 42, 0.08); border-radius: 10px; padding: 12px; }
+  .ss-comp-stat .v { font: 800 28px 'JetBrains Mono', monospace; color: #1d4ed8; }
+  .ss-comp-stat .l { font-size: 11.5px; color: #475569; margin-top: 3px; }
+  .ss-cards-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-top: 12px; }
+  .ss-cards-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-bottom: 12px; }
+  .ss-mini-title { font: 700 11.5px 'Inter', sans-serif; color: #0f172a; margin-bottom: 5px; }
+  .ss-mini-body { font-size: 12px; color: #475569; line-height: 1.45; }
+  .ss-pbar { margin: 7px 0; }
+  .ss-pbar-hdr { display: flex; justify-content: space-between; font: 600 11px 'JetBrains Mono', monospace; color: #334155; margin-bottom: 3px; }
+  .ss-pbar-track { height: 9px; border-radius: 999px; background: #e2e8f0; overflow: hidden; }
+  .ss-pbar-fill { height: 100%; border-radius: 999px; background: #3b82f6; }
+  .ss-pbar-fill.alt { background: #64748b; }
+  .ss-pbar-fill.warn { background: #d97706; }
+  .ss-empty { padding: 26px 16px; text-align: center; font: 600 12px 'JetBrains Mono', monospace; color: #94a3b8; }
+  .ss-disclaimer { font-size: 11px; color: #64748b; line-height: 1.5; background: #f8fafc; border: 1px dashed rgba(15, 23, 42, 0.16); border-radius: 10px; padding: 10px 12px; margin-top: 10px; }
+  @media (max-width: 900px) {
+    .ss-top-grid, .ss-comp-grid, .ss-cards-2, .ss-cards-3, .ss-cb-heroes { grid-template-columns: 1fr; }
+  }
   /* Responsive popovers & mobile scroll-safety */
   @media (max-width: 620px) {
     html, body { overflow-x: clip; }
@@ -1942,6 +2010,7 @@
     <a class="mnav-link" href="#markets"><span class="mnav-roll"><span class="mnav-txt">Markets</span><span class="mnav-txt mnav-txt-alt" aria-hidden="true">Markets</span></span></a>
     <a class="mnav-link" href="#planner"><span class="mnav-roll"><span class="mnav-txt">Plan</span><span class="mnav-txt mnav-txt-alt" aria-hidden="true">Plan</span></span></a>
     <a class="mnav-link" href="#levels"><span class="mnav-roll"><span class="mnav-txt">Levels</span><span class="mnav-txt mnav-txt-alt" aria-hidden="true">Levels</span></span></a>
+    <a class="mnav-link" href="#sessionStats"><span class="mnav-roll"><span class="mnav-txt">Sessions</span><span class="mnav-txt mnav-txt-alt" aria-hidden="true">Sessions</span></span></a>
     <a class="mnav-link" href="#macroNews"><span class="mnav-roll"><span class="mnav-txt">News</span><span class="mnav-txt mnav-txt-alt" aria-hidden="true">News</span></span></a>
     <a class="mnav-link" href="#aiSection"><span class="mnav-roll"><span class="mnav-txt">AI Brief</span><span class="mnav-txt mnav-txt-alt" aria-hidden="true">AI Brief</span></span></a>
   </div>
@@ -2433,6 +2502,35 @@
         <div id="snapBody" class="desk-scroll" style="max-height:190px;padding:8px;font-family:'JetBrains Mono',monospace;font-size:10.5px;color:#334155;">Waiting for snapshots…</div>
       </div>
     </div>
+  </section>
+
+  <!-- Module 1.4: Multi-Asset Session Stats (TrueVision NQ Data style · 100% Real OHLCV) -->
+  <section id="sessionStats" class="panel">
+    <div class="panel-hdr">
+      <div>
+        <div class="panel-title">SESSION <span>STATS</span> · PROBABILITIES</div>
+        <div id="ssSub" class="panel-sub">Real OHLCV probabilities after New York open (IB · ORB · Gap · Overnight · CB MOR) — lazy loaded on view</div>
+      </div>
+      <div class="ss-ctrl">
+        <span id="ssSymBadge" class="ss-sym-pill">NQ</span>
+        <div class="ss-lang" role="group" aria-label="Language">
+          <button id="ssLangVi" type="button" class="active">VI</button>
+          <button id="ssLangEn" type="button">EN</button>
+        </div>
+        <button id="ssRefreshBtn" class="btn-ghost" type="button" title="Recalculate session probabilities from live data">↻ REFRESH</button>
+      </div>
+    </div>
+    <div class="ss-bar-row">
+      <div class="ss-tabs" role="tablist">
+        <button class="ss-tab active" type="button" data-sstab="ib">Initial Balance</button>
+        <button class="ss-tab" type="button" data-sstab="orb">Opening Range</button>
+        <button class="ss-tab" type="button" data-sstab="gap">Gap</button>
+        <button class="ss-tab" type="button" data-sstab="overnight">Overnight</button>
+        <button class="ss-tab" type="button" data-sstab="cbmor">CB MOR</button>
+      </div>
+      <div id="ssRanges" class="ss-ranges"></div>
+    </div>
+    <div id="ssBody" class="ss-empty">Scroll or click “Session Stats” to load real multi-asset probabilities…</div>
   </section>
 
   <!-- Module 1.5: Pure Forex Factory Macro Calendar -->
@@ -12315,6 +12413,7 @@ connectStream(initialSym, '0dte');
     _clrH('skewBadges');
     _connectDeskEs(symNow);
     if (typeof loadLiqHeatmap === 'function') loadLiqHeatmap(symNow);
+    if (typeof window.__ssOnSymChanged === 'function') window.__ssOnSymChanged(symNow);
     const curS = symNow;
     _extDelayTimer = setTimeout(() => {
       if (SC.sym !== curS || PAUSED) return;
@@ -14027,6 +14126,468 @@ function _startHmLoop() {
   document.getElementById('oaClearBtn')?.addEventListener('click', () => save({ clear_oanda: true }));
   document.getElementById('trClearBtn')?.addEventListener('click', () => save({ clear_tradier: true }));
   setTimeout(refresh, 1200);
+})();
+
+// ---------- Multi-Asset Session Stats Module (TrueVision NQ Data style · 100% Real OHLCV) ----------
+(function(){
+  const SS = {
+    lang: 'vi',
+    tab: 'ib',
+    rangeByTab: { ib: 'all', orb: 'all', gap: 'all', overnight: 'all' },
+    exKeyByTab: { ib: 'up_only', orb: 'up_first', gap: 'up_filled', overnight: 'high_first', cbmor: 'r1_ny' },
+    compKey: 'ib_close_upper',
+    cbMode: 'r1_first',
+    cbWinIdx: 3,
+    data: null,
+    sym: '',
+    loading: false,
+    opened: false,
+    seq: 0,
+  };
+  const I18N = {
+    vi: {
+      subLoading: (s) => `Đang tính xác suất đa khung giờ thật cho ${s} (5m 60d + 1h 2y + 1d 5y)…`,
+      subOk: (d) => `${d.symbol} (${d.data_symbol}) · Múi giờ NY · 5m: ${d.ib.sessions} phiên · 1h: ${d.overnight.sessions} phiên · 1d: ${d.gap.sessions} phiên · Cập nhật ${d.updated}`,
+      howTo: 'Dùng thế nào',
+      realSess: 'Một phiên thật',
+      noEx: 'Không có phiên mẫu phù hợp trong cửa sổ dữ liệu thật hiện tại.',
+      last5: '5 phiên gần nhất',
+      last5GapUp: '5 gap lên gần nhất',
+      last5GapDn: '5 gap xuống gần nhất',
+      rLbl: { '1m': '1 tháng', '3m': '3 tháng', '6m': '6 tháng', '1y': '1 năm', '3y': '3 năm', all: 'Tất cả' },
+      ibQ: 'Phá IB rồi, giá có quay lại phá đầu kia không?',
+      ibHero: 'số phiên chỉ phá một phía của 30 phút đầu (09:30–10:00 NY), rồi thôi.',
+      ibSeg: ['Phá một phía', 'Phá hai phía', 'Không phá'],
+      ibHow: 'Khi một đầu IB đã bị phá, ưu tiên đi theo hướng đó hơn là đánh đảo đầu kia — xác suất phá hai phía thấp hơn rõ rệt. Luôn kiểm tra biên độ IB và tin tức vĩ mô.',
+      ibWhat: 'Bạn đang thấy gì trên chart?',
+      ibCond: {
+        ib_close_upper: ['IB đóng trên giữa', 'phá đỉnh IB trước', 'phá đáy IB trước'],
+        ib_close_lower: ['IB đóng dưới giữa', 'phá đáy IB trước', 'phá đỉnh IB trước'],
+        ib_low_broken: ['Đáy IB vừa bị phá', 'phá luôn đỉnh IB trong ngày', 'phá đỉnh IB ngày hôm sau'],
+        ib_high_broken: ['Đỉnh IB vừa bị phá', 'phá luôn đáy IB trong ngày', 'phá đáy IB ngày hôm sau'],
+      },
+      ibEx: { up_only: 'Phá một phía lên ↑', down_only: 'Phá một phía xuống ↓', both_sides: 'Phá hai phía' },
+      ibIns: ['Range hẹp thường breakout mạnh hơn', 'Breakout sáng dễ retest vùng IB', 'Bố cục range 13 ngày dẫn hướng'],
+      orbQ: '15 phút đầu xong, giá phá đầu nào trước?',
+      orbHero: 'tỷ lệ phá đỉnh OR (09:30–09:45 NY) trước so với phá đáy.',
+      orbSeg: ['Phá lên trước', 'Phá xuống trước', 'Không phá'],
+      orbHow: 'Opening Range thường gần 50/50 nên không đủ làm tín hiệu đứng riêng. Kết hợp thêm hướng gap, đỉnh/đáy overnight và cấu trúc HTF.',
+      orbEx: { up_first: 'Phá đỉnh trước', down_first: 'Phá đáy trước' },
+      gapQ: 'Mở cửa có gap, trong phiên giá có lấp lại không?',
+      gapUp: 'Gap lên', gapDn: 'Gap xuống',
+      gapSeg: ['Đã lấp', 'Chưa lấp'],
+      gapHow: 'Giá đóng cửa phiên trước là mục tiêu nam châm hợp lý khi giá có dấu hiệu quay đầu lấp gap; luôn đặt dừng lỗ rõ ràng nếu xu hướng mở rộng tiếp.',
+      gapEx: { up_filled: 'Gap lên · đã lấp', up_unfilled: 'Gap lên · chưa lấp', down_filled: 'Gap xuống · đã lấp', down_unfilled: 'Gap xuống · chưa lấp' },
+      onQ: 'Phiên New York phá đỉnh hay đáy overnight trước?',
+      onHero: 'số phiên phá đỉnh overnight (18:00–09:30 NY) trước.',
+      onSeg: ['Phá đỉnh trước', 'Phá đáy trước', 'Nằm trong range'],
+      onHow: 'Kẻ sẵn đỉnh và đáy overnight trước giờ mở 09:30 NY — rất ít phiên nằm gọn hoàn toàn bên trong biên độ qua đêm.',
+      onEx: { high_first: 'Phá đỉnh ON', low_first: 'Phá đáy ON', inside: 'Nằm trong range' },
+      cbQ: 'Trong ngày giá đi được tới đâu? (Open 00:00 NY · ±R1/±R2/±R3)',
+      cbKpi: ['Chạm R1', 'Chạm R2', 'Chạm R3'],
+      cbTod: 'Giá vừa chạm mức. Lúc mấy giờ? (NY)',
+      cbModes: { r1_first: 'R1 đầu tiên', r2_first: 'R2 đầu tiên' },
+      cbEx: { r1_ny: 'R1 chạm 09:30–11:00', r1_early: 'R1 chạm sớm', r2_hold: 'R2 giữ', r2_rev: 'R2 hồi về Open' },
+      cbCards: ['Biên độ xa nhất từ Open', 'R2 cùng chiều vs về Open', 'Sau khi chạm R1 đầu tiên', 'Sau khi chạm R2 đầu tiên', 'Chờ càng lâu, xác suất tới R2', 'Chưa chạm R1 tính tới giờ'],
+      cbClock: 'Đồng hồ của ngày (median · 1h NY)',
+      cbPreNy: 'Trước giờ mở New York (09:30)',
+      cbDisc: 'Thống kê mô tả từ dữ liệu OHLCV thật (chưa gồm phí/slippage/quản lý vốn). CB MOR tính trên nến 1h (2 năm) với 1R = median 20 ngày của 0.5×(High−Low) phiên trước; khung giờ muộn có sai lệch thời gian còn lại ngắn hơn.',
+    },
+    en: {
+      subLoading: (s) => `Computing real multi-timeframe probabilities for ${s} (5m 60d + 1h 2y + 1d 5y)…`,
+      subOk: (d) => `${d.symbol} (${d.data_symbol}) · NY Time · 5m: ${d.ib.sessions}d · 1h: ${d.overnight.sessions}d · 1d: ${d.gap.sessions}d · Updated ${d.updated}`,
+      howTo: 'How to use',
+      realSess: 'A real session',
+      noEx: 'No matching real session in the current data window.',
+      last5: 'Last 5 sessions',
+      last5GapUp: 'Last 5 gap-ups',
+      last5GapDn: 'Last 5 gap-downs',
+      rLbl: { '1m': '1M', '3m': '3M', '6m': '6M', '1y': '1Y', '3y': '3Y', all: 'All' },
+      ibQ: 'Once IB breaks, does price break the other side too?',
+      ibHero: 'of sessions break only one side of the first 30m (09:30–10:00 NY).',
+      ibSeg: ['One side only', 'Both sides', 'Neither'],
+      ibHow: 'Once one side of the IB breaks, continuation is historically more common than a full opposite-side reversal. Always weigh IB width and macro news.',
+      ibWhat: 'What do you see on the chart?',
+      ibCond: {
+        ib_close_upper: ['IB closes above mid', 'breaks IB high first', 'breaks IB low first'],
+        ib_close_lower: ['IB closes below mid', 'breaks IB low first', 'breaks IB high first'],
+        ib_low_broken: ['IB low just broke', 'also breaks IB high today', 'breaks IB high next day'],
+        ib_high_broken: ['IB high just broke', 'also breaks IB low today', 'breaks IB low next day'],
+      },
+      ibEx: { up_only: 'One side up ↑', down_only: 'One side down ↓', both_sides: 'Both sides' },
+      ibIns: ['Narrow IB expands stronger', 'Morning breakout retests IB', '13-day range midpoint bias'],
+      orbQ: 'After the first 15m, which side breaks first?',
+      orbHero: 'break OR high (09:30–09:45 NY) first vs OR low.',
+      orbSeg: ['Up first', 'Down first', 'Neither'],
+      orbHow: 'Opening Range break direction is often near a coin flip on its own. Combine it with gap context, overnight extremes, and higher-timeframe structure.',
+      orbEx: { up_first: 'High first', down_first: 'Low first' },
+      gapQ: 'When RTH opens with a gap, does it fill intraday?',
+      gapUp: 'Gap Up', gapDn: 'Gap Down',
+      gapSeg: ['Filled', 'Unfilled'],
+      gapHow: 'Prior session close acts as a frequent magnet on reversal days; always define risk if momentum extends away from the gap.',
+      gapEx: { up_filled: 'Gap up · filled', up_unfilled: 'Gap up · unfilled', down_filled: 'Gap down · filled', down_unfilled: 'Gap down · unfilled' },
+      onQ: 'Does NY break overnight high or low first?',
+      onHero: 'break the overnight high (18:00–09:30 NY) first.',
+      onSeg: ['High first', 'Low first', 'Stayed inside'],
+      onHow: 'Mark overnight high & low before 09:30 NY — very few sessions remain completely inside the overnight range.',
+      onEx: { high_first: 'ON high first', low_first: 'ON low first', inside: 'Inside range' },
+      cbQ: 'How far does price travel from 00:00 NY Open? (±R1/±R2/±R3)',
+      cbKpi: ['Touch R1', 'Touch R2', 'Touch R3'],
+      cbTod: 'Level just touched. At what hour? (NY)',
+      cbModes: { r1_first: 'R1 first', r2_first: 'R2 first' },
+      cbEx: { r1_ny: 'R1 at 09:30–11:00', r1_early: 'Early R1', r2_hold: 'R2 hold', r2_rev: 'R2 revert to Open' },
+      cbCards: ['Max excursion from Open', 'R2 continuation vs Open', 'After first R1 touch', 'After first R2 touch', 'R2 decay by wait time', 'Still untouched by'],
+      cbClock: 'Clock of the day (median · 1h NY)',
+      cbPreNy: 'Before NY open (09:30)',
+      cbDisc: 'Descriptive stats from real OHLCV (excludes fees/slippage/position sizing). CB MOR uses 1h bars (2y) with 1R = rolling 20-day median of 0.5×(High−Low); later hours reflect less remaining session time.',
+    },
+  };
+  const _t = () => I18N[SS.lang] || I18N.vi;
+  const _fp = (n, dec = 1) => Number.isFinite(Number(n)) ? `${Number(n).toFixed(dec)}%` : '—';
+  const _fx = (n, unitless) => {
+    const v = Number(n);
+    if (!Number.isFinite(v)) return '—';
+    if (unitless) return v === 0 ? 'Open' : `${v > 0 ? '+' : ''}${v.toFixed(1)}R`;
+    return Math.abs(v) >= 1000 ? v.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : (Math.abs(v) >= 10 ? v.toFixed(2) : v.toFixed(4));
+  };
+
+  function _stackHtml(segs, legend) {
+    const bar = segs.map((s) => `<div class="ss-seg ${s.cls}" style="width:${Math.max(0, Number(s.pct) || 0)}%"></div>`).join('');
+    const col = { p1: '#3b82f6', p2: '#64748b', p3: '#cbd5e1', p4: '#0f172a' };
+    const leg = legend.map((l) => `<span><i style="background:${col[l.cls] || '#3b82f6'}"></i>${_ffEsc(l.lbl)}: <b>${_fp(l.pct)}</b>${l.n !== undefined ? ` (${l.n})` : ''}</span>`).join('');
+    return `<div class="ss-stack">${bar}</div><div class="ss-legend">${leg}</div>`;
+  }
+
+  function _pbarHtml(lbl, pct, cls = '', extra = '') {
+    const p = Math.max(0, Math.min(100, Number(pct) || 0));
+    return `<div class="ss-pbar"><div class="ss-pbar-hdr"><span>${_ffEsc(lbl)}</span><span><b>${_fp(p)}</b>${extra ? ` ${extra}` : ''}</span></div><div class="ss-pbar-track"><div class="ss-pbar-fill ${cls}" style="width:${p}%"></div></div></div>`;
+  }
+
+  function _renderSvgExample(ex, tabKey) {
+    const t = _t();
+    const grp = SS.data && SS.data[tabKey] && SS.data[tabKey].examples;
+    const labels = tabKey === 'ib' ? t.ibEx : tabKey === 'orb' ? t.orbEx : tabKey === 'gap' ? t.gapEx : tabKey === 'overnight' ? t.onEx : t.cbEx;
+    const keys = Object.keys(labels);
+    if (!keys.includes(SS.exKeyByTab[tabKey])) SS.exKeyByTab[tabKey] = keys[0];
+    const btns = keys.map((k) => {
+      const dis = !(grp && grp[k]);
+      return `<button type="button" class="ss-sbtn ${SS.exKeyByTab[tabKey] === k ? 'active' : ''}" data-ssex="${k}" ${dis ? 'style="opacity:.45"' : ''}>${_ffEsc(labels[k])}</button>`;
+    }).join('');
+    const curEx = grp && grp[SS.exKeyByTab[tabKey]];
+    let body = `<div class="ss-empty">${_ffEsc(t.noEx)}</div>`;
+    if (curEx && Array.isArray(curEx.bars) && curEx.bars.length) {
+      const W = 760, H = 310, pL = 16, pR = 72, pT = 18, pB = 26;
+      const cw = W - pL - pR, ch = H - pT - pB;
+      const bars = curEx.bars;
+      let yLo = Infinity, yHi = -Infinity;
+      bars.forEach((b) => { if (b[3] < yLo) yLo = b[3]; if (b[2] > yHi) yHi = b[2]; });
+      (curEx.levels || []).forEach((lv) => { if (lv.price < yLo) yLo = lv.price; if (lv.price > yHi) yHi = lv.price; });
+      if (curEx.zone) { if (curEx.zone.lo < yLo) yLo = curEx.zone.lo; if (curEx.zone.hi > yHi) yHi = curEx.zone.hi; }
+      if (!(yHi > yLo)) { yLo -= 1; yHi += 1; }
+      const pad = (yHi - yLo) * 0.10;
+      yLo -= pad; yHi += pad;
+      const yOf = (p) => pT + (1 - (p - yLo) / (yHi - yLo)) * ch;
+      const stepX = cw / Math.max(1, bars.length);
+      const xOf = (i) => pL + i * stepX + stepX * 0.5;
+      const bw = Math.max(2, Math.min(10, stepX * 0.66));
+
+      let gSvg = '';
+      for (let gi = 0; gi <= 4; gi++) {
+        const pv = yLo + ((yHi - yLo) * gi) / 4;
+        const gy = yOf(pv);
+        gSvg += `<line x1="${pL}" y1="${gy.toFixed(1)}" x2="${W - pR}" y2="${gy.toFixed(1)}" stroke="#1e293b" stroke-width="1"/>`;
+        gSvg += `<text x="${W - pR + 6}" y="${(gy + 3.5).toFixed(1)}" fill="#94a3b8" font-size="9.5" font-family="JetBrains Mono,monospace">${_ffEsc(_fx(pv, curEx.unitless))}</text>`;
+      }
+      let zSvg = '';
+      if (curEx.zone) {
+        const z = curEx.zone;
+        const zx0 = Math.max(pL, xOf(Math.max(0, z.from)) - stepX * 0.5);
+        const zx1 = Math.min(W - pR, xOf(Math.min(bars.length - 1, z.to)) + stepX * 0.5);
+        const zy0 = yOf(z.hi), zy1 = yOf(z.lo);
+        zSvg = `<rect x="${zx0.toFixed(1)}" y="${zy0.toFixed(1)}" width="${Math.max(2, zx1 - zx0).toFixed(1)}" height="${Math.max(2, zy1 - zy0).toFixed(1)}" fill="#ffffff" fill-opacity="0.07"/>`;
+      }
+      const lvSvg = (curEx.levels || []).map((lv) => {
+        const ly = yOf(lv.price);
+        const lTxt = curEx.unitless ? `${lv.key}` : `${lv.key} ${_fx(lv.price, false)}`;
+        return `<line x1="${pL}" y1="${ly.toFixed(1)}" x2="${W - pR}" y2="${ly.toFixed(1)}" stroke="#60a5fa" stroke-opacity="0.6" stroke-width="1" stroke-dasharray="4 4"/>` +
+               `<text x="${W - pR - 6}" y="${(ly - 4).toFixed(1)}" text-anchor="end" fill="#93c5fd" stroke="#0b1120" stroke-width="3" paint-order="stroke" font-size="9" font-weight="600" font-family="JetBrains Mono,monospace">${_ffEsc(lTxt)}</text>`;
+      }).join('');
+      const bSvg = bars.map((b, i) => {
+        const x = xOf(i), yo = yOf(b[1]), yh = yOf(b[2]), yl = yOf(b[3]), yc = yOf(b[4]);
+        const up = b[4] >= b[1];
+        const col = up ? '#60a5fa' : '#6b7280';
+        const top = Math.min(yo, yc), bh = Math.max(1.2, Math.abs(yc - yo));
+        return `<line x1="${x.toFixed(1)}" y1="${yh.toFixed(1)}" x2="${x.toFixed(1)}" y2="${yl.toFixed(1)}" stroke="${col}" stroke-width="1"/><rect x="${(x - bw / 2).toFixed(1)}" y="${top.toFixed(1)}" width="${bw.toFixed(1)}" height="${bh.toFixed(1)}" fill="${col}" rx="0.6"/>`;
+      }).join('');
+      const mSvg = (curEx.marks || []).map((mk) => {
+        const mx = xOf(Math.max(0, Math.min(bars.length - 1, mk.idx || 0)));
+        const my = yOf(mk.price);
+        const ly = mk.above ? Math.max(pT + 10, my - 10) : Math.min(H - pB - 4, my + 14);
+        const mLbl = mk.time ? `${mk.key} · ${mk.time}` : mk.key;
+        return `<circle cx="${mx.toFixed(1)}" cy="${my.toFixed(1)}" r="4" fill="#f8fafc" stroke="#1d4ed8" stroke-width="1.5"/>` +
+               `<text x="${mx.toFixed(1)}" y="${ly.toFixed(1)}" text-anchor="middle" fill="#facc15" stroke="#0b1120" stroke-width="3" paint-order="stroke" font-size="9" font-weight="700" font-family="JetBrains Mono,monospace">${_ffEsc(mLbl)}</text>`;
+      }).join('');
+      const tStep = Math.max(1, Math.floor(bars.length / 7));
+      let xLbl = '';
+      for (let i = 0; i < bars.length; i += tStep) {
+        xLbl += `<text x="${xOf(i).toFixed(1)}" y="${H - 8}" text-anchor="middle" fill="#94a3b8" font-size="9.5" font-family="JetBrains Mono,monospace">${_ffEsc(bars[i][0])}</text>`;
+      }
+      body = `<svg class="ss-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="Session example chart">${gSvg}${zSvg}${lvSvg}${bSvg}${mSvg}${xLbl}</svg>`;
+    }
+    const metaTxt = curEx ? `${curEx.date || ''} · ${curEx.interval || ''} · ${curEx.unitless ? 'R-units' : `range ${_fx(curEx.range, false)}`}` : '';
+    return `<div class="ss-chart-wrap"><div class="ss-chart-hdr"><div><div class="ss-chart-title">${_ffEsc(t.realSess)}</div><div class="ss-chart-meta">${_ffEsc(metaTxt)}</div></div><div class="ss-subtabs">${btns}</div></div>${body}</div>`;
+  }
+
+  function _streakHtml(lbl, items) {
+    if (!Array.isArray(items) || !items.length) return '';
+    return `<div class="ss-streak-row"><span class="ss-streak-lbl">${_ffEsc(lbl)}:</span>${items.map((x) => `<span class="ss-pill-day ${x.hit ? 'hit' : ''}" title="${_ffEsc(x.iso || '')}">${_ffEsc(x.date)}</span>`).join('')}</div>`;
+  }
+
+  function _renderRanges() {
+    const rEl = document.getElementById('ssRanges');
+    if (!rEl) return;
+    if (!SS.data || SS.tab === 'cbmor') {
+      rEl.innerHTML = `<span class="ss-rbtn active" style="cursor:default">60m · 2Y (${SS.data && SS.data.cbmor ? SS.data.cbmor.sessions : '—'}d)</span>`;
+      return;
+    }
+    const t = _t();
+    const blk = SS.data[SS.tab];
+    const rks = blk && blk.ranges ? Object.keys(blk.ranges) : [];
+    if (!rks.length) { rEl.innerHTML = ''; return; }
+    if (!rks.includes(SS.rangeByTab[SS.tab])) SS.rangeByTab[SS.tab] = rks[rks.length - 1];
+    rEl.innerHTML = rks.map((k) => `<button type="button" class="ss-rbtn ${SS.rangeByTab[SS.tab] === k ? 'active' : ''}" data-ssrange="${k}">${_ffEsc(t.rLbl[k] || k.toUpperCase())}</button>`).join('');
+  }
+
+  function _render() {
+    const body = document.getElementById('ssBody');
+    const sub = document.getElementById('ssSub');
+    const badge = document.getElementById('ssSymBadge');
+    if (!body) return;
+    const t = _t();
+    if (badge) badge.textContent = SS.sym || SC.sym || 'NQ';
+    document.getElementById('ssLangVi')?.classList.toggle('active', SS.lang === 'vi');
+    document.getElementById('ssLangEn')?.classList.toggle('active', SS.lang === 'en');
+    document.querySelectorAll('[data-sstab]').forEach((b) => b.classList.toggle('active', b.dataset.sstab === SS.tab));
+    _renderRanges();
+    if (SS.loading) {
+      if (sub) sub.textContent = t.subLoading(SS.sym || SC.sym || 'NQ');
+      body.className = 'ss-empty';
+      body.textContent = t.subLoading(SS.sym || SC.sym || 'NQ');
+      return;
+    }
+    if (!SS.data) {
+      body.className = 'ss-empty';
+      body.textContent = SS.lang === 'vi' ? 'Không có dữ liệu Session Stats — bấm ↻ REFRESH.' : 'No Session Stats data — click ↻ REFRESH.';
+      return;
+    }
+    if (sub) sub.textContent = t.subOk(SS.data);
+    body.className = '';
+    const d = SS.data;
+
+    if (SS.tab === 'ib') {
+      const rk = SS.rangeByTab.ib;
+      const r = (d.ib.ranges && (d.ib.ranges[rk] || d.ib.ranges.all)) || {};
+      const cmp = (d.ib.comparison && d.ib.comparison[SS.compKey]) || { n: 0, a_pct: 0, b_pct: 0 };
+      const cMeta = t.ibCond[SS.compKey] || t.ibCond.ib_close_upper;
+      const ins = d.ib.insights || {};
+      body.innerHTML =
+        `<div class="ss-top-grid">
+          <div class="ss-card">
+            <h3 class="ss-q">${_ffEsc(t.ibQ)}</h3>
+            <div class="ss-hero-row"><span class="ss-kpi-big">${_fp(r.one_side_pct)}</span><span class="ss-kpi-sub">${_ffEsc(t.ibHero)}</span></div>
+            ${_stackHtml([{ cls: 'p1', pct: r.one_side_pct }, { cls: 'p2', pct: r.both_sides_pct }, { cls: 'p3', pct: r.neither_pct }], [
+              { cls: 'p1', lbl: t.ibSeg[0], pct: r.one_side_pct, n: `${r.one_side_n || 0}/${r.sessions || 0}` },
+              { cls: 'p2', lbl: t.ibSeg[1], pct: r.both_sides_pct, n: `${r.both_sides_n || 0}/${r.sessions || 0}` },
+              { cls: 'p3', lbl: t.ibSeg[2], pct: r.neither_pct, n: `${r.neither_n || 0}/${r.sessions || 0}` },
+            ])}
+          </div>
+          <div class="ss-card">
+            <div class="ss-note-hdr">${_ffEsc(t.howTo)}</div>
+            <p class="ss-note-txt">${_ffEsc(t.ibHow)}</p>
+            <div class="ss-meta-tiny">${r.sessions || 0} sessions · ${r.from || ''} → ${r.to || ''} (${d.ib.resolution || '5m'})</div>
+          </div>
+        </div>` +
+        _renderSvgExample(d.ib, 'ib') +
+        _streakHtml(t.last5, d.ib.last5) +
+        `<div class="ss-card">
+          <div class="ss-q" style="font-size:13.5px;margin-bottom:10px">${_ffEsc(t.ibWhat)}</div>
+          <div class="ss-comp-grid">
+            <div class="ss-comp-btns">${Object.keys(t.ibCond).map((k) => `<button type="button" class="ss-cbtn ${SS.compKey === k ? 'active' : ''}" data-sscomp="${k}">${_ffEsc(t.ibCond[k][0])}</button>`).join('')}</div>
+            <div class="ss-comp-out">
+              <div class="ss-comp-stat"><div class="v">${_fp(cmp.a_pct)}</div><div class="l">${_ffEsc(cMeta[1])} (n=${cmp.n || 0})</div></div>
+              <div class="ss-comp-stat"><div class="v">${_fp(cmp.b_pct)}</div><div class="l">${_ffEsc(cMeta[2])}</div></div>
+            </div>
+          </div>
+        </div>
+        <div class="ss-cards-3">
+          <div class="ss-card"><div class="ss-mini-title">${_ffEsc(t.ibIns[0])}</div><div class="ss-mini-body">Narrow ≥1× ext: <b>${_fp(ins.narrow_ext_pct)}</b> (n=${ins.narrow_n || 0}) · Wide: <b>${_fp(ins.wide_ext_pct)}</b> (n=${ins.wide_n || 0})</div></div>
+          <div class="ss-card"><div class="ss-mini-title">${_ffEsc(t.ibIns[1])}</div><div class="ss-mini-body">Retest IB: <b>${_fp(ins.morning_retest_pct)}</b> (n=${ins.morning_retest_n || 0})</div></div>
+          <div class="ss-card"><div class="ss-mini-title">${_ffEsc(t.ibIns[2])}</div><div class="ss-mini-body">Bias match: <b>${_fp(ins.range13_match_pct)}</b> (n=${ins.range13_n || 0})</div></div>
+        </div>`;
+    } else if (SS.tab === 'orb') {
+      const r = (d.orb.ranges && (d.orb.ranges[SS.rangeByTab.orb] || d.orb.ranges.all)) || {};
+      body.innerHTML =
+        `<div class="ss-top-grid">
+          <div class="ss-card">
+            <h3 class="ss-q">${_ffEsc(t.orbQ)}</h3>
+            <div class="ss-hero-row"><span class="ss-kpi-big">${_fp(r.up_first_pct)}</span><span class="ss-kpi-sub">${_ffEsc(t.orbHero)}</span></div>
+            ${_stackHtml([{ cls: 'p1', pct: r.up_first_pct }, { cls: 'p2', pct: r.down_first_pct }, { cls: 'p3', pct: r.neither_pct }], [
+              { cls: 'p1', lbl: t.orbSeg[0], pct: r.up_first_pct, n: `${r.up_first_n || 0}/${r.sessions || 0}` },
+              { cls: 'p2', lbl: t.orbSeg[1], pct: r.down_first_pct, n: `${r.down_first_n || 0}/${r.sessions || 0}` },
+              { cls: 'p3', lbl: t.orbSeg[2], pct: r.neither_pct, n: `${r.neither_n || 0}/${r.sessions || 0}` },
+            ])}
+          </div>
+          <div class="ss-card"><div class="ss-note-hdr">${_ffEsc(t.howTo)}</div><p class="ss-note-txt">${_ffEsc(t.orbHow)}</p><div class="ss-meta-tiny">${r.sessions || 0} sessions · ${r.from || ''} → ${r.to || ''} (${d.orb.resolution || '5m'})</div></div>
+        </div>` + _renderSvgExample(d.orb, 'orb') + _streakHtml(t.last5, d.orb.last5);
+    } else if (SS.tab === 'gap') {
+      const r = (d.gap.ranges && (d.gap.ranges[SS.rangeByTab.gap] || d.gap.ranges.all)) || {};
+      const up = r.up || {}, dn = r.down || {};
+      body.innerHTML =
+        `<div class="ss-top-grid">
+          <div class="ss-card">
+            <h3 class="ss-q">${_ffEsc(t.gapQ)}</h3>
+            <div class="ss-hero-row"><span class="ss-kpi-big">${_fp(up.filled_pct)}</span><span class="ss-kpi-sub">${_ffEsc(t.gapUp)} (${up.n || 0}) · ${_ffEsc(t.gapDn)}: <b>${_fp(dn.filled_pct)}</b> (${dn.n || 0})</span></div>
+            <div class="ss-mini-title" style="margin-top:4px">${_ffEsc(t.gapUp)} (${_fp(up.freq_pct)} sessions)</div>
+            ${_stackHtml([{ cls: 'p1', pct: up.filled_pct }, { cls: 'p2', pct: up.unfilled_pct }], [
+              { cls: 'p1', lbl: t.gapSeg[0], pct: up.filled_pct, n: `${up.filled_n || 0}/${up.n || 0}` },
+              { cls: 'p2', lbl: t.gapSeg[1], pct: up.unfilled_pct, n: `${up.unfilled_n || 0}/${up.n || 0}` },
+            ])}
+            <div class="ss-mini-title" style="margin-top:10px">${_ffEsc(t.gapDn)} (${_fp(dn.freq_pct)} sessions)</div>
+            ${_stackHtml([{ cls: 'p1', pct: dn.filled_pct }, { cls: 'p2', pct: dn.unfilled_pct }], [
+              { cls: 'p1', lbl: t.gapSeg[0], pct: dn.filled_pct, n: `${dn.filled_n || 0}/${dn.n || 0}` },
+              { cls: 'p2', lbl: t.gapSeg[1], pct: dn.unfilled_pct, n: `${dn.unfilled_n || 0}/${dn.n || 0}` },
+            ])}
+          </div>
+          <div class="ss-card"><div class="ss-note-hdr">${_ffEsc(t.howTo)}</div><p class="ss-note-txt">${_ffEsc(t.gapHow)}</p><div class="ss-meta-tiny">${r.sessions || 0} sessions · ${r.from || ''} → ${r.to || ''} (${d.gap.resolution || '1d'})</div></div>
+        </div>` + _renderSvgExample(d.gap, 'gap') + _streakHtml(t.last5GapUp, d.gap.last5_up) + _streakHtml(t.last5GapDn, d.gap.last5_down);
+    } else if (SS.tab === 'overnight') {
+      const r = (d.overnight.ranges && (d.overnight.ranges[SS.rangeByTab.overnight] || d.overnight.ranges.all)) || {};
+      body.innerHTML =
+        `<div class="ss-top-grid">
+          <div class="ss-card">
+            <h3 class="ss-q">${_ffEsc(t.onQ)}</h3>
+            <div class="ss-hero-row"><span class="ss-kpi-big">${_fp(r.high_first_pct)}</span><span class="ss-kpi-sub">${_ffEsc(t.onHero)}</span></div>
+            ${_stackHtml([{ cls: 'p1', pct: r.high_first_pct }, { cls: 'p2', pct: r.low_first_pct }, { cls: 'p3', pct: r.inside_pct }], [
+              { cls: 'p1', lbl: t.onSeg[0], pct: r.high_first_pct, n: `${r.high_first_n || 0}/${r.sessions || 0}` },
+              { cls: 'p2', lbl: t.onSeg[1], pct: r.low_first_pct, n: `${r.low_first_n || 0}/${r.sessions || 0}` },
+              { cls: 'p3', lbl: t.onSeg[2], pct: r.inside_pct, n: `${r.inside_n || 0}/${r.sessions || 0}` },
+            ])}
+          </div>
+          <div class="ss-card"><div class="ss-note-hdr">${_ffEsc(t.howTo)}</div><p class="ss-note-txt">${_ffEsc(t.onHow)}</p><div class="ss-meta-tiny">${r.sessions || 0} sessions · ${r.from || ''} → ${r.to || ''} (${d.overnight.resolution || '60m'})</div></div>
+        </div>` + _renderSvgExample(d.overnight, 'overnight') + _streakHtml(t.last5, d.overnight.last5);
+    } else if (SS.tab === 'cbmor') {
+      const cb = d.cbmor || {}, hero = cb.hero || {}, cards = cb.cards || {}, clk = cb.clock || {}, pre = cb.pre_ny || {};
+      const wins = (cb.by_hour && cb.by_hour[SS.cbMode]) || [];
+      if (SS.cbWinIdx >= wins.length) SS.cbWinIdx = 0;
+      const curW = wins[SS.cbWinIdx] || {};
+      const todBars = SS.cbMode === 'r1_first'
+        ? _pbarHtml(SS.lang === 'vi' ? 'Close cùng phía R1' : 'Close same side', curW.close_same_pct) +
+          _pbarHtml(SS.lang === 'vi' ? 'Chạm R1 ngược chiều' : 'Opposite R1 touch', curW.opp_r1_pct, 'alt')
+        : _pbarHtml(SS.lang === 'vi' ? 'Close vượt R2' : 'Close beyond R2', curW.close_beyond_pct) +
+          _pbarHtml(SS.lang === 'vi' ? 'Hồi về R1' : 'Pullback to R1', curW.pull_r1_pct, 'alt') +
+          _pbarHtml(SS.lang === 'vi' ? 'Về Open' : 'Back to Open', curW.to_open_pct, 'warn') +
+          _pbarHtml(SS.lang === 'vi' ? 'Đi tới R3' : 'Reach R3', curW.to_r3_pct);
+      const me = cards.max_excursion || {}, rvo = cards.r2_vs_open || {}, ar1 = cards.after_r1 || {}, ar2 = cards.after_r2 || {}, wd = cards.wait_decay || {}, ut = cards.untouched_by || {};
+      body.innerHTML =
+        `<div class="ss-card" style="margin-bottom:12px">
+          <h3 class="ss-q">${_ffEsc(t.cbQ)}</h3>
+          <div class="ss-cb-heroes">
+            <div class="ss-cb-hero"><div class="lbl">${_ffEsc(t.cbKpi[0])}</div><div class="val">${_fp(hero.r1_pct)}</div></div>
+            <div class="ss-cb-hero"><div class="lbl">${_ffEsc(t.cbKpi[1])}</div><div class="val">${_fp(hero.r2_pct)}</div></div>
+            <div class="ss-cb-hero"><div class="lbl">${_ffEsc(t.cbKpi[2])}</div><div class="val">${_fp(hero.r3_pct)}</div></div>
+          </div>
+          <div class="ss-meta-tiny">${cb.sessions || 0} sessions · ${cb.from || ''} → ${cb.to || ''} · ${_ffEsc(cb.r_formula || '')}</div>
+        </div>
+        <div class="ss-card" style="margin-bottom:12px">
+          <div class="ss-chart-hdr" style="margin-bottom:10px">
+            <div class="ss-q" style="font-size:13.5px;margin:0">${_ffEsc(t.cbTod)}</div>
+            <div class="ss-subtabs">
+              <button type="button" class="ss-rbtn ${SS.cbMode === 'r1_first' ? 'active' : ''}" data-cbmode="r1_first">${_ffEsc(t.cbModes.r1_first)}</button>
+              <button type="button" class="ss-rbtn ${SS.cbMode === 'r2_first' ? 'active' : ''}" data-cbmode="r2_first">${_ffEsc(t.cbModes.r2_first)}</button>
+            </div>
+          </div>
+          <div class="ss-subtabs" style="margin-bottom:10px">${wins.map((w, i) => `<button type="button" class="ss-sbtn ${i === SS.cbWinIdx ? 'active' : ''}" data-cbwin="${i}">${_ffEsc(w.label || w.win)} (n=${w.n || 0})</button>`).join('')}</div>
+          ${todBars}
+        </div>` +
+        _renderSvgExample(cb, 'cbmor') +
+        `<div class="ss-cards-2">
+          <div class="ss-card"><div class="ss-mini-title">${_ffEsc(t.cbCards[0])}</div>${_stackHtml([{cls:'p3',pct:me.under_r1_pct},{cls:'p2',pct:me.r1_r2_pct},{cls:'p1',pct:me.r2_r3_pct},{cls:'p4',pct:me.over_r3_pct}],[{cls:'p3',lbl:'<R1',pct:me.under_r1_pct},{cls:'p2',lbl:'R1–R2',pct:me.r1_r2_pct},{cls:'p1',lbl:'R2–R3',pct:me.r2_r3_pct},{cls:'p4',lbl:'>R3',pct:me.over_r3_pct}])}</div>
+          <div class="ss-card"><div class="ss-mini-title">${_ffEsc(t.cbCards[1])}</div>${_stackHtml([{cls:'p1',pct:rvo.r2_first_pct},{cls:'p2',pct:rvo.open_first_pct},{cls:'p3',pct:rvo.neither_pct}],[{cls:'p1',lbl:'R2 first',pct:rvo.r2_first_pct},{cls:'p2',lbl:'Open first',pct:rvo.open_first_pct},{cls:'p3',lbl:'Neither',pct:rvo.neither_pct}])}</div>
+          <div class="ss-card"><div class="ss-mini-title">${_ffEsc(t.cbCards[2])} (n=${ar1.n || 0})</div>${_pbarHtml('Close same side', ar1.close_same_pct)}${_pbarHtml('Reach R2', ar1.to_r2_pct)}${_pbarHtml('Back to Open', ar1.to_open_pct, 'alt')}${_pbarHtml('Opposite R1', ar1.opp_r1_pct, 'warn')}</div>
+          <div class="ss-card"><div class="ss-mini-title">${_ffEsc(t.cbCards[3])} (n=${ar2.n || 0})</div>${_pbarHtml('Pullback to R1', ar2.pull_r1_pct, 'alt')}${_pbarHtml('Back to Open', ar2.to_open_pct, 'warn')}${_pbarHtml('Reach R3', ar2.to_r3_pct)}${_pbarHtml('Close beyond R2', ar2.close_beyond_pct)}</div>
+          <div class="ss-card"><div class="ss-mini-title">${_ffEsc(t.cbCards[4])}</div>${_pbarHtml('60 min', wd.m60_pct)}${_pbarHtml('2 hours', wd.h2_pct, 'alt')}${_pbarHtml('4 hours', wd.h4_pct, 'warn')}</div>
+          <div class="ss-card"><div class="ss-mini-title">${_ffEsc(t.cbCards[5])}</div>${_pbarHtml('09:30 NY', ut.t0930_pct)}${_pbarHtml('11:00 NY', ut.t1100_pct, 'alt')}${_pbarHtml('13:00 NY', ut.t1300_pct, 'warn')}</div>
+        </div>
+        <div class="ss-card" style="margin-bottom:12px">
+          <div class="ss-note-hdr">${_ffEsc(t.cbClock)}</div>
+          <div class="ss-cb-heroes" style="margin-bottom:0">
+            <div class="ss-cb-hero"><div class="lbl">R1 median</div><div class="val" style="font-size:22px">${_ffEsc(clk.r1_med || '—')}</div><div class="ss-meta-tiny">IQR: ${_ffEsc(clk.r1_iqr || '—')}</div></div>
+            <div class="ss-cb-hero"><div class="lbl">R2 median</div><div class="val" style="font-size:22px">${_ffEsc(clk.r2_med || '—')}</div><div class="ss-meta-tiny">IQR: ${_ffEsc(clk.r2_iqr || '—')}</div></div>
+            <div class="ss-cb-hero"><div class="lbl">R1 → R2</div><div class="val" style="font-size:22px">${clk.r1_to_r2_med_min || 0}m</div><div class="ss-meta-tiny">Median same direction</div></div>
+          </div>
+        </div>
+        <div class="ss-cards-3">
+          <div class="ss-card"><div class="ss-mini-title">${SS.lang === 'vi' ? 'R1 trước 09:30' : 'R1 pre-09:30'} (n=${pre.r1_pre_n || 0})</div><div class="ss-mini-body">${SS.lang === 'vi' ? 'Về Open trước' : 'Open first'}: <b>${_fp(pre.r1_pre_open_first_pct)}</b> · ${SS.lang === 'vi' ? 'R2 trước' : 'R2 first'}: <b>${_fp(pre.r1_pre_r2_first_pct)}</b> · ${SS.lang === 'vi' ? 'Close cùng phía' : 'Close same'}: <b>${_fp(pre.r1_pre_close_same_pct)}</b></div></div>
+          <div class="ss-card"><div class="ss-mini-title">${SS.lang === 'vi' ? 'Quay về Open trước 09:30' : 'Re-open pre-09:30'} (n=${pre.reopen_pre_n || 0})</div><div class="ss-mini-body">${SS.lang === 'vi' ? 'Close cùng phía' : 'Close same'}: <b>${_fp(pre.reopen_pre_close_same_pct)}</b> · ${SS.lang === 'vi' ? 'R1 ngược chiều' : 'Opposite R1'}: <b>${_fp(pre.reopen_pre_opp_r1_pct)}</b></div></div>
+          <div class="ss-card"><div class="ss-mini-title">${SS.lang === 'vi' ? 'HOD / LOD sau 11:00' : 'HOD / LOD after 11:00'}</div><div class="ss-mini-body">HOD: <b>${_fp(pre.hod_after11_pct)}</b> (${SS.lang === 'vi' ? 'trước 09:30' : 'pre'} ${_fp(pre.hod_pre_pct)}) · LOD: <b>${_fp(pre.lod_after11_pct)}</b> (${SS.lang === 'vi' ? 'trước 09:30' : 'pre'} ${_fp(pre.lod_pre_pct)})</div></div>
+        </div>
+        <div class="ss-disclaimer">${_ffEsc(t.cbDisc)}</div>`;
+    }
+
+    // Wire dynamic buttons inside #ssBody and #ssRanges
+    document.querySelectorAll('[data-ssrange]').forEach((b) => b.addEventListener('click', () => { SS.rangeByTab[SS.tab] = b.dataset.ssrange; _render(); }));
+    body.querySelectorAll('[data-ssex]').forEach((b) => b.addEventListener('click', () => { SS.exKeyByTab[SS.tab] = b.dataset.ssex; _render(); }));
+    body.querySelectorAll('[data-sscomp]').forEach((b) => b.addEventListener('click', () => { SS.compKey = b.dataset.sscomp; _render(); }));
+    body.querySelectorAll('[data-cbmode]').forEach((b) => b.addEventListener('click', () => { SS.cbMode = b.dataset.cbmode; SS.cbWinIdx = 0; _render(); }));
+    body.querySelectorAll('[data-cbwin]').forEach((b) => b.addEventListener('click', () => { SS.cbWinIdx = Number(b.dataset.cbwin) || 0; _render(); }));
+  }
+
+  async function loadSessionStats(sym, force = false) {
+    const symU = String(sym || SC.sym || 'NQ').toUpperCase().replace(/\//g, '').trim();
+    if (!symU) return;
+    if (!force && SS.sym === symU && SS.data) { _render(); return; }
+    const seq = ++SS.seq;
+    SS.opened = true;
+    SS.sym = symU;
+    SS.loading = true;
+    _render();
+    try {
+      const r = await fetch(`/api/session_stats?symbol=${encodeURIComponent(symU)}`);
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      const j = await r.json();
+      if (seq !== SS.seq || symU !== SS.sym) return;
+      SS.data = j;
+      SS.loading = false;
+      _render();
+    } catch (e) {
+      if (seq !== SS.seq) return;
+      SS.loading = false;
+      SS.data = null;
+      const body = document.getElementById('ssBody');
+      if (body) { body.className = 'ss-empty'; body.textContent = `Session Stats error (${symU}): ${e.message || e}`; }
+    }
+  }
+
+  window.__ssOnSymChanged = (symNew) => { if (SS.opened) loadSessionStats(symNew, true); else if (document.getElementById('ssSymBadge')) document.getElementById('ssSymBadge').textContent = symNew; };
+  document.querySelectorAll('[data-sstab]').forEach((b) => b.addEventListener('click', () => {
+    SS.tab = b.dataset.sstab;
+    if (!SS.data && !SS.loading) loadSessionStats(SC.sym || 'NQ');
+    else _render();
+  }));
+  document.getElementById('ssLangVi')?.addEventListener('click', () => { SS.lang = 'vi'; _render(); });
+  document.getElementById('ssLangEn')?.addEventListener('click', () => { SS.lang = 'en'; _render(); });
+  document.getElementById('ssRefreshBtn')?.addEventListener('click', () => loadSessionStats(SC.sym || 'NQ', true));
+  document.querySelector('a[href="#sessionStats"]')?.addEventListener('click', () => { if (!SS.data && !SS.loading) setTimeout(() => loadSessionStats(SC.sym || 'NQ'), 60); });
+  const secEl = document.getElementById('sessionStats');
+  if (secEl && 'IntersectionObserver' in window) {
+    const ssIo = new IntersectionObserver((entries) => {
+      if (entries.some((e) => e.isIntersecting) && !SS.opened && !SS.loading) {
+        loadSessionStats(SC.sym || 'NQ');
+        ssIo.disconnect();
+      }
+    }, { rootMargin: '120px 0px' });
+    ssIo.observe(secEl);
+  }
 })();
 </script>
 </body>

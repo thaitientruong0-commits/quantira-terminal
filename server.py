@@ -43,6 +43,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+
+try:
+    import session_stats as _ss_mod
+except Exception:
+    _ss_mod = None
 from http import cookies
 from zoneinfo import ZoneInfo
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -134,6 +139,8 @@ def _cloud_trim_mem() -> None:
             if len(_d) > _cap:
                 for _ok in sorted(_d, key=lambda k: (_d[k][0] if isinstance(_d[k], tuple) else 0.0))[:-_cap]:
                     _d.pop(_ok, None)
+        if _ss_mod is not None:
+            _ss_mod.trim_session_stats_cache(3)
         if len(DUKA_HOUR_CACHE) > 2:
             tot_dk = sum(len(v[1]) for v in DUKA_HOUR_CACHE.values())
             if tot_dk > 55000:
@@ -14290,6 +14297,22 @@ class H(BaseHTTPRequestHandler):
             try:
                 out_hm = fetch_orderbook_heatmap(sym, mode)
                 return self._send(200, json.dumps(out_hm, separators=(",", ":")).encode("utf-8"))
+            except Exception as e:
+                return self._send(500, json.dumps({"error": str(e)}).encode("utf-8"))
+            finally:
+                _HEAVY_REQ_SEM.release()
+
+        if u.path == "/api/session_stats":
+            sym = _clean_symbol((q.get("symbol") or ["NQ"])[0])
+            if not sym:
+                return self._send(400, b'{"error":"Invalid symbol"}')
+            if _ss_mod is None:
+                return self._send(503, b'{"error":"session_stats module unavailable"}')
+            if not _HEAVY_REQ_SEM.acquire(timeout=12.0 if IS_CLOUD else 20.0):
+                return self._send(503, b'{"error":"Server busy, retry"}')
+            try:
+                out_ss = _ss_mod.compute_session_stats(sym, is_cloud=IS_CLOUD)
+                return self._send(200, json.dumps(out_ss, separators=(",", ":")).encode("utf-8"))
             except Exception as e:
                 return self._send(500, json.dumps({"error": str(e)}).encode("utf-8"))
             finally:

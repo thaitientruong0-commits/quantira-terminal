@@ -229,7 +229,11 @@ YAHOO_CRUMB_FAIL_UNTIL = 0.0
 RADAR_CACHE: dict[str, dict] = {}
 RADAR_STARTED = False
 WS_HUB_STARTED = False
-WS_STATUS: dict[str, object] = {"binance": False, "tradfi": False, "biquote": False, "deribit": False, "hyperliquid": False, "ctrader": False, "capital": False, "binance_last": 0.0, "tradfi_last": 0.0, "biquote_last": 0.0, "deribit_last": 0.0, "hyperliquid_last": 0.0, "ctrader_last": 0.0, "capital_last": 0.0, "spot_feeder_last": 0.0}
+WS_STATUS: dict[str, object] = {"binance": False, "bybit": False, "okx": False, "coinbase": False, "tradfi": False, "biquote": False, "deribit": False, "hyperliquid": False, "ctrader": False, "capital": False, "binance_last": 0.0, "bybit_last": 0.0, "okx_last": 0.0, "coinbase_last": 0.0, "tradfi_last": 0.0, "biquote_last": 0.0, "deribit_last": 0.0, "hyperliquid_last": 0.0, "ctrader_last": 0.0, "capital_last": 0.0, "spot_feeder_last": 0.0}
+CRYPTO_EXCH_TRADES: dict[tuple[str, str], collections.deque] = {
+    (s, v): collections.deque(maxlen=120)
+    for s in ("BTC", "ETH") for v in ("bybit", "okx", "coinbase")
+}
 CAPITAL_EPIC_MAP: dict[str, str] = {
     "XAUUSD": "GOLD", "XAU": "GOLD", "GOLD": "GOLD", "GC": "GOLD",
     "XAGUSD": "SILVER", "XAG": "SILVER",
@@ -749,6 +753,10 @@ def _feeds_public_status() -> dict:
         "capital_live": bool(WS_STATUS.get("capital")),
         "capital_epics_count": int(CAPITAL_META.get("epics") or 0),
         "capital_error": str(CAPITAL_META.get("error") or ""),
+        "binance_live": bool(WS_STATUS.get("binance")),
+        "bybit_live": bool(WS_STATUS.get("bybit")),
+        "okx_live": bool(WS_STATUS.get("okx")),
+        "coinbase_live": bool(WS_STATUS.get("coinbase")),
         "hyperliquid_live": bool(WS_STATUS.get("hyperliquid")),
     }
 
@@ -4252,6 +4260,7 @@ def fetch_orderflow_desk(symbol: str) -> dict:
         if len(ws_rows) >= 5:
             lbl = f"Binance Vision WS {sym_u}USDT @aggTrade (live 0.1s · {len(ws_rows)} ticks)" if ws_ok else f"Binance Vision {sym_u}USDT (buffered {len(ws_rows)} ticks)"
             out = _build_orderflow_desk(sym_u, ws_rows[-300:], lbl)
+            out["venues"] = _crypto_multi_venue_stats(sym_u)
             with LOCK:
                 TAPE_CACHE[sym_u] = (now_t, out)
             return out
@@ -8926,6 +8935,278 @@ def _capital_ws_loop() -> None:
         backoff = min(30.0, backoff * 1.5)
 
 
+def _decode_bybit_trade(row: dict) -> tuple[str, dict] | None:
+    """Decode Bybit v5 publicTrade item -> (sym_u, normalized trade). S='Sell' means taker Sell."""
+    if not isinstance(row, dict):
+        return None
+    sym_r = str(row.get("s") or "").upper()
+    sym_u = "BTC" if sym_r == "BTCUSDT" else ("ETH" if sym_r == "ETHUSDT" else "")
+    if not sym_u:
+        return None
+    px = float(row.get("p") or 0.0)
+    qty = float(row.get("v") or 0.0)
+    if px <= 0 or qty <= 0:
+        return None
+    return sym_u, {"p": px, "q": qty, "T": int(row.get("T") or (time.time() * 1000)), "m": (str(row.get("S") or "") == "Sell")}
+
+
+def _decode_okx_trade(row: dict) -> tuple[str, dict] | None:
+    """Decode OKX v5 trades item -> (sym_u, normalized trade). side='sell' means taker Sell."""
+    if not isinstance(row, dict):
+        return None
+    inst = str(row.get("instId") or "").upper()
+    sym_u = "BTC" if inst == "BTC-USDT" else ("ETH" if inst == "ETH-USDT" else "")
+    if not sym_u:
+        return None
+    px = float(row.get("px") or 0.0)
+    qty = float(row.get("sz") or 0.0)
+    if px <= 0 or qty <= 0:
+        return None
+    return sym_u, {"p": px, "q": qty, "T": int(row.get("ts") or (time.time() * 1000)), "m": (str(row.get("side") or "").lower() == "sell")}
+
+
+def _decode_coinbase_match(msg: dict) -> tuple[str, dict] | None:
+    """Decode Coinbase WS matches msg -> (sym_u, normalized trade). Maker side='buy' => taker Sell!"""
+    if not isinstance(msg, dict) or msg.get("type") not in ("match", "last_match"):
+        return None
+    pid = str(msg.get("product_id") or "").upper()
+    sym_u = "BTC" if pid == "BTC-USD" else ("ETH" if pid == "ETH-USD" else "")
+    if not sym_u:
+        return None
+    px = float(msg.get("price") or 0.0)
+    qty = float(msg.get("size") or 0.0)
+    if px <= 0 or qty <= 0:
+        return None
+    t_str = str(msg.get("time") or "")
+    try:
+        ts_ms = int(dt.datetime.fromisoformat(t_str.replace("Z", "+00:00")).timestamp() * 1000) if t_str else int(time.time() * 1000)
+    except Exception:
+        ts_ms = int(time.time() * 1000)
+    return sym_u, {"p": px, "q": qty, "T": ts_ms, "m": (str(msg.get("side") or "").lower() == "buy")}
+
+
+def _crypto_multi_venue_stats(sym_u: str) -> list[dict]:
+    """Summarize live executed orderflow across Binance, Bybit, OKX, and Coinbase."""
+    if sym_u not in ("BTC", "ETH"):
+        return []
+    out: list[dict] = []
+    with LOCK:
+        bn_rows = list(WS_TRADES.get(sym_u) or ())[-120:]
+        bn_ok = bool(WS_STATUS.get("binance"))
+        extra = {v: (list(CRYPTO_EXCH_TRADES.get((sym_u, v)) or ()), bool(WS_STATUS.get(v))) for v in ("bybit", "okx", "coinbase")}
+    for code, lbl, rows, ok in (
+        ("BN", "Binance", bn_rows, bn_ok),
+        ("BY", "Bybit", extra["bybit"][0], extra["bybit"][1]),
+        ("OK", "OKX", extra["okx"][0], extra["okx"][1]),
+        ("CB", "Coinbase", extra["coinbase"][0], extra["coinbase"][1]),
+    ):
+        buy_u = 0.0
+        sell_u = 0.0
+        last_p = 0.0
+        for r in rows:
+            pr = float(r.get("p") or 0.0)
+            qr = float(r.get("q") or 0.0)
+            usd = pr * qr
+            if pr > 0:
+                last_p = pr
+            if r.get("m"):
+                sell_u += usd
+            else:
+                buy_u += usd
+        out.append({
+            "code": code,
+            "name": lbl,
+            "live": ok,
+            "count": len(rows),
+            "last_px": round(last_p, 2) if last_p > 0 else None,
+            "buy_usd": round(buy_u, 0),
+            "sell_usd": round(sell_u, 0),
+            "delta_usd": round(buy_u - sell_u, 0),
+        })
+    return out
+
+
+def _bybit_ws_loop() -> None:
+    """Bybit v5 Spot publicTrade WS (BTCUSDT, ETHUSDT, 0ms keyless)."""
+    backoff = 2.0
+    while True:
+        sock = None
+        try:
+            sock, leftover = _ws_connect("stream.bybit.com", "/v5/public/spot", timeout=10.0)
+            sock.settimeout(30.0)
+            buf = bytearray(leftover)
+            _ws_send_frame(sock, 1, json.dumps({"op": "subscribe", "args": ["publicTrade.BTCUSDT", "publicTrade.ETHUSDT"]}))
+            with LOCK:
+                WS_STATUS["bybit"] = True
+            backoff = 2.0
+            last_hb = time.time()
+            frag_parts: list[bytes] = []
+            while True:
+                if (time.time() - last_hb) >= 20.0:
+                    _ws_send_frame(sock, 1, '{"op":"ping"}')
+                    last_hb = time.time()
+                fin, op, pl = _ws_recv_frame(sock, buf)
+                if op == 9:
+                    _ws_send_frame(sock, 10, pl)
+                    continue
+                if op == 8:
+                    break
+                if op == 10:
+                    continue
+                if op in (1, 0):
+                    frag_parts.append(pl)
+                    if not fin:
+                        continue
+                    msg = json.loads(b"".join(frag_parts).decode("utf-8", "ignore"))
+                    frag_parts.clear()
+                    data = msg.get("data")
+                    if isinstance(data, list) and str(msg.get("topic") or "").startswith("publicTrade."):
+                        now_t = time.time()
+                        with LOCK:
+                            WS_STATUS["bybit_last"] = now_t
+                            for row in data:
+                                dec = _decode_bybit_trade(row)
+                                if dec:
+                                    CRYPTO_EXCH_TRADES[(dec[0], "bybit")].append(dec[1])
+        except Exception as _e:
+            if "403" in str(_e) or "451" in str(_e):
+                backoff = max(backoff, 60.0)
+        finally:
+            with LOCK:
+                WS_STATUS["bybit"] = False
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+        time.sleep(backoff)
+        backoff = min(120.0, backoff * 1.6)
+
+
+def _okx_ws_loop() -> None:
+    """OKX v5 Spot public trades WS (BTC-USDT, ETH-USDT, 0ms keyless)."""
+    backoff = 2.0
+    while True:
+        sock = None
+        try:
+            raw = socket.create_connection(("ws.okx.com", 8443), timeout=10.0)
+            sock = _SHARED_SSL_CTX.wrap_socket(raw, server_hostname="ws.okx.com")
+            sock.settimeout(30.0)
+            key = base64.b64encode(os.urandom(16)).decode("ascii")
+            sock.sendall((
+                f"GET /ws/v5/public HTTP/1.1\r\nHost: ws.okx.com:8443\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\nUser-Agent: {eng.UA}\r\n\r\n"
+            ).encode("ascii"))
+            head = b""
+            while b"\r\n\r\n" not in head:
+                ch = sock.recv(4096)
+                if not ch:
+                    raise EOFError("okx EOF")
+                head += ch
+            if b"101" not in head.split(b"\r\n", 1)[0]:
+                raise RuntimeError(head.split(b"\r\n", 1)[0].decode("latin1", "ignore"))
+            buf = bytearray(head.split(b"\r\n\r\n", 1)[1])
+            _ws_send_frame(sock, 1, json.dumps({"op": "subscribe", "args": [{"channel": "trades", "instId": "BTC-USDT"}, {"channel": "trades", "instId": "ETH-USDT"}]}))
+            with LOCK:
+                WS_STATUS["okx"] = True
+            backoff = 2.0
+            last_hb = time.time()
+            frag_parts: list[bytes] = []
+            while True:
+                if (time.time() - last_hb) >= 20.0:
+                    _ws_send_frame(sock, 1, "ping")
+                    last_hb = time.time()
+                fin, op, pl = _ws_recv_frame(sock, buf)
+                if op == 9:
+                    _ws_send_frame(sock, 10, pl)
+                    continue
+                if op == 8:
+                    break
+                if op == 10:
+                    continue
+                if op in (1, 0):
+                    frag_parts.append(pl)
+                    if not fin:
+                        continue
+                    txt = b"".join(frag_parts).decode("utf-8", "ignore")
+                    frag_parts.clear()
+                    if txt == "pong":
+                        continue
+                    msg = json.loads(txt)
+                    data = msg.get("data")
+                    if isinstance(data, list) and (msg.get("arg") or {}).get("channel") == "trades":
+                        now_t = time.time()
+                        with LOCK:
+                            WS_STATUS["okx_last"] = now_t
+                            for row in data:
+                                dec = _decode_okx_trade(row)
+                                if dec:
+                                    CRYPTO_EXCH_TRADES[(dec[0], "okx")].append(dec[1])
+        except Exception as _e:
+            if "403" in str(_e) or "451" in str(_e):
+                backoff = max(backoff, 60.0)
+        finally:
+            with LOCK:
+                WS_STATUS["okx"] = False
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+        time.sleep(backoff)
+        backoff = min(120.0, backoff * 1.6)
+
+
+def _coinbase_ws_loop() -> None:
+    """Coinbase Exchange WS matches channel (BTC-USD, ETH-USD, 0ms keyless; maker side inverted to taker)."""
+    backoff = 2.0
+    while True:
+        sock = None
+        try:
+            sock, leftover = _ws_connect("ws-feed.exchange.coinbase.com", "/", timeout=10.0)
+            sock.settimeout(30.0)
+            buf = bytearray(leftover)
+            _ws_send_frame(sock, 1, json.dumps({"type": "subscribe", "product_ids": ["BTC-USD", "ETH-USD"], "channels": ["matches"]}))
+            with LOCK:
+                WS_STATUS["coinbase"] = True
+            backoff = 2.0
+            frag_parts: list[bytes] = []
+            while True:
+                fin, op, pl = _ws_recv_frame(sock, buf)
+                if op == 9:
+                    _ws_send_frame(sock, 10, pl)
+                    continue
+                if op == 8:
+                    break
+                if op == 10:
+                    continue
+                if op in (1, 0):
+                    frag_parts.append(pl)
+                    if not fin:
+                        continue
+                    msg = json.loads(b"".join(frag_parts).decode("utf-8", "ignore"))
+                    frag_parts.clear()
+                    dec = _decode_coinbase_match(msg)
+                    if dec:
+                        now_t = time.time()
+                        with LOCK:
+                            WS_STATUS["coinbase_last"] = now_t
+                            CRYPTO_EXCH_TRADES[(dec[0], "coinbase")].append(dec[1])
+        except Exception as _e:
+            if "403" in str(_e) or "451" in str(_e):
+                backoff = max(backoff, 60.0)
+        finally:
+            with LOCK:
+                WS_STATUS["coinbase"] = False
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+        time.sleep(backoff)
+        backoff = min(120.0, backoff * 1.6)
+
+
 def start_realtime_ws_hub() -> None:
     global WS_HUB_STARTED
     with LOCK:
@@ -8934,6 +9215,9 @@ def start_realtime_ws_hub() -> None:
         WS_HUB_STARTED = True
     threading.Thread(target=_ws_seed_rest, daemon=True, name="ws-seed").start()
     threading.Thread(target=_binance_ws_loop, daemon=True, name="binance-ws").start()
+    threading.Thread(target=_bybit_ws_loop, daemon=True, name="bybit-ws").start()
+    threading.Thread(target=_okx_ws_loop, daemon=True, name="okx-ws").start()
+    threading.Thread(target=_coinbase_ws_loop, daemon=True, name="coinbase-ws").start()
     threading.Thread(target=_tradfi_ws_loop, daemon=True, name="tradfi-ws").start()
     threading.Thread(target=_biquote_ws_loop, daemon=True, name="biquote-ws").start()
     threading.Thread(target=_hyperliquid_ws_loop, daemon=True, name="hl-l2-ws").start()
@@ -13372,6 +13656,9 @@ class H(BaseHTTPRequestHandler):
                     patch["symbol"] = sym_u
                     patch["ts_ms"] = int(t0 * 1000)
                     patch["ws_binance"] = ws_bn
+                    patch["ws_bybit"] = bool(WS_STATUS.get("bybit"))
+                    patch["ws_okx"] = bool(WS_STATUS.get("okx"))
+                    patch["ws_coinbase"] = bool(WS_STATUS.get("coinbase"))
                     patch["ws_tradfi"] = ws_tf
                     patch["ws_biquote"] = ws_bq
                     patch["ws_deribit"] = ws_db

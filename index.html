@@ -11858,7 +11858,13 @@ connectStream(initialSym, '0dte');
         : `<span class="speed-chip">Speed <b>${s.tps}</b> tx/s</span>` +
           `<span class="speed-chip">Flow <b>$${(s.usd_per_sec / 1e3).toFixed(1)}K</b>/s</span>` +
           `<span class="speed-chip">Delta <b style="color:${dCol};">${fU(s.delta_usd)}</b></span>` +
-          `<span class="speed-chip">Window <b>${j.window_sec}s</b></span>`;
+          `<span class="speed-chip">Window <b>${j.window_sec}s</b></span>` +
+          (Array.isArray(j.venues) && j.venues.length ? j.venues.map((vn) => {
+            const dot = vn.live ? '#059669' : '#94a3b8';
+            const vc = vn.delta_usd > 0 ? '#047857' : (vn.delta_usd < 0 ? '#be123c' : '#475569');
+            const tip = `${vn.name} (${vn.live ? 'WS LIVE' : 'OFFLINE'}) · ${vn.count} trades${vn.last_px ? ' · Last ' + fmtP(vn.last_px) : ''} · Buy ${fU(vn.buy_usd).replace(/^[+-]/, '')} / Sell ${fU(vn.sell_usd).replace(/^[+-]/, '')}`;
+            return `<span class="speed-chip" title="${_ffEsc(tip)}"><span style="color:${dot};">●</span> ${_ffEsc(vn.code)} <b style="color:${vc};">${vn.count ? fU(vn.delta_usd) : '—'}</b></span>`;
+          }).join('') : '');
     }
     if (tb) {
       const _stTb = tb.scrollTop;

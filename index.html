@@ -7443,14 +7443,15 @@ function renderSuperChart(d) {
   let _hvnNearRes = null, _hvnNearSup = null, _hvnResCnt = 0, _hvnSupCnt = 0;
   if (SC.showHvn) {
     const _hvnZones = _computeHvnZones(bars, SC.tf, isReplay);
+    const _hvnRefC = bars.length ? bars[bars.length - 1].c : 0;
     const _liveEdgeX = Math.min(padL + pw - 2, xOfIdx(bars.length - 1));
     _hvnZones.forEach((z) => {
       if (z.role === 'RES') {
         _hvnResCnt++;
-        if (!_hvnNearRes || Math.abs(z.midP - dispLastC) < Math.abs(_hvnNearRes.midP - dispLastC)) _hvnNearRes = z;
+        if (!_hvnNearRes || Math.abs(z.midP - _hvnRefC) < Math.abs(_hvnNearRes.midP - _hvnRefC)) _hvnNearRes = z;
       } else {
         _hvnSupCnt++;
-        if (!_hvnNearSup || Math.abs(z.midP - dispLastC) < Math.abs(_hvnNearSup.midP - dispLastC)) _hvnNearSup = z;
+        if (!_hvnNearSup || Math.abs(z.midP - _hvnRefC) < Math.abs(_hvnNearSup.midP - _hvnRefC)) _hvnNearSup = z;
       }
       if (z.pHi < viewLo || z.pLo > viewHi) return;
       const x0 = Math.max(padL, xOfIdx(z.originIdx));

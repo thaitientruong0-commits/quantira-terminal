@@ -7531,29 +7531,31 @@ function renderSuperChart(d) {
       const x1 = Math.max(x0 + 18, Math.min(padL + pw - 2, rawX1));
       if (rawX1 < padL + 8) return;
       const yMid = yOfP(z.midP);
-      let yTop = yOfP(z.pHi), yBot = yOfP(z.pLo);
-      if (yBot - yTop < 8) { yTop = yMid - 4; yBot = yMid + 4; }
-      const bH = yBot - yTop;
+      const rawTop = yOfP(z.pHi), rawBot = yOfP(z.pLo);
+      // Video-matched sleek compact ribbon (4px–9px tall centered on mid, never swallowing M5/H1 charts!)
+      const bH = Math.max(4, Math.min(9, rawBot - rawTop));
+      const yTop = yMid - bH * 0.5;
+      const yBot = yMid + bH * 0.5;
       const isPri = z.tier === 'primary';
       const isRes = z.role === 'RES';
       ctx.save();
-      // Exact video HVN Profile flat borderless translucent style (warm amber-gold + core stripe vs cool slate blue-grey)
+      // Exact video HVN Profile flat borderless translucent style (warm amber-gold + thin core stripe vs cool slate blue-grey)
       if (isPri) {
-        ctx.fillStyle = 'rgba(180, 120, 32, 0.22)';
+        ctx.fillStyle = 'rgba(180, 120, 32, 0.18)';
         ctx.fillRect(x0, yTop, Math.max(0, x1 - x0), bH);
-        const coreH = Math.max(2, bH * 0.28);
-        ctx.fillStyle = 'rgba(180, 120, 32, 0.34)';
+        const coreH = Math.max(1.4, bH * 0.30);
+        ctx.fillStyle = 'rgba(180, 120, 32, 0.32)';
         ctx.fillRect(x0, yMid - coreH * 0.5, Math.max(0, x1 - x0), coreH);
       } else {
-        ctx.fillStyle = 'rgba(71, 107, 145, 0.19)';
+        ctx.fillStyle = 'rgba(71, 107, 145, 0.16)';
         ctx.fillRect(x0, yTop, Math.max(0, x1 - x0), bH);
       }
       ctx.restore();
       const pillTxtV = _fmtVolShort(z.vol);
       const pillTxtP = z.untested ? `~${z.dispPct}%` : `${z.dispPct}%`;
       const srcTxt = z.srcLabel || 'DEV';
-      const roleTxt = isRes ? 'RES' : 'SUP';
-      const hitBox = { x0, x1, yTop, yBot, pillX0: x1 - 120, pillX1: x1, pillY: yMid, z };
+      const roleTxt = isRes ? 'R' : 'S';
+      const hitBox = { x0, x1, yTop: yMid - Math.max(4, bH * 0.5), yBot: yMid + Math.max(4, bH * 0.5), pillX0: x1 - 76, pillX1: x1, pillY: yMid, z };
       SC._drawnHvns.push(hitBox);
       _hvnLabelsPending.push({ y: yMid, x1, roleTxt, isRes, srcTxt, volTxt: pillTxtV, pctTxt: pillTxtP, isBuyDom: z.buyPct >= 50, isPri, hitBox });
     });
@@ -8597,45 +8599,41 @@ function renderSuperChart(d) {
     });
   }
 
-  // Video-matched right-aligned HVN RES/SUP labels anchored INSIDE each band's right edge (crisp light-theme contrast!)
+  // Video-matched compact right-aligned HVN pills (<R/S> <Vol> | <XX>%) anchored INSIDE band right edge (full sources in hover tooltip & HUD)
   if (_hvnLabelsPending.length) {
     _hvnLabelsPending.sort((a, b2) => a.y - b2.y);
     const placedPills = [];
     ctx.save();
-    ctx.font = '700 8.5px JetBrains Mono, monospace';
+    ctx.font = '600 7.5px JetBrains Mono, monospace';
     ctx.textBaseline = 'middle';
     _hvnLabelsPending.forEach((hp) => {
       const roleSp = `${hp.roleTxt} `;
-      const srcSp = `${hp.srcTxt} `;
       const sep = ' | ';
       const wRole = ctx.measureText(roleSp).width;
-      const wSrc = ctx.measureText(srcSp).width;
       const wV = ctx.measureText(hp.volTxt).width;
       const wS = ctx.measureText(sep).width;
       const wP = ctx.measureText(hp.pctTxt).width;
-      const tw = wRole + wSrc + wV + wS + wP + 8;
+      const tw = wRole + wV + wS + wP + 5;
       // Anchor right-aligned at the band's actual right edge (frozen at mitigating bar OR live candle edge!)
       const px0 = Math.max(padL + 2, Math.min(padL + pw - tw - 2, hp.x1 - tw - 2));
-      let py = Math.max(padT + 9, Math.min(padT + ph - 9, hp.y));
-      for (let g = 0; g < 24; g++) {
-        const hit = placedPills.some((p2) => Math.abs(p2.y - py) < 13 && !(px0 + tw < p2.x0 - 2 || px0 > p2.x1 + 2));
+      let py = Math.max(padT + 7, Math.min(padT + ph - 7, hp.y));
+      for (let g = 0; g < 28; g++) {
+        const hit = placedPills.some((p2) => Math.abs(p2.y - py) < 10.5 && !(px0 + tw < p2.x0 - 2 || px0 > p2.x1 + 2));
         if (!hit) break;
-        py = py + 13 <= padT + ph - 9 ? py + 13 : Math.max(padT + 9, py - 13);
+        py = py + 10.5 <= padT + ph - 7 ? py + 10.5 : Math.max(padT + 7, py - 10.5);
       }
       placedPills.push({ x0: px0, x1: px0 + tw, y: py });
-      ctx.fillStyle = hp.isPri ? 'rgba(255, 251, 235, 0.88)' : 'rgba(241, 245, 249, 0.88)';
-      ctx.fillRect(px0, py - 6.5, tw, 13);
+      ctx.fillStyle = hp.isPri ? 'rgba(255, 251, 235, 0.72)' : 'rgba(241, 245, 249, 0.70)';
+      ctx.fillRect(px0, py - 4.75, tw, 9.5);
       ctx.textAlign = 'left';
       ctx.fillStyle = hp.isRes ? '#b91c1c' : '#047857';
-      ctx.fillText(roleSp, px0 + 4, py + 0.5);
-      ctx.fillStyle = hp.isPri ? '#92400e' : '#334155';
-      ctx.fillText(srcSp, px0 + 4 + wRole, py + 0.5);
+      ctx.fillText(roleSp, px0 + 2.5, py + 0.3);
       ctx.fillStyle = '#0f172a';
-      ctx.fillText(hp.volTxt, px0 + 4 + wRole + wSrc, py + 0.5);
+      ctx.fillText(hp.volTxt, px0 + 2.5 + wRole, py + 0.3);
       ctx.fillStyle = '#64748b';
-      ctx.fillText(sep, px0 + 4 + wRole + wSrc + wV, py + 0.5);
+      ctx.fillText(sep, px0 + 2.5 + wRole + wV, py + 0.3);
       ctx.fillStyle = hp.isBuyDom ? '#059669' : '#dc2626';
-      ctx.fillText(hp.pctTxt, px0 + 4 + wRole + wSrc + wV + wS, py + 0.5);
+      ctx.fillText(hp.pctTxt, px0 + 2.5 + wRole + wV + wS, py + 0.3);
       hp.hitBox.pillX0 = px0;
       hp.hitBox.pillX1 = px0 + tw;
       hp.hitBox.pillY = py;

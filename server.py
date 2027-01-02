@@ -233,10 +233,10 @@ CRYPTO_EXCH_TRADES: dict[tuple[str, str], collections.deque] = {
     for s in ("BTC", "ETH") for v in ("bybit", "okx", "coinbase")
 }
 CAPITAL_EPIC_MAP: dict[str, str] = {
-    "XAUUSD": "GOLD", "XAU": "GOLD", "GOLD": "GOLD", "GC": "GOLD",
+    "XAUUSD": "GOLD", "XAU": "GOLD",
     "XAGUSD": "SILVER", "XAG": "SILVER",
-    "USTEC": "US100", "NAS100": "US100", "NQ": "US100", "NDX": "US100",
-    "US500": "US500", "ES": "US500", "SPX": "US500", "SPXW": "US500",
+    "USTEC": "US100", "NAS100": "US100", "NDX": "US100",
+    "US500": "US500", "SP500": "US500",
     "NVDA": "NVDA", "AAPL": "AAPL", "MSFT": "MSFT", "TSLA": "TSLA",
     "AMD": "AMD", "AMZN": "AMZN", "GOOGL": "GOOGL", "META": "META", "AVGO": "AVGO",
 }
@@ -253,8 +253,15 @@ CAPITAL_RES_TO_TF: dict[str, str] = {
     "HOUR": "h1", "HOUR_4": "h4", "DAY": "d1",
 }
 CAPITAL_BARS: dict[tuple[str, str], list[dict]] = {}
+CAPITAL_QUOTES: dict[str, dict] = {}
 CAPITAL_SESS: dict[str, object] = {"cst": "", "sec": "", "ts": 0.0, "env": "live"}
 CAPITAL_META: dict[str, object] = {"error": "", "epics": 0, "env": "live"}
+_CAPITAL_AUTH_LOCK = threading.Lock()
+_CAPITAL_AUTH_FAIL_UNTIL = 0.0
+_CAPITAL_MKT_CACHE: dict[str, tuple[float, dict]] = {}
+CTRADER_QUOTES: dict[str, dict] = {}
+_YH_V8_QUOTE_CACHE: dict[str, tuple[float, dict]] = {}
+_FUT_OR_IDX_EXCL = ("NQ", "ES", "GOLD", "GC", "SPX", "SPXW")
 HL_L2_MAP: dict[str, str] = {
     "BTC": "BTC", "ETH": "ETH",
     "XAUUSD": "xyz:GOLD", "XAU": "xyz:GOLD", "GOLD": "xyz:GOLD", "GC": "xyz:GOLD",
@@ -286,18 +293,13 @@ CTRADER_META: dict[str, object] = {"symbols": [], "accounts": 0, "error": "", "i
 CTRADER_SYM_ALIASES: dict[str, tuple[str, ...]] = {
     "XAUUSD": ("XAUUSD", "XAU/USD", "XAUUSD.A", "XAUUSD.R", "GOLD", "GOLD.SPOT"),
     "XAU": ("XAUUSD", "XAU/USD", "GOLD"),
-    "GOLD": ("XAUUSD", "XAU/USD", "GOLD"),
-    "GC": ("XAUUSD", "XAU/USD", "GOLD"),
     "XAGUSD": ("XAGUSD", "XAG/USD", "SILVER"),
     "XAG": ("XAGUSD", "XAG/USD", "SILVER"),
-    "USTEC": ("USTEC", "USTEC100", "NAS100", "US100", "US100.CASH", "NDX100", "NASDAQ", "NQ"),
+    "USTEC": ("USTEC", "USTEC100", "NAS100", "US100", "US100.CASH", "NDX100", "NASDAQ"),
     "NAS100": ("NAS100", "USTEC", "USTEC100", "US100", "US100.CASH", "NDX100"),
-    "NQ": ("USTEC", "NAS100", "US100", "US100.CASH", "NQ"),
     "NDX": ("USTEC", "NAS100", "US100", "NDX100"),
-    "US500": ("US500", "US500.CASH", "SPX500", "SP500", "ES"),
-    "ES": ("US500", "US500.CASH", "SPX500", "SP500", "ES"),
-    "SPX": ("US500", "US500.CASH", "SPX500", "SP500"),
-    "SPXW": ("US500", "US500.CASH", "SPX500", "SP500"),
+    "US500": ("US500", "US500.CASH", "SPX500", "SP500"),
+    "SP500": ("US500", "US500.CASH", "SPX500", "SP500"),
     "QQQ": ("QQQ", "QQQ.US", "QQQ.NAS"),
     "SPY": ("SPY", "SPY.US", "SPY.NYSE"),
     "NVDA": ("NVDA", "NVDA.US", "NVDA.NAS"),
@@ -314,15 +316,16 @@ CTRADER_SYM_ALIASES: dict[str, tuple[str, ...]] = {
 TRADFI_TV_SPEC: dict[str, tuple[str, bool, str, str]] = {
     "XAUUSD": ("OANDA:XAUUSD", False, "OANDA + Dukascopy ECN XAU/USD", "ticks"),
     "XAU":    ("OANDA:XAUUSD", False, "OANDA + Dukascopy ECN XAU/USD", "ticks"),
-    "GOLD":   ("OANDA:XAUUSD", False, "COMEX GC=F + Dukascopy XAU", "contracts"),
-    "GC":     ("OANDA:XAUUSD", False, "COMEX GC=F + Dukascopy XAU", "contracts"),
+    "GOLD":   ("COMEX:GC1!", False, "COMEX GC=F Futures", "contracts"),
+    "GC":     ("COMEX:GC1!", False, "COMEX GC=F Futures", "contracts"),
     "XAGUSD": ("OANDA:XAGUSD", False, "OANDA + Dukascopy ECN XAG/USD", "ticks"),
     "XAG":    ("OANDA:XAGUSD", False, "OANDA + Dukascopy ECN XAG/USD", "ticks"),
     "USTEC":  ("OANDA:NAS100USD", False, "CME NQ=F + Dukascopy USATECH", "contracts"),
     "NAS100": ("OANDA:NAS100USD", False, "CME NQ=F + Dukascopy USATECH", "contracts"),
-    "NQ":     ("OANDA:NAS100USD", False, "CME Globex NQ=F + Dukascopy ECN", "contracts"),
+    "NQ":     ("CME_MINI:NQ1!", False, "CME Globex NQ=F Futures", "contracts"),
     "US500":  ("OANDA:SPX500USD", False, "CME ES=F + Dukascopy USA500", "contracts"),
-    "ES":     ("OANDA:SPX500USD", False, "CME Globex ES=F + Dukascopy ECN", "contracts"),
+    "SP500":  ("OANDA:SPX500USD", False, "CME ES=F + Dukascopy USA500", "contracts"),
+    "ES":     ("CME_MINI:ES1!", False, "CME Globex ES=F Futures", "contracts"),
     "SPX":    ("CBOE:SPX", False, "CBOE SPX Live + Dukascopy USA500", "shares"),
     "SPXW":   ("CBOE:SPX", False, "CBOE SPX Live + Dukascopy USA500", "shares"),
     "NDX":    ("TVC:NDX", False, "NASDAQ 100 Live + Dukascopy USATECH", "shares"),
@@ -363,6 +366,7 @@ DUKA_JETTA_MAP: dict[str, str] = {
     "NQ":     "USATECH.IDX-USD",
     "NDX":    "USATECH.IDX-USD",
     "US500":  "USA500.IDX-USD",
+    "SP500":  "USA500.IDX-USD",
     "ES":     "USA500.IDX-USD",
     "SPX":    "USA500.IDX-USD",
     "SPXW":   "USA500.IDX-USD",
@@ -386,6 +390,7 @@ SINA_FUT_MAP: dict[str, tuple[str, str]] = {
     "NAS100": ("hf_NQ", "CME NQ"),
     "NQ": ("hf_NQ", "CME NQ"),
     "US500": ("hf_ES", "CME ES"),
+    "SP500": ("hf_ES", "CME ES"),
     "ES": ("hf_ES", "CME ES"),
     "GOLD": ("hf_GC", "COMEX GC"),
     "GC": ("hf_GC", "COMEX GC"),
@@ -609,15 +614,92 @@ GOLD_API_CACHE: dict[str, object] = {"ts": 0.0, "val": None}
 
 
 def _yahoo_eff_quote(q: dict | None) -> tuple[float, float, str]:
-    """Return (price, ts, state) honoring PRE / POST extended-hours live quotes."""
+    """Return (price, ts, state) honoring the freshest quote by timestamp (PRE / REGULAR / POST, even when CLOSED)."""
     if not q:
         return 0.0, 0.0, ""
     st = str(q.get("marketState") or "")
-    if st == "PRE" and float(q.get("preMarketPrice") or 0) > 0:
-        return float(q["preMarketPrice"]), float(q.get("preMarketTime") or 0), "PRE"
-    if st in ("POST", "POSTPOST", "PREPRE") and float(q.get("postMarketPrice") or 0) > 0:
-        return float(q["postMarketPrice"]), float(q.get("postMarketTime") or 0), st
-    return float(q.get("regularMarketPrice") or 0), float(q.get("regularMarketTime") or 0), st
+    cands: list[tuple[float, float, str]] = []
+    reg_p = float(q.get("regularMarketPrice") or 0.0)
+    reg_t = float(q.get("regularMarketTime") or 0.0)
+    if reg_p > 0:
+        cands.append((reg_t, reg_p, st or "REGULAR"))
+    pre_p = float(q.get("preMarketPrice") or 0.0)
+    pre_t = float(q.get("preMarketTime") or 0.0)
+    if pre_p > 0:
+        cands.append((pre_t, pre_p, "PRE"))
+    post_p = float(q.get("postMarketPrice") or 0.0)
+    post_t = float(q.get("postMarketTime") or 0.0)
+    if post_p > 0:
+        cands.append((post_t, post_p, st if st in ("POST", "POSTPOST", "CLOSED") else "POST"))
+    if not cands:
+        return 0.0, 0.0, st
+    best_t, best_p, best_st = max(cands, key=lambda x: x[0])
+    return best_p, best_t, best_st
+
+
+def _fetch_yahoo_v8_quote(ticker: str) -> dict | None:
+    """Crumb-free Yahoo v8 chart quote with extended-hours close & exact prior-day close."""
+    tk = str(ticker or "").strip()
+    if not tk:
+        return None
+    now_t = time.time()
+    is_open = _is_market_open_now(tk.replace("^", "").replace("=F", ""), now_t)[0]
+    ttl = 2.5 if is_open else 30.0
+    with LOCK:
+        hit = _YH_V8_QUOTE_CACHE.get(tk)
+    if hit and (now_t - hit[0]) < ttl:
+        return hit[1]
+    enc = urllib.parse.quote(tk, safe="")
+    try:
+        d = _yahoo_get_json(f"https://query1.finance.yahoo.com/v8/finance/chart/{enc}?interval=1m&range=5d&includePrePost=true", "", timeout=5)
+        res = d["chart"]["result"][0]
+        meta = res.get("meta") or {}
+        reg_p = float(meta.get("regularMarketPrice") or 0.0)
+        reg_t = float(meta.get("regularMarketTime") or 0.0)
+        prev_c = float(meta.get("previousClose") or meta.get("regularMarketPreviousClose") or 0.0)
+        ts_list = res.get("timestamp") or []
+        closes = ((res.get("indicators") or {}).get("quote") or [{}])[0].get("close") or []
+        last_ts = 0.0
+        last_cl = 0.0
+        for tv, cv in reversed(list(zip(ts_list, closes))):
+            if cv is not None and float(cv) > 0:
+                last_ts = float(tv)
+                last_cl = float(cv)
+                break
+        if prev_c <= 0 and ts_list and closes:
+            cur_d = _ny_dt(last_ts or reg_t or now_t).date() if tk not in ("BTC-USD", "ETH-USD") else dt.datetime.fromtimestamp(last_ts or now_t, dt.timezone.utc).date()
+            for tv, cv in reversed(list(zip(ts_list, closes))):
+                if cv is None or float(cv) <= 0:
+                    continue
+                d_i = _ny_dt(float(tv)).date() if tk not in ("BTC-USD", "ETH-USD") else dt.datetime.fromtimestamp(float(tv), dt.timezone.utc).date()
+                if d_i < cur_d:
+                    prev_c = float(cv)
+                    break
+        if prev_c <= 0:
+            prev_c = float(meta.get("chartPreviousClose") or 0.0)
+        if reg_p <= 0 and last_cl > 0:
+            reg_p, reg_t = last_cl, last_ts
+        if reg_p <= 0:
+            return hit[1] if hit else None
+        out = {
+            "symbol": tk,
+            "regularMarketPrice": reg_p,
+            "regularMarketTime": reg_t,
+            "regularMarketPreviousClose": prev_c,
+            "marketState": str(meta.get("marketState") or ("REGULAR" if is_open else "CLOSED")),
+            "exchange": str(meta.get("exchangeName") or meta.get("exchange") or "US"),
+        }
+        if last_cl > 0 and last_ts > reg_t + 30.0:
+            out["postMarketPrice"] = last_cl
+            out["postMarketTime"] = last_ts
+        with LOCK:
+            _YH_V8_QUOTE_CACHE[tk] = (now_t, out)
+            if len(_YH_V8_QUOTE_CACHE) > 40:
+                for ok_y in sorted(_YH_V8_QUOTE_CACHE, key=lambda k: _YH_V8_QUOTE_CACHE[k][0])[:-40]:
+                    _YH_V8_QUOTE_CACHE.pop(ok_y, None)
+        return out
+    except Exception:
+        return hit[1] if hit else None
 
 
 def _record_live_tape(sym: str, price: float, ts_sec: float) -> None:
@@ -918,6 +1000,7 @@ ALIASES = {
     "NAS100": ("QQQ", "NQ=F"),
     "NQ": ("QQQ", "NQ=F"),
     "US500": ("SPY", "ES=F"),
+    "SP500": ("SPY", "ES=F"),
     "ES": ("SPY", "ES=F"),
     "XAUUSD": ("GLD", "XAUUSD_BBO"),
     "XAU": ("GLD", "XAUUSD_BBO"),
@@ -929,9 +1012,8 @@ OANDA_MAP = {
     "XAU": "XAU_USD",
     "USTEC": "NAS100_USD",
     "NAS100": "NAS100_USD",
-    "NQ": "NAS100_USD",
     "US500": "SPX500_USD",
-    "ES": "SPX500_USD",
+    "SP500": "SPX500_USD",
 }
 DTE_DAYS = {"0dte": 0.0, "2d": 2.0, "3d": 3.0, "1w": 7.0, "1m": 31.0}
 _INV_SQRT_2PI = 1.0 / math.sqrt(2.0 * math.pi)
@@ -1968,7 +2050,21 @@ def fetch_hyperliquid_l2(symbol: str) -> dict:
         a_rows.append({"price": px, "qty": sz, "usd": round(u, 0), "n": cnt, "tier_label": f"{cnt} ord", "dist_pct": round((px - mid) / mid * 100.0, 4)})
     tot_u = b_usd + a_usd
     is_hip3 = ":" in coin
+    spot_ref = 0.0
+    with LOCK:
+        tc_h = LIVE_TICK_CACHE.get(sym_u)
+        if tc_h and tc_h.get("tick"):
+            spot_ref = float(tc_h["tick"].get("spot") or 0.0)
+        if spot_ref <= 0:
+            rc_h = RADAR_CACHE.get(sym_u)
+            if rc_h:
+                spot_ref = float(rc_h.get("spot") or 0.0)
+    basis_pts = round(mid - spot_ref, 4 if mid < 50 else 2) if spot_ref > 0 else 0.0
+    basis_pct = round((mid - spot_ref) / spot_ref * 100.0, 2) if spot_ref > 0 else 0.0
+    basis_diverged = bool(spot_ref > 0 and abs(basis_pct) > 0.15)
     lbl = f"Hyperliquid {'HIP-3 Perp' if is_hip3 else 'Perp'} L2 ({coin} · {'WS' if (ws_ok and bk.get('ws')) else 'REST'} · {len(b_rows)}B/{len(a_rows)}A)"
+    if basis_diverged:
+        lbl += f" · ⚠ Perp Basis {basis_pts:+.2f} ({basis_pct:+.2f}%)"
     return {
         "symbol": sym_u,
         "coin": coin,
@@ -1977,6 +2073,10 @@ def fetch_hyperliquid_l2(symbol: str) -> dict:
         "source": lbl,
         "ws_live": bool(ws_ok and bk.get("ws")),
         "mid": round(mid, 4 if mid < 50 else 2),
+        "spot_ref": round(spot_ref, 4 if spot_ref < 50 else 2) if spot_ref > 0 else None,
+        "basis_pts": basis_pts if spot_ref > 0 else None,
+        "basis_pct": basis_pct if spot_ref > 0 else None,
+        "basis_diverged": basis_diverged,
         "best_bid": best_b,
         "best_ask": best_a,
         "bucket_step": 0.01,
@@ -2070,6 +2170,9 @@ def fetch_orderbook_walls(symbol: str) -> dict:
             with LOCK:
                 tc = LIVE_TICK_CACHE.get(sym_u)
                 ref_sp = float((tc or {}).get("tick", {}).get("spot") or 0.0)
+            if sym_u in ("GOLD", "GC") and ref_sp <= 0:
+                qg_f = _fetch_yahoo_v8_quote("GC=F")
+                ref_sp = float((qg_f or {}).get("regularMarketPrice") or 0.0)
             if sym_u in ("GOLD", "GC") and ref_sp > 0 and sq_mid > 0 and abs(ref_sp - sq_mid) / sq_mid < 0.05:
                 basis = ref_sp - sq_mid
             mid = sq_mid + basis
@@ -2176,18 +2279,23 @@ def fetch_orderbook_walls(symbol: str) -> dict:
             with LOCK:
                 tc_s = LIVE_TICK_CACHE.get(sym_u)
                 ref_s = float((tc_s or {}).get("tick", {}).get("spot") or 0.0)
-            if ref_s <= 0 and sym_u in ("US500", "USTEC", "NAS100") and sym_u in BIQUOTE_MAP:
-                bq_ref = fetch_biquote_quote(BIQUOTE_MAP[sym_u])
+            if ref_s <= 0 and sym_u in ("US500", "SP500", "USTEC", "NAS100") and sym_u in BIQUOTE_MAP:
+                bq_ref = _fetch_capital_quote(sym_u) or fetch_biquote_quote(BIQUOTE_MAP[sym_u])
                 if bq_ref and float(bq_ref.get("mid") or 0.0) > 0:
                     ref_s = float(bq_ref["mid"])
             s_mid = (sb["bid"] + sb["ask"]) * 0.5
             if ref_s <= 0 or abs(s_mid - ref_s) / ref_s <= 0.03:
                 basis_s = 0.0
-                if sym_u in ("US500", "USTEC", "NAS100") and ref_s > 0 and abs(ref_s - s_mid) / s_mid <= 0.03:
+                if sym_u in ("US500", "SP500", "USTEC", "NAS100") and ref_s > 0 and abs(ref_s - s_mid) / s_mid <= 0.03:
                     basis_s = ref_s - s_mid
                 bid_p, ask_p = float(sb["bid"]) + basis_s, float(sb["ask"]) + basis_s
                 bid_sz, ask_sz = float(sb.get("bid_size") or 0.0), float(sb.get("ask_size") or 0.0)
                 bbo_src = f"Sina {s_lbl} L1 BBO" + (f" · basis->{sym_u}" if abs(basis_s) > 0.05 else "")
+    if bid_p <= 0 and sym_u in CAPITAL_EPIC_MAP:
+        cp_b = _fetch_capital_quote(sym_u)
+        if cp_b and float(cp_b.get("bid") or 0.0) > 0 and float(cp_b.get("ask") or 0.0) >= float(cp_b.get("bid") or 0.0):
+            bid_p, ask_p = float(cp_b["bid"]), float(cp_b["ask"])
+            bbo_src = str(cp_b.get("source") or f"Capital.com {sym_u}")
     if bid_p <= 0 and sym_u in BIQUOTE_MAP:
         bq = fetch_biquote_quote(BIQUOTE_MAP[sym_u])
         if bq and bq.get("bid", 0) > 0 and bq.get("ask", 0) > 0:
@@ -2195,23 +2303,36 @@ def fetch_orderbook_walls(symbol: str) -> dict:
             bbo_src = f"Biquote MT5 ({bq.get('source', 'OTC')})"
     with LOCK:
         tq = dict(TRADFI_QUOTES.get(tv_sym) or {})
-    if tq.get("bid", 0) > 0 and tq.get("ask", 0) > 0:
-        if bid_p <= 0 or float(tq.get("bid_size") or 0) > 0:
+    if tq.get("bid", 0) > 0 and tq.get("ask", 0) >= tq.get("bid", 0):
+        t_mid = (float(tq["bid"]) + float(tq["ask"])) * 0.5
+        t_spread_ok = t_mid > 0 and ((float(tq["ask"]) - float(tq["bid"])) / t_mid) <= 0.005
+        if t_spread_ok and (bid_p <= 0 or float(tq.get("bid_size") or 0) > 0):
             bid_p, ask_p = float(tq["bid"]), float(tq["ask"])
             bid_sz = float(tq.get("bid_size") or 0.0)
             ask_sz = float(tq.get("ask_size") or 0.0)
             bbo_src = f"{tv_sym} Live BBO"
     if bid_p <= 0 or ask_p <= 0:
-        yh_sym = "NQ=F" if sym_u in ("USTEC", "NQ", "NAS100") else ("ES=F" if sym_u in ("US500", "ES") else ("^SPX" if sym_u in ("SPX", "SPXW") else sym_u))
+        yh_sym = "NQ=F" if sym_u in ("USTEC", "NQ", "NAS100") else ("ES=F" if sym_u in ("US500", "SP500", "ES") else ("GC=F" if sym_u in ("GOLD", "GC") else ("^SPX" if sym_u in ("SPX", "SPXW") else sym_u)))
         try:
             q_yh = (fetch_yahoo_quotes([yh_sym]) or {}).get(yh_sym) or {}
             qb, qa = float(q_yh.get("bid") or 0.0), float(q_yh.get("ask") or 0.0)
             q_reg = float(q_yh.get("regularMarketPrice") or 0.0)
-            if qb > 0 and qa > 0 and (q_reg <= 0 or abs(((qb + qa) * 0.5) - q_reg) / q_reg <= 0.02):
-                bid_p, ask_p = qb, qa
-                bid_sz = float(q_yh.get("bidSize") or 0.0)
-                ask_sz = float(q_yh.get("askSize") or 0.0)
-                bbo_src = f"Yahoo L1 ({yh_sym})"
+            q_mid = (qb + qa) * 0.5 if (qb > 0 and qa >= qb) else 0.0
+            if q_mid > 0 and ((qa - qb) / q_mid) <= 0.005 and (q_reg <= 0 or abs(q_mid - q_reg) / q_reg <= 0.02):
+                basis_y = 0.0
+                if sym_u in ("USTEC", "NAS100", "US500", "SP500"):
+                    with LOCK:
+                        tc_y = LIVE_TICK_CACHE.get(sym_u)
+                        ref_y = float((tc_y or {}).get("tick", {}).get("spot") or 0.0)
+                    if ref_y > 0 and abs(ref_y - q_mid) / q_mid <= 0.03:
+                        basis_y = ref_y - q_mid
+                    else:
+                        qb = qa = 0.0
+                if qb > 0 and qa > 0:
+                    bid_p, ask_p = qb + basis_y, qa + basis_y
+                    bid_sz = float(q_yh.get("bidSize") or 0.0)
+                    ask_sz = float(q_yh.get("askSize") or 0.0)
+                    bbo_src = f"Yahoo L1 ({yh_sym})" + (f" · basis->{sym_u}" if abs(basis_y) > 0.05 else "")
         except Exception:
             pass
     if bid_p > 0 and ask_p > 0 and ask_p >= bid_p:
@@ -3040,7 +3161,7 @@ def _fetch_hist_hvns_2023(sym_u: str, live_spot: float = 0.0) -> tuple[list[dict
                     for ok_h in sorted(HIST_HVN_CACHE, key=lambda k: HIST_HVN_CACHE[k][0])[:-cap_hh]:
                         HIST_HVN_CACHE.pop(ok_h, None)
 
-    need_basis = sym_u in ("USTEC", "NQ", "NAS100", "US500", "ES", "SPX", "SPXW", "XAUUSD", "XAU")
+    need_basis = sym_u in ("USTEC", "NAS100", "US500", "SP500", "SPX", "SPXW", "XAUUSD", "XAU")
     last_c = float(raw_entry.get("last_c") or 0.0)
     basis = 0.0
     if need_basis and live_spot > 0 and last_c > 0 and abs(live_spot - last_c) / last_c < 0.04:
@@ -3163,7 +3284,7 @@ def fetch_vp_refs(symbol: str) -> dict:
             basis = 0.0
             basis_ok = False
             basis_tag = ""
-            need_basis = sym_u in ("USTEC", "NQ", "NAS100", "US500", "ES", "SPX", "SPXW", "XAUUSD", "XAU")
+            need_basis = sym_u in ("USTEC", "NAS100", "US500", "SP500", "SPX", "SPXW", "XAUUSD", "XAU")
             if tmp_b and need_basis:
                 live_spot = 0.0
                 with LOCK:
@@ -3174,12 +3295,20 @@ def fetch_vp_refs(symbol: str) -> dict:
                         rc = RADAR_CACHE.get(sym_u)
                         if rc:
                             live_spot = float(rc.get("spot") or 0.0)
+                if live_spot <= 0 and sym_u in CAPITAL_EPIC_MAP:
+                    cp_v = _fetch_capital_quote(sym_u)
+                    if cp_v and float(cp_v.get("mid") or 0.0) > 0:
+                        live_spot = float(cp_v["mid"])
+                if live_spot <= 0 and sym_u in BIQUOTE_MAP:
+                    bq_v = fetch_biquote_quote(BIQUOTE_MAP[sym_u])
+                    if bq_v and float(bq_v.get("mid") or 0.0) > 0:
+                        live_spot = float(bq_v["mid"])
                 if live_spot <= 0:
-                    ref_q = {"USTEC": "^NDX", "NQ": "^NDX", "NAS100": "^NDX", "US500": "^GSPC", "ES": "^GSPC", "SPX": "^SPX", "SPXW": "^SPX"}.get(sym_u)
+                    ref_q = {"USTEC": "^NDX", "NAS100": "^NDX", "US500": "^GSPC", "SP500": "^GSPC", "SPX": "^SPX", "SPXW": "^SPX"}.get(sym_u)
                     if ref_q:
                         try:
-                            qs_r = fetch_yahoo_quotes([ref_q])
-                            live_spot = float((qs_r.get(ref_q) or {}).get("regularMarketPrice") or 0.0)
+                            q_v8 = _fetch_yahoo_v8_quote(ref_q)
+                            live_spot = float((q_v8 or {}).get("regularMarketPrice") or 0.0)
                         except Exception:
                             live_spot = 0.0
                     elif sym_u in ("XAUUSD", "XAU"):
@@ -3759,8 +3888,19 @@ def fetch_orderflow_desk(symbol: str) -> dict:
             prev_m = 0.0
             last_buy = True
             tail_tk = duka_ticks[-120:]
+            dk_basis = 0.0
+            if sym_u in ("SPX", "SPXW", "NQ", "ES", "GOLD", "GC") and tail_tk:
+                last_tk_m = (float(tail_tk[-1][1]) + float(tail_tk[-1][2])) * 0.5
+                with LOCK:
+                    tc_dk = LIVE_TICK_CACHE.get(sym_u)
+                    ref_dk = float((tc_dk or {}).get("tick", {}).get("spot") or 0.0)
+                    if ref_dk <= 0:
+                        rc_dk = RADAR_CACHE.get(sym_u)
+                        ref_dk = float((rc_dk or {}).get("spot") or 0.0)
+                if ref_dk > 0 and last_tk_m > 0 and abs(ref_dk - last_tk_m) / ref_dk < 0.025:
+                    dk_basis = ref_dk - last_tk_m
             for ix, (ts_ms, b_p, a_p, bv, av) in enumerate(tail_tk):
-                mid = (b_p + a_p) * 0.5
+                mid = (b_p + a_p) * 0.5 + dk_basis
                 if prev_m > 0:
                     if mid > prev_m + 1e-9:
                         last_buy = True
@@ -4059,7 +4199,7 @@ def _yahoo_get_json(url: str, cookie_hdr: str, timeout: int = 8) -> dict:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
-        if e.code == 429 and "query2.finance.yahoo.com" in url:
+        if e.code in (401, 403, 429) and "query2.finance.yahoo.com" in url:
             alt_url = url.replace("query2.finance.yahoo.com", "query1.finance.yahoo.com", 1)
             req2 = urllib.request.Request(alt_url, headers={"User-Agent": eng.UA, "Accept": "application/json"})
             with urllib.request.urlopen(req2, timeout=timeout) as resp2:
@@ -4119,9 +4259,8 @@ def fetch_swissquote_xau() -> tuple[float, float, float] | None:
 BIQUOTE_MAP = {
     "USTEC": "USTEC",
     "NAS100": "USTEC",
-    "NQ": "USTEC",
     "US500": "US500",
-    "ES": "US500",
+    "SP500": "US500",
     "XAUUSD": "XAUUSD",
     "XAU": "XAUUSD",
     "US30": "US30",
@@ -5215,6 +5354,49 @@ def fetch_live_tick(sym: str, under: str, ref: str | None, base_spot_u: float, b
                 "ts": now_t,
             }
 
+    # Priority 0: cTrader Open API Live Broker Quote (Single Price Authority matching cTrader Trendbars)
+    if sym not in _FUT_OR_IDX_EXCL:
+        with LOCK:
+            ct_ok_t = bool(WS_STATUS.get("ctrader") and CTRADER_IS_LIVE)
+            ct_q_t = dict(CTRADER_QUOTES.get(sym) or {}) if ct_ok_t else {}
+        if ct_q_t and float(ct_q_t.get("mid") or 0.0) > 0:
+            mkt_open_ct, _ = _is_market_open_now(sym, now_t)
+            mid_ct = float(ct_q_t["mid"])
+            q_ts_ct = float(ct_q_t.get("ts") or now_t)
+            if mkt_open_ct:
+                _record_live_tape(sym, mid_ct, q_ts_ct)
+            return {
+                "spot": round(mid_ct, 2),
+                "spot_u": (mid_ct / scale) if scale > 0 else base_spot_u,
+                "scale": scale,
+                "bid": round(float(ct_q_t.get("bid") or mid_ct), 2),
+                "ask": round(float(ct_q_t.get("ask") or mid_ct), 2),
+                "feed": f"{ct_q_t.get('source', 'cTrader Live')} · {under} Chain",
+                "state": "CTRADER LIVE" if mkt_open_ct else "CLOSED",
+                "ts": q_ts_ct if not mkt_open_ct else now_t,
+            }
+
+    # Priority 0b: Capital.com Quote (Single Price Authority matching Capital.com SuperChart candles!)
+    if sym in CAPITAL_EPIC_MAP and FEEDS.get("capital_api_key") and FEEDS.get("capital_identifier") and FEEDS.get("capital_password"):
+        cp_q = _fetch_capital_quote(sym)
+        if cp_q and float(cp_q.get("mid") or 0.0) > 0:
+            mkt_open_cp, _ = _is_market_open_now(sym, now_t)
+            mid_cp = float(cp_q["mid"])
+            q_ts_cp = float(cp_q.get("ts") or now_t)
+            if mkt_open_cp:
+                _record_live_tape(sym, mid_cp, q_ts_cp)
+            cap_lbl = "Demo" if FEEDS.get("capital_env") == "demo" else "Live"
+            return {
+                "spot": round(mid_cp, 2),
+                "spot_u": (mid_cp / scale) if scale > 0 else base_spot_u,
+                "scale": scale,
+                "bid": round(float(cp_q.get("bid") or mid_cp), 2),
+                "ask": round(float(cp_q.get("ask") or mid_cp), 2),
+                "feed": f"{cp_q.get('source', f'Capital.com {cap_lbl}')} · {under} Chain",
+                "state": f"CAPITAL {cap_lbl.upper()}" if mkt_open_cp else "CLOSED",
+                "ts": q_ts_cp if not mkt_open_cp else now_t,
+            }
+
     # Interbank Spot Gold XAU/USD (OANDA -> Biquote/OANDA-match -> Swissquote BBO -> Gold-API -> GC=F)
     if ref == "XAUUSD_BBO":
         mkt_open_x, _ = _is_market_open_now(sym, now_t)
@@ -5290,9 +5472,9 @@ def fetch_live_tick(sym: str, under: str, ref: str | None, base_spot_u: float, b
             }
         return fallback
 
-    # Cash CFD indices (USTEC / NAS100 / US500) match OANDA/Pepperstone/Exness directly (NO +275pt futures basis shift!)
+    # Cash CFD indices (USTEC / NAS100 / US500 / SP500) match OANDA/Pepperstone/Exness directly (NQ/ES stay CME Futures!)
     # Keep Biquote cash price even on weekends/holidays (honestly labeled CLOSED) so GEX levels stay locked to chart candles!
-    if sym in ("USTEC", "NQ", "NAS100", "US500", "ES"):
+    if sym in ("USTEC", "NAS100", "US500", "SP500"):
         mkt_open_i, _ = _is_market_open_now(sym, now_t)
         bq_s = BIQUOTE_MAP.get(sym)
         if bq_s:
@@ -5383,15 +5565,32 @@ def fetch_live_tick(sym: str, under: str, ref: str | None, base_spot_u: float, b
             "ts": spx_t if spx_t > 0 else now_t,
         }
 
-    # CME / COMEX Futures-referenced aliases (GOLD->GC=F or fallback for USTEC/US500)
+    # CME / COMEX Futures-referenced aliases (NQ->NQ=F, ES->ES=F, GOLD->GC=F, or fallback for USTEC/US500)
     if ref:
         mkt_open_r, _ = _is_market_open_now(sym, now_t)
         syms_q = [ref]
-        if sym in ("USTEC", "NQ", "NAS100", "US500", "ES") and under:
+        if sym in ("USTEC", "NAS100", "US500", "SP500") and under:
             syms_q.append(under)
         qs = fetch_yahoo_quotes(syms_q)
         q = qs.get(ref)
+        if not q or float(q.get("regularMarketPrice") or 0.0) <= 0:
+            q = _fetch_yahoo_v8_quote(ref) or q
         qu = qs.get(under) if under in qs else None
+        if (not q or float(q.get("regularMarketPrice") or 0.0) <= 0) and sym in SINA_FUT_MAP:
+            s_code_f, s_lbl_f = SINA_FUT_MAP[sym]
+            sb_f = _fetch_sina_futures_bbo().get(s_code_f)
+            if sb_f and sb_f.get("bid", 0) > 0 and sb_f.get("ask", 0) >= sb_f.get("bid", 0):
+                px_s = (float(sb_f["bid"]) + float(sb_f["ask"])) * 0.5
+                return {
+                    "spot": round(px_s, 2),
+                    "spot_u": (px_s / scale) if scale > 0 else base_spot_u,
+                    "scale": scale,
+                    "bid": round(float(sb_f["bid"]), 2),
+                    "ask": round(float(sb_f["ask"]), 2),
+                    "feed": f"Sina {s_lbl_f} L1 · {under} Chain",
+                    "state": "LIVE" if mkt_open_r else "CLOSED",
+                    "ts": now_t,
+                }
         if q and float(q.get("regularMarketPrice") or 0) > 0:
             px = float(q["regularMarketPrice"])
             fut_t = float(q.get("regularMarketTime") or 0)
@@ -5400,8 +5599,8 @@ def fetch_live_tick(sym: str, under: str, ref: str | None, base_spot_u: float, b
             state_lbl = str(q.get("marketState") or ("LIVE" if mkt_open_r else "CLOSED"))
             if not mkt_open_r:
                 state_lbl = "CLOSED"
-            # Close CME delay using live extended-hours underlying quote & real ratio
-            if mkt_open_r and qu and sym in ("USTEC", "NQ", "NAS100", "US500", "ES"):
+            # Close CME delay using live extended-hours underlying quote & real ratio (Cash CFD only — never taint NQ/ES futures!)
+            if mkt_open_r and qu and sym in ("USTEC", "NAS100", "US500", "SP500"):
                 u_px, u_t, u_state = _yahoo_eff_quote(qu)
                 with LOCK:
                     r_info = LIVE_RT_RATIO.get(sym)
@@ -5426,11 +5625,11 @@ def fetch_live_tick(sym: str, under: str, ref: str | None, base_spot_u: float, b
             }
         return fallback
 
-    # Standard US Stocks & ETFs (prefer fresher live source between Biquote & Yahoo; honest CLOSED outside sessions!)
+    # Standard US Stocks & ETFs (prefer fresher live source between Biquote & Yahoo v7/v8 w/ extended-hours close!)
     mkt_open_e, _ = _is_market_open_now(sym, now_t)
     bq_st = fetch_biquote_quote(BIQUOTE_MAP[sym]) if (sym in BIQUOTE_MAP) else None
-    qs = fetch_yahoo_quotes([under])
-    q = qs.get(under) or {}
+    qs = {} if IS_CLOUD else fetch_yahoo_quotes([under])
+    q = qs.get(under) or _fetch_yahoo_v8_quote(under) or {}
     y_px, y_t, y_state = _yahoo_eff_quote(q)
     if bq_st and bq_st["mid"] > 0 and bq_st["ts"] > 0 and (now_t - bq_st["ts"]) < 600.0 and bq_st["ts"] >= y_t - 60.0 and mkt_open_e:
         mid, bid, ask = bq_st["mid"], bq_st["bid"], bq_st["ask"]
@@ -5524,7 +5723,11 @@ def get_fast_live_tick(sym: str, under: str, ref: str | None, base_spot_u: float
             return tk0
         if base_scale <= 0 or abs(c_scale - base_scale) / max(base_scale, 1e-6) < 0.01:
             ensure_tick_poller(sym, under, ref, base_spot_u, base_scale)
-            return cached["tick"]
+            tk_ret = dict(cached["tick"])
+            if base_scale > 0 and float(tk_ret.get("spot") or 0.0) > 0:
+                tk_ret["scale"] = base_scale
+                tk_ret["spot_u"] = float(tk_ret["spot"]) / base_scale
+            return tk_ret
     t_first = fetch_live_tick(sym, under, ref, base_spot_u, base_scale)
     with LOCK:
         LIVE_TICK_CACHE[sym] = {"tick": t_first, "ts": time.time()}
@@ -5618,6 +5821,22 @@ def _load_chain_bundle_unlocked(sym: str, dte_key: str, force: bool = False) -> 
         n_exp = (8 if IS_CLOUD else 14) if dte_key == "1m" else (6 if IS_CLOUD else 10)
         # Prefetch live cash/CFD reference quote IN PARALLEL with Cboe/Yahoo options chain!
         def _pref_ref_quote():
+            # Futures (NQ/ES/GOLD/GC): always fetch real CME/COMEX ref quote, never Cash CFD!
+            if sym in ("NQ", "ES", "GOLD", "GC") and ref:
+                q_f = _fetch_yahoo_v8_quote(ref)
+                if q_f and float(q_f.get("regularMarketPrice") or 0.0) > 0:
+                    return ("fut", float(q_f["regularMarketPrice"]))
+                return ("fut", 0.0)
+            # Cash CFD / Spot Gold: match fetch_live_tick exact priority (cTrader -> Capital -> OANDA -> Biquote -> Swissquote)
+            with LOCK:
+                ct_ok_p = bool(WS_STATUS.get("ctrader") and CTRADER_IS_LIVE)
+                ct_q_p = dict(CTRADER_QUOTES.get(sym) or {}) if ct_ok_p else {}
+            if ct_q_p and float(ct_q_p.get("mid") or 0.0) > 0:
+                return ("ct", float(ct_q_p["mid"]))
+            if sym in CAPITAL_EPIC_MAP and FEEDS.get("capital_api_key") and FEEDS.get("capital_identifier") and FEEDS.get("capital_password"):
+                cp_p = _fetch_capital_quote(sym)
+                if cp_p and float(cp_p.get("mid") or 0.0) > 0:
+                    return ("cap", float(cp_p["mid"]))
             if ref == "XAUUSD_BBO":
                 oa_x = fetch_oanda_spot("XAU_USD")
                 if oa_x and oa_x[0] > 0:
@@ -5674,6 +5893,8 @@ def _load_chain_bundle_unlocked(sym: str, dte_key: str, force: bool = False) -> 
         else:
             qs = {} if IS_CLOUD else fetch_yahoo_quotes([under, "GC=F"])
             live_u, _, _ = _yahoo_eff_quote(qs.get(under))
+            if live_u <= 0:
+                live_u, _, _ = _yahoo_eff_quote(_fetch_yahoo_v8_quote(under))
             if live_u > 0:
                 spot_u = live_u
             ref_x = pref_ref_val if pref_ref_val > 0 else 0.0
@@ -5699,6 +5920,8 @@ def _load_chain_bundle_unlocked(sym: str, dte_key: str, force: bool = False) -> 
         else:
             qs = {} if IS_CLOUD else fetch_yahoo_quotes([ref, under])
             live_u, _, _ = _yahoo_eff_quote(qs.get(under))
+            if live_u <= 0:
+                live_u, _, _ = _yahoo_eff_quote(_fetch_yahoo_v8_quote(under))
             if live_u > 0:
                 spot_u = live_u
             ref_px_live = pref_ref_val if pref_ref_val > 0 else 0.0
@@ -5711,12 +5934,8 @@ def _load_chain_bundle_unlocked(sym: str, dte_key: str, force: bool = False) -> 
                         ref_px_live = float(_bc[1][-1]["c"])
             if ref_px_live <= 0:
                 ref_px_live = float((qs.get(ref) or {}).get("regularMarketPrice") or 0)
-            if ref_px_live <= 0 and IS_CLOUD:
-                try:
-                    d_rf = _yahoo_get_json(f"https://query1.finance.yahoo.com/v8/finance/chart/{urllib.parse.quote(ref, safe='')}?interval=1d&range=2d", "", timeout=4)
-                    ref_px_live = float(d_rf["chart"]["result"][0]["meta"].get("regularMarketPrice") or 0.0)
-                except Exception:
-                    pass
+            if ref_px_live <= 0:
+                ref_px_live = float((_fetch_yahoo_v8_quote(ref) or {}).get("regularMarketPrice") or 0)
             if ref_px_live > 0 and spot_u > 0:
                 base_scale = ref_px_live / spot_u
                 scale_ok = True
@@ -5725,13 +5944,13 @@ def _load_chain_bundle_unlocked(sym: str, dte_key: str, force: bool = False) -> 
                 scale_ok = True
             else:
                 scale_ok = False
-            min_ok_sc = 1.5 if sym in ("USTEC", "NQ", "NAS100", "US500", "ES", "XAUUSD", "XAU", "GOLD", "GC") else 0.0
+            min_ok_sc = 1.5 if sym in ("USTEC", "NQ", "NAS100", "US500", "SP500", "ES", "XAUUSD", "XAU", "GOLD", "GC") else 0.0
             if scale_ok and base_scale > min_ok_sc:
                 with LOCK:
                     LAST_VALID_SCALE[f"{sym}|{under}"] = base_scale
             else:
                 scale_ok = False
-        if sym in ("USTEC", "NQ", "NAS100", "US500", "ES") and ((not under_open and prev_sc > 1.5) or scale_ok) and base_scale > 1.5:
+        if sym in ("USTEC", "NAS100", "US500", "SP500") and ((not under_open and prev_sc > 1.5) or scale_ok) and base_scale > 1.5:
             with LOCK:
                 LIVE_RT_RATIO[sym] = (base_scale, time.time())
 
@@ -7139,7 +7358,7 @@ def _deribit_ws_loop() -> None:
 
 
 def _radar_spot_feeder_loop() -> None:
-    """Batch-poll all non-crypto radar spots in ONE fast Yahoo call (~1.2s cadence) so Markets Overview stays live."""
+    """Refresh non-crypto radar spots using single-authority broker/Biquote quotes (avoids Yahoo v7 429 on Render)."""
     global WS_WL_SEQ
     q_map = [
         ("USTEC", "NQ=F", True),
@@ -7151,50 +7370,81 @@ def _radar_spot_feeder_loop() -> None:
     tickers = [t for _, t, _ in q_map]
     while True:
         try:
-            qs = fetch_yahoo_quotes(tickers)
             now_t = time.time()
             changed = False
-            with LOCK:
-                for sym_u, tk, is_fut in q_map:
+            has_cap = bool(FEEDS.get("capital_api_key") and FEEDS.get("capital_identifier") and FEEDS.get("capital_password"))
+            qs = {} if IS_CLOUD else fetch_yahoo_quotes(tickers)
+            for sym_u, tk, is_fut in q_map:
+                with LOCK:
                     rc = RADAR_CACHE.get(sym_u)
-                    if not rc:
-                        continue
-                    mkt_o, mkt_st = _is_market_open_now(sym_u, now_t)
-                    if not mkt_o:
-                        if rc.get("market_state") != "CLOSED":
-                            rc["market_state"] = "CLOSED"
+                if not rc:
+                    continue
+                mkt_o, mkt_st = _is_market_open_now(sym_u, now_t)
+                direct_px = 0.0
+                if has_cap and sym_u in CAPITAL_EPIC_MAP:
+                    cp_r = _fetch_capital_quote(sym_u)
+                    if cp_r and float(cp_r.get("mid") or 0.0) > 0:
+                        direct_px = round(float(cp_r["mid"]), 2)
+                elif sym_u in ("USTEC", "US500", "XAUUSD") and sym_u in BIQUOTE_MAP:
+                    bq_r = fetch_biquote_quote(BIQUOTE_MAP[sym_u])
+                    if bq_r and float(bq_r.get("mid") or 0.0) > 0:
+                        direct_px = round(float(bq_r["mid"]), 2)
+                elif IS_CLOUD and sym_u in ("SPX", "NVDA"):
+                    yv_r = _fetch_yahoo_v8_quote(tk)
+                    px_v, _, _ = _yahoo_eff_quote(yv_r)
+                    if px_v > 0:
+                        direct_px = round(px_v, 2)
+                if direct_px > 0:
+                    with LOCK:
+                        rc2 = RADAR_CACHE.get(sym_u)
+                        if rc2:
+                            st_tgt = mkt_st if mkt_o else "CLOSED"
+                            if abs(direct_px - float(rc2.get("spot") or 0.0)) >= 0.001 or rc2.get("market_state") != st_tgt:
+                                rc2["spot"] = direct_px
+                                rc2["market_state"] = st_tgt
+                                changed = True
+                    continue
+                if not mkt_o:
+                    with LOCK:
+                        rc2 = RADAR_CACHE.get(sym_u)
+                        if rc2 and rc2.get("market_state") != "CLOSED":
+                            rc2["market_state"] = "CLOSED"
                             changed = True
-                        continue
-                    q = qs.get(tk)
-                    px, _, st = _yahoo_eff_quote(q)
-                    if px <= 0:
+                    continue
+                q = qs.get(tk)
+                px, _, st = _yahoo_eff_quote(q)
+                if px <= 0:
+                    continue
+                with LOCK:
+                    rc2 = RADAR_CACHE.get(sym_u)
+                    if not rc2:
                         continue
                     if is_fut:
                         prev_b = RADAR_FUT_BASIS.get(sym_u)
                         if prev_b is None:
-                            RADAR_FUT_BASIS[sym_u] = (px, float(rc.get("spot") or px))
+                            RADAR_FUT_BASIS[sym_u] = (px, float(rc2.get("spot") or px))
                             continue
                         f0, c0 = prev_b
                         sp_est = round(c0 + (px - f0), 2)
                         if abs(sp_est - c0) / max(c0, 1e-6) > 0.04:
-                            RADAR_FUT_BASIS[sym_u] = (px, float(rc.get("spot") or px))
+                            RADAR_FUT_BASIS[sym_u] = (px, float(rc2.get("spot") or px))
                             continue
-                        # Re-anchor gently when full GEX frame just refreshed
-                        if now_t - float(rc.get("updated_ts") or 0.0) < 3.0:
-                            RADAR_FUT_BASIS[sym_u] = (px, float(rc.get("spot") or sp_est))
-                            sp_est = float(rc.get("spot") or sp_est)
+                        if now_t - float(rc2.get("updated_ts") or 0.0) < 3.0:
+                            RADAR_FUT_BASIS[sym_u] = (px, float(rc2.get("spot") or sp_est))
+                            sp_est = float(rc2.get("spot") or sp_est)
                     else:
                         sp_est = round(px, 2)
-                    if abs(sp_est - float(rc.get("spot") or 0.0)) >= 0.001 or rc.get("market_state") != (st or mkt_st):
-                        rc["spot"] = sp_est
-                        rc["market_state"] = st or mkt_st
+                    if abs(sp_est - float(rc2.get("spot") or 0.0)) >= 0.001 or rc2.get("market_state") != (st or mkt_st):
+                        rc2["spot"] = sp_est
+                        rc2["market_state"] = st or mkt_st
                         changed = True
-                if changed:
+            if changed:
+                with LOCK:
                     WS_WL_SEQ += 1
                     WS_STATUS["spot_feeder_last"] = now_t
         except Exception:
             pass
-        time.sleep(1.2)
+        time.sleep(1.5 if IS_CLOUD else 1.2)
 
 
 def _tradfi_ws_loop() -> None:
@@ -7970,6 +8220,10 @@ def _ctrader_ws_loop() -> None:
                                 cur_q["lp"] = mid_v
                                 cur_q["ts"] = now_t
                                 cur_q["ct_src"] = b_nm
+                                if CTRADER_IS_LIVE and gs not in _FUT_OR_IDX_EXCL:
+                                    CTRADER_QUOTES[gs] = {"bid": b_eff, "ask": a_eff, "mid": mid_v, "ts": now_t, "source": f"cTrader {b_nm}"}
+                                if gs in _FUT_OR_IDX_EXCL:
+                                    continue
                                 TRADFI_QUOTES[tv_k] = cur_q
                                 if prev_lp > 0 and mid_v != prev_lp:
                                     tid = TRADFI_NEXT_TID
@@ -8040,7 +8294,8 @@ def _capital_rest_base(env: str = "live") -> str:
 
 
 def _capital_get_session(force: bool = False) -> tuple[str, str, str]:
-    """Authenticate POST /api/v1/session -> (CST, X-SECURITY-TOKEN, env), cached 8 min."""
+    """Authenticate POST /api/v1/session -> (CST, X-SECURITY-TOKEN, env), single-flight cached 8 min w/ 403/429 cooldown."""
+    global _CAPITAL_AUTH_FAIL_UNTIL
     api_key = str(FEEDS.get("capital_api_key") or "").strip()
     ident = str(FEEDS.get("capital_identifier") or "").strip()
     pwd = str(FEEDS.get("capital_password") or "").strip()
@@ -8051,35 +8306,103 @@ def _capital_get_session(force: bool = False) -> tuple[str, str, str]:
     with LOCK:
         if (not force) and CAPITAL_SESS.get("cst") and CAPITAL_SESS.get("sec") and CAPITAL_SESS.get("env") == env and (now_t - float(CAPITAL_SESS.get("ts") or 0.0)) < 480.0:
             return str(CAPITAL_SESS["cst"]), str(CAPITAL_SESS["sec"]), env
-    base = _capital_rest_base(env)
-    payload = json.dumps({"identifier": ident, "password": pwd, "encryptedPassword": False}).encode("utf-8")
-    req = urllib.request.Request(
-        f"{base}/api/v1/session",
-        data=payload,
-        method="POST",
-        headers={"Content-Type": "application/json", "X-CAP-API-KEY": api_key, "Accept": "application/json", "User-Agent": eng.UA},
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=8.0) as r:
-            cst = str(r.headers.get("CST") or "").strip()
-            sec = str(r.headers.get("X-SECURITY-TOKEN") or "").strip()
-        if not (cst and sec):
-            with LOCK:
-                CAPITAL_META["error"] = "Capital.com session missing CST/X-SECURITY-TOKEN"
+        if now_t < _CAPITAL_AUTH_FAIL_UNTIL:
             return "", "", env
+    with _CAPITAL_AUTH_LOCK:
+        now_t = time.time()
         with LOCK:
-            CAPITAL_SESS.update({"cst": cst, "sec": sec, "ts": time.time(), "env": env})
-            CAPITAL_META["error"] = ""
-            CAPITAL_META["env"] = env
-        return cst, sec, env
-    except urllib.error.HTTPError as e:
-        with LOCK:
-            CAPITAL_META["error"] = f"Capital.com auth HTTP {e.code}"
-        return "", "", env
-    except Exception as e:
-        with LOCK:
-            CAPITAL_META["error"] = str(e)
-        return "", "", env
+            if (not force) and CAPITAL_SESS.get("cst") and CAPITAL_SESS.get("sec") and CAPITAL_SESS.get("env") == env and (now_t - float(CAPITAL_SESS.get("ts") or 0.0)) < 480.0:
+                return str(CAPITAL_SESS["cst"]), str(CAPITAL_SESS["sec"]), env
+            if now_t < _CAPITAL_AUTH_FAIL_UNTIL:
+                return "", "", env
+        base = _capital_rest_base(env)
+        payload = json.dumps({"identifier": ident, "password": pwd, "encryptedPassword": False}).encode("utf-8")
+        req = urllib.request.Request(
+            f"{base}/api/v1/session",
+            data=payload,
+            method="POST",
+            headers={"Content-Type": "application/json", "X-CAP-API-KEY": api_key, "Accept": "application/json", "User-Agent": eng.UA},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=8.0) as r:
+                cst = str(r.headers.get("CST") or "").strip()
+                sec = str(r.headers.get("X-SECURITY-TOKEN") or "").strip()
+            if not (cst and sec):
+                with LOCK:
+                    CAPITAL_META["error"] = "Capital.com session missing CST/X-SECURITY-TOKEN"
+                return "", "", env
+            with LOCK:
+                CAPITAL_SESS.update({"cst": cst, "sec": sec, "ts": time.time(), "env": env})
+                CAPITAL_META["error"] = ""
+                CAPITAL_META["env"] = env
+            return cst, sec, env
+        except urllib.error.HTTPError as e:
+            with LOCK:
+                CAPITAL_META["error"] = f"Capital.com auth HTTP {e.code}"
+                if e.code in (403, 429):
+                    _CAPITAL_AUTH_FAIL_UNTIL = time.time() + 60.0
+            return "", "", env
+        except Exception as e:
+            with LOCK:
+                CAPITAL_META["error"] = str(e)
+            return "", "", env
+
+
+def _fetch_capital_quote(sym_u: str) -> dict | None:
+    """Single-authority Capital.com quote (WS CAPITAL_QUOTES -> REST /api/v1/markets/{epic} -> CAPITAL_BARS last close)."""
+    epic = CAPITAL_EPIC_MAP.get(sym_u)
+    if not epic or not (FEEDS.get("capital_api_key") and FEEDS.get("capital_identifier") and FEEDS.get("capital_password")):
+        return None
+    now_t = time.time()
+    mkt_open = _is_market_open_now(sym_u, now_t)[0]
+    cap_env_lbl = "Demo" if FEEDS.get("capital_env") == "demo" else "Live"
+    with LOCK:
+        ws_q = dict(CAPITAL_QUOTES.get(epic) or {})
+        ws_ok = bool(WS_STATUS.get("capital"))
+        mc = _CAPITAL_MKT_CACHE.get(epic)
+    if ws_q and float(ws_q.get("mid") or 0.0) > 0:
+        if (ws_ok and (now_t - float(ws_q.get("ts") or 0.0)) < 30.0) or (not mkt_open and ws_q.get("is_ws")):
+            return ws_q
+    ttl = 2.0 if mkt_open else 30.0
+    if mc and (now_t - mc[0]) < ttl:
+        return mc[1]
+    cst, sec, env = _capital_get_session(force=False)
+    if cst and sec:
+        base = _capital_rest_base(env)
+        req = urllib.request.Request(
+            f"{base}/api/v1/markets/{urllib.parse.quote(epic, safe='')}",
+            headers={"CST": cst, "X-SECURITY-TOKEN": sec, "Accept": "application/json", "User-Agent": eng.UA},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=5.0) as r:
+                j = json.loads(r.read().decode("utf-8"))
+            snap = j.get("snapshot") or {}
+            bid_v = float(snap.get("bid") or 0.0)
+            ask_v = float(snap.get("offer") or snap.get("ask") or 0.0)
+            if bid_v > 0 and ask_v >= bid_v:
+                mid_v = (bid_v + ask_v) * 0.5
+                q_ts = _parse_iso_ts(snap.get("updateTimeUTC") or snap.get("updateTime") or "") or now_t
+                out = {"bid": bid_v, "ask": ask_v, "mid": mid_v, "ts": q_ts, "source": f"Capital.com {cap_env_lbl} {epic}"}
+                with LOCK:
+                    _CAPITAL_MKT_CACHE[epic] = (now_t, out)
+                    if len(_CAPITAL_MKT_CACHE) > 30:
+                        for ok_c in sorted(_CAPITAL_MKT_CACHE, key=lambda k: _CAPITAL_MKT_CACHE[k][0])[:-30]:
+                            _CAPITAL_MKT_CACHE.pop(ok_c, None)
+                    prev_wq = CAPITAL_QUOTES.get(epic)
+                    if not prev_wq or q_ts >= float(prev_wq.get("ts") or 0.0):
+                        CAPITAL_QUOTES[epic] = out
+                return out
+        except Exception:
+            pass
+    # Fallback to latest Capital.com candle close (keeps spot 100% locked to SuperChart candles!)
+    with LOCK:
+        cb = list(CAPITAL_BARS.get((epic, "m5")) or CAPITAL_BARS.get((epic, "m1")) or [])
+    if cb:
+        lb = cb[-1]
+        cl_v = float(lb.get("c") or 0.0)
+        if cl_v > 0:
+            return {"bid": cl_v, "ask": cl_v, "mid": cl_v, "ts": float(lb.get("ts") or now_t), "source": f"Capital.com {cap_env_lbl} {epic} (bar)"}
+    return ws_q if (ws_q and float(ws_q.get("mid") or 0.0) > 0) else None
 
 
 def _decode_capital_price_row(row: dict) -> dict | None:
@@ -8199,6 +8522,16 @@ def fetch_capital_candles(sym_u: str, tf_l: str, count: int = 500) -> list[dict]
         for lb in (CAPITAL_BARS.get((epic, src_tf)) or []):
             rows_out[lb["ts"]] = lb
     out = [rows_out[k] for k in sorted(rows_out.keys())]
+    if out:
+        lb_c = out[-1]
+        c_mid = float(lb_c.get("c") or 0.0)
+        c_ts = float(lb_c.get("ts") or 0.0)
+        cap_env_lbl = "Demo" if FEEDS.get("capital_env") == "demo" else "Live"
+        if c_mid > 0:
+            with LOCK:
+                prev_q = CAPITAL_QUOTES.get(epic)
+                if not prev_q or (not prev_q.get("is_ws") and c_ts >= float(prev_q.get("ts") or 0.0)):
+                    CAPITAL_QUOTES[epic] = {"bid": c_mid, "ask": c_mid, "mid": c_mid, "ts": c_ts, "source": f"Capital.com {cap_env_lbl} {epic} (bar)", "is_ws": False}
     if tf_l == "m3" and out:
         out = _aggregate_ohlcv(out, tf_sec)
     if len(out) > count:
@@ -8288,9 +8621,13 @@ def _capital_ws_loop() -> None:
                     ask_v = float(p.get("ofr") or 0.0)
                     if bid_v > 0 and ask_v >= bid_v:
                         mid_v = (bid_v + ask_v) * 0.5
+                        cap_env_lbl = "Demo" if env == "demo" else "Live"
                         with LOCK:
                             WS_STATUS["capital_last"] = now_t
+                            CAPITAL_QUOTES[epic] = {"bid": bid_v, "ask": ask_v, "mid": mid_v, "ts": now_t, "source": f"Capital.com {cap_env_lbl} {epic}", "is_ws": True}
                             for gs in g_syms:
+                                if gs in _FUT_OR_IDX_EXCL:
+                                    continue
                                 spec_c = TRADFI_TV_SPEC.get(gs)
                                 tv_k = spec_c[0] if spec_c else gs
                                 prev_q = dict(TRADFI_QUOTES.get(tv_k) or {})
@@ -8640,6 +8977,9 @@ def compute_frame(
     rv_fallback = float(bundle.get("rv_fallback", 0.20))
     if sym in ("BTC", "ETH"):
         scale = float(bundle["base_scale"]) if float(bundle.get("base_scale") or 0.0) > 0 else 1.0
+        S = float(tick["spot"]) / scale
+    elif float(bundle.get("base_scale") or 0.0) > 0 and float(tick.get("spot") or 0.0) > 0:
+        scale = float(bundle["base_scale"])
         S = float(tick["spot"]) / scale
     else:
         S = float(tick["spot_u"])
@@ -10436,18 +10776,19 @@ def fetch_superchart_candles(symbol: str, tf: str = "m5", tail_only: bool = Fals
                 with LOCK:
                     CANDLE_CACHE[ck] = (now_t, out_ct)
                 return out_ct
-        # Priority 0b: Capital.com 0ms WS + REST OHLC (non-crypto CFDs; explicit Demo opt-in only!)
-        cap_epic = CAPITAL_EPIC_MAP.get(sym_u)
+        # Priority 0b: Capital.com 0ms WS + REST OHLC (non-crypto CFDs; SPX/SPXW basis-aligned via US500!)
+        cap_sym_key = "US500" if sym_u in ("SPX", "SPXW") else sym_u
+        cap_epic = CAPITAL_EPIC_MAP.get(cap_sym_key)
         if cap_epic and FEEDS.get("capital_api_key") and FEEDS.get("capital_identifier") and FEEDS.get("capital_password") and tf_l in CAPITAL_TF_MAP:
-            cap_bars = fetch_capital_candles(sym_u, tf_l, count=40 if tail_only else 1000)
+            cap_bars = fetch_capital_candles(cap_sym_key, tf_l, count=40 if tail_only else 1000)
             if len(cap_bars) >= 5:
                 basis_cp = 0.0
                 b_tag_cp = ""
                 if sym_u in ("SPX", "SPXW"):
                     if live_spot <= 0:
                         try:
-                            qs_s = fetch_yahoo_quotes(["^SPX"])
-                            live_spot = float((qs_s.get("^SPX") or {}).get("regularMarketPrice") or 0.0)
+                            qs_s = _fetch_yahoo_v8_quote("^SPX") or {}
+                            live_spot = float(qs_s.get("regularMarketPrice") or 0.0)
                         except Exception:
                             live_spot = 0.0
                     if live_spot > 0 and cap_bars[-1]["c"] > 0 and abs(live_spot - cap_bars[-1]["c"]) / cap_bars[-1]["c"] < 0.04:
@@ -10632,37 +10973,50 @@ def fetch_superchart_candles(symbol: str, tf: str = "m5", tail_only: bool = Fals
             candidates.append((under, False))
 
         cookie_hdr = get_yahoo_cookie_optional()
-        eff_rng = ("5d" if tf_l in ("m1", "m3", "m5") else ("1mo" if tf_l in ("m15", "m30", "h1") else yh_rng)) if fast_first else yh_rng
+        if tail_only:
+            eff_rng = "5d" if tf_l in ("m1", "m3", "m5", "m15", "m30", "h1") else "1mo"
+        elif fast_first:
+            eff_rng = "5d" if tf_l in ("m1", "m3", "m5") else ("1mo" if tf_l in ("m15", "m30", "h1") else yh_rng)
+        else:
+            eff_rng = yh_rng
         for yh_sym, need_basis in candidates:
             enc = urllib.parse.quote(yh_sym, safe="")
             try:
-                url = f"https://query2.finance.yahoo.com/v8/finance/chart/{enc}?interval={yh_iv}&range={eff_rng}&includePrePost=true"
-                data = _yahoo_get_json(url, cookie_hdr, timeout=12)
-                res = data["chart"]["result"][0]
-                ts_list = res.get("timestamp") or []
-                q0 = (res.get("indicators") or {}).get("quote", [{}])[0]
-                opens = q0.get("open") or []
-                highs = q0.get("high") or []
-                lows = q0.get("low") or []
-                closes = q0.get("close") or []
-                vols = q0.get("volume") or []
+                rng_tries = [eff_rng]
+                wider_rng = "7d" if tf_l in ("m1", "m3") else yh_rng
+                if (fast_first or tail_only) and wider_rng != eff_rng:
+                    rng_tries.append(wider_rng)
                 tmp: list[dict] = []
-                for idx, (t, op, hi, lo, cl) in enumerate(zip(ts_list, opens, highs, lows, closes)):
-                    if cl is None or float(cl) <= 0:
-                        continue
-                    cl_f = float(cl)
-                    op_f = float(op) if op is not None and float(op) > 0 else cl_f
-                    hi_f = float(hi) if hi is not None and float(hi) > 0 else max(op_f, cl_f)
-                    lo_f = float(lo) if lo is not None and float(lo) > 0 else min(op_f, cl_f)
-                    vl_f = float(vols[idx]) if idx < len(vols) and vols[idx] is not None and float(vols[idx]) > 0 else 0.0
-                    tmp.append({
-                        "ts": float(t),
-                        "o": op_f,
-                        "h": hi_f,
-                        "l": lo_f,
-                        "c": cl_f,
-                        "v": vl_f,
-                    })
+                for rng_try in rng_tries:
+                    url = f"https://query2.finance.yahoo.com/v8/finance/chart/{enc}?interval={yh_iv}&range={rng_try}&includePrePost=true"
+                    data = _yahoo_get_json(url, cookie_hdr, timeout=12)
+                    res = data["chart"]["result"][0]
+                    ts_list = res.get("timestamp") or []
+                    q0 = (res.get("indicators") or {}).get("quote", [{}])[0]
+                    opens = q0.get("open") or []
+                    highs = q0.get("high") or []
+                    lows = q0.get("low") or []
+                    closes = q0.get("close") or []
+                    vols = q0.get("volume") or []
+                    tmp = []
+                    for idx, (t, op, hi, lo, cl) in enumerate(zip(ts_list, opens, highs, lows, closes)):
+                        if cl is None or float(cl) <= 0:
+                            continue
+                        cl_f = float(cl)
+                        op_f = float(op) if op is not None and float(op) > 0 else cl_f
+                        hi_f = float(hi) if hi is not None and float(hi) > 0 else max(op_f, cl_f)
+                        lo_f = float(lo) if lo is not None and float(lo) > 0 else min(op_f, cl_f)
+                        vl_f = float(vols[idx]) if idx < len(vols) and vols[idx] is not None and float(vols[idx]) > 0 else 0.0
+                        tmp.append({
+                            "ts": float(t),
+                            "o": op_f,
+                            "h": hi_f,
+                            "l": lo_f,
+                            "c": cl_f,
+                            "v": vl_f,
+                        })
+                    if len(tmp) >= 10:
+                        break
                 if len(tmp) < 10:
                     continue
                 if tf_l in ("m3", "h4"):
@@ -10798,6 +11152,23 @@ def fetch_superchart_candles(symbol: str, tf: str = "m5", tail_only: bool = Fals
                 break
             except Exception:
                 continue
+
+        # Fallback for Futures (GOLD/GC/NQ/ES) via TradingView Futures WS bars (fixes GOLD m1 HTTP 500 on holidays!)
+        if not bars and sym_u in ("GOLD", "GC", "NQ", "ES"):
+            tv_fut_sym = {"GOLD": "COMEX:GC1!", "GC": "COMEX:GC1!", "NQ": "CME_MINI:NQ1!", "ES": "CME_MINI:ES1!"}[sym_u]
+            tv_iv_f = TF_TO_TV_IV.get(tf_l, "5")
+            try:
+                tv_res_f = _fetch_tv_bars_batch([(tv_fut_sym, tv_iv_f, 40 if tail_only else 500, False, 15.0)], timeout_s=5.0)
+                tv_rows_f = tv_res_f.get((tv_fut_sym, tv_iv_f, False)) or []
+                if len(tv_rows_f) >= 5:
+                    bars = [
+                        {"ts": float(r[0]), "o": round(r[1], 2), "h": round(r[2], 2), "l": round(r[3], 2), "c": round(r[4], 2), "v": round(r[5], 2)}
+                        for r in tv_rows_f
+                    ]
+                    src_lbl = f"TradingView {tv_fut_sym} ({tf_l.upper()}, futures fallback)"
+                    feed_id = f"tv:{tv_fut_sym}"
+            except Exception:
+                pass
 
     if not bars:
         if hit and hit[1]:
@@ -11566,17 +11937,23 @@ def fetch_corr_snapshot() -> dict:
                 k_i, tk_i, lb_i = spec_t
                 try:
                     enc_i = urllib.parse.quote(tk_i, safe="")
-                    d_i = _yahoo_get_json(f"https://query1.finance.yahoo.com/v8/finance/chart/{enc_i}?interval=1d&range=2d", "", timeout=5)
-                    meta_i = d_i["chart"]["result"][0]["meta"]
+                    d_i = _yahoo_get_json(f"https://query1.finance.yahoo.com/v8/finance/chart/{enc_i}?interval=1d&range=5d", "", timeout=5)
+                    res_i = d_i["chart"]["result"][0]
+                    meta_i = res_i["meta"]
                     px_i = float(meta_i.get("regularMarketPrice") or 0.0)
-                    prev_i = float(meta_i.get("chartPreviousClose") or meta_i.get("previousClose") or 0.0)
+                    prev_i = float(meta_i.get("previousClose") or meta_i.get("regularMarketPreviousClose") or 0.0)
+                    cl_i = [float(x) for x in (((res_i.get("indicators") or {}).get("quote") or [{}])[0].get("close") or []) if x is not None and float(x) > 0]
+                    if prev_i <= 0 and len(cl_i) >= 2:
+                        prev_i = cl_i[-2]
+                    if prev_i <= 0:
+                        prev_i = float(meta_i.get("chartPreviousClose") or 0.0)
                     if px_i > 0:
                         pct_i = ((px_i - prev_i) / prev_i * 100.0) if prev_i > 0 else 0.0
                         return k_i, {
                             "sym": k_i, "label": lb_i, "ticker": tk_i,
                             "price": round(px_i, 3 if k_i in ("DXY", "US10Y") else 2),
                             "chg_pct": round(pct_i, 2),
-                            "state": "LIVE", "source": "Yahoo v8",
+                            "state": "CLOSED" if not _is_market_open_now(k_i, now_t)[0] else "LIVE", "source": "Yahoo v8",
                         }
                 except Exception:
                     return None

@@ -3730,7 +3730,7 @@ function connectStream(symbol, dte, opts = {}) {
     syncActiveToRadar(data);
     checkLiveAlerts(data);
     if (SC.tvLive && typeof _renderTvGexStrip === 'function') _renderTvGexStrip(data);
-    if (!closed || isFirst) {
+    if (!closed) {
       updateSuperChartLiveTick(data.symbol, data.spot, data.surface_price && data.surface_price.length ? data.surface_price[data.surface_price.length - 1].ts : Date.now() / 1000, false, isFirst);
     }
 
@@ -6924,6 +6924,16 @@ function _scMergeBars(incoming, feedId = '') {
   return changed;
 }
 
+function _scFeedRank(fid) {
+  const s = String(fid || '').toLowerCase();
+  if (s.startsWith('ctrader:') || s.startsWith('binance:')) return 5;
+  if (s.startsWith('capital:')) return 4;
+  if (s.startsWith('oanda:')) return 3;
+  if (s.startsWith('biquote:') || s.startsWith('tv:')) return 2;
+  if (s.startsWith('yahoo:')) return 1;
+  return 0;
+}
+
 async function _scSyncCandlesSilent() {
   if (PAUSED || !SC.sym || SC.loading || SC.syncInFlight || SC.replay.active || document.hidden) return;
   const symU = SC.sym, tfL = SC.tf, seq = SC.reqSeq;
@@ -6935,8 +6945,8 @@ async function _scSyncCandlesSilent() {
     const j = await res.json();
     if (seq !== SC.reqSeq || symU !== SC.sym || tfL !== SC.tf) return;
     if (j.feed_id && SC.feedId && j.feed_id !== SC.feedId) {
-      // Auto-upgrade once if initial load hit fallback Yahoo and Biquote has recovered; never downgrade!
-      if (j.feed_id.startsWith('biquote:') && !SC.feedId.startsWith('biquote:')) {
+      // Only auto-upgrade to a strictly higher-ranked feed; never downgrade Capital/cTrader/OANDA!
+      if (_scFeedRank(j.feed_id) > _scFeedRank(SC.feedId)) {
         loadSuperChart(symU, tfL);
       }
       return;
@@ -7206,6 +7216,22 @@ async function loadSuperChart(sym, tf = SC.tf) {
           .then((r2) => (r2.ok ? r2.json() : null))
           .then((j2) => {
             if (!j2 || seq !== SC.reqSeq || symU !== SC.sym || tfL !== SC.tf) return;
+            if (j2.feed_id && SC.feedId && j2.feed_id !== SC.feedId && Array.isArray(j2.bars) && j2.bars.length >= 10) {
+              if (_scFeedRank(j2.feed_id) >= _scFeedRank(SC.feedId)) {
+                const upgraded = j2.bars.map((b) => _scSanitizeBar(b, SC.tfSec, SC.tf)).filter(Boolean);
+                if (upgraded.length >= 10) {
+                  SC.bars = upgraded;
+                  SC.feedId = j2.feed_id;
+                  if (j2.source) SC.source = j2.source;
+                  SC.barsVer++;
+                  SC.dataVer = (SC.dataVer || 0) + 1;
+                  if ($('scSrc')) $('scSrc').textContent = `${SC.source} · ${SC.bars.length} bars · Drag to pan · Wheel to zoom`;
+                  _saveSymSnap(symU);
+                  scheduleSuperChart();
+                }
+              }
+              return;
+            }
             if (_scMergeBars(j2.bars, j2.feed_id || '')) {
               if (j2.source) SC.source = j2.source;
               if ($('scSrc')) $('scSrc').textContent = `${SC.source} · ${SC.bars.length} bars · Drag to pan · Wheel to zoom`;
@@ -9100,8 +9126,8 @@ function renderSuperChart(d) {
     }
   }
 
-  // Optional Real Binance L2 Orderbook Limit Walls (#5 — BTC/ETH only, zero fake L2!)
-  if (SC.showL2Walls && SC.depthData && SC.depthData.supported && SC.depthData.symbol === SC.sym) {
+  // Optional Real L2 Orderbook Limit Walls (skip diverged HIP-3 perp books so off-market walls never paint!)
+  if (SC.showL2Walls && SC.depthData && SC.depthData.supported && SC.depthData.symbol === SC.sym && !SC.depthData.basis_diverged) {
     const dp = SC.depthData;
     const allW = [...(dp.bids || []), ...(dp.asks || [])];
     const maxUsd = Math.max(...allW.map((w) => w.usd || 0), 1);
@@ -13079,10 +13105,15 @@ connectStream(initialSym, '0dte');
     _deskEsOk = false;
     _deskEsSym = '';
   };
+  const _HL_SYMS = new Set(['BTC','ETH','XAUUSD','XAU','GOLD','GC','XAGUSD','XAG','USTEC','NAS100','NQ','NDX','US500','ES','SPX','SPXW','NVDA','AAPL','TSLA','EURUSD','CL']);
   const _connectDeskEs = (symQ) => {
     if (!symQ) return;
     _closeDeskEs();
     _deskEsSym = symQ;
+    if (_domUseHl && !_HL_SYMS.has(symQ)) {
+      _domUseHl = false;
+      if (_hlBtn) { _hlBtn.className = 'sc-pill'; _hlBtn.textContent = 'HL L2'; }
+    }
     const es = new EventSource(`/api/desk_stream?symbol=${encodeURIComponent(symQ)}`);
     _deskEs = es;
     const _updClock = (d) => {

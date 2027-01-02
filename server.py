@@ -11937,16 +11937,11 @@ def fetch_corr_snapshot() -> dict:
                 k_i, tk_i, lb_i = spec_t
                 try:
                     enc_i = urllib.parse.quote(tk_i, safe="")
-                    d_i = _yahoo_get_json(f"https://query1.finance.yahoo.com/v8/finance/chart/{enc_i}?interval=1d&range=5d", "", timeout=5)
+                    d_i = _yahoo_get_json(f"https://query1.finance.yahoo.com/v8/finance/chart/{enc_i}?interval=1d&range=1d", "", timeout=5)
                     res_i = d_i["chart"]["result"][0]
                     meta_i = res_i["meta"]
                     px_i = float(meta_i.get("regularMarketPrice") or 0.0)
-                    prev_i = float(meta_i.get("previousClose") or meta_i.get("regularMarketPreviousClose") or 0.0)
-                    cl_i = [float(x) for x in (((res_i.get("indicators") or {}).get("quote") or [{}])[0].get("close") or []) if x is not None and float(x) > 0]
-                    if prev_i <= 0 and len(cl_i) >= 2:
-                        prev_i = cl_i[-2]
-                    if prev_i <= 0:
-                        prev_i = float(meta_i.get("chartPreviousClose") or 0.0)
+                    prev_i = float(meta_i.get("chartPreviousClose") or meta_i.get("previousClose") or meta_i.get("regularMarketPreviousClose") or 0.0)
                     if px_i > 0:
                         pct_i = ((px_i - prev_i) / prev_i * 100.0) if prev_i > 0 else 0.0
                         return k_i, {

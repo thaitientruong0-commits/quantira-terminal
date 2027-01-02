@@ -3593,6 +3593,17 @@ function connectStream(symbol, dte, opts = {}) {
     } else {
       STATE = null;
       LAST_HM = null;
+      // Never leave previous symbol's price in #kSpot while switching!
+      const knownR = (Array.isArray(RADAR_ITEMS) ? RADAR_ITEMS.find((x) => x.symbol === sym) : null)
+        || (SC.wlData && Array.isArray(SC.wlData.items) ? SC.wlData.items.find((x) => x.symbol === sym) : null)
+        || (window._LIVE_WL_QUOTES && window._LIVE_WL_QUOTES[sym]);
+      if ($('kSpot')) $('kSpot').textContent = (knownR && Number(knownR.spot) > 0) ? fmtP(Number(knownR.spot)) : '—';
+      if ($('kSpotSub')) $('kSpotSub').textContent = `Connecting ${sym}…`;
+    }
+    if (sym === 'BTC' || sym === 'ETH') {
+      if (typeof _startDirectCryptoWs === 'function') _startDirectCryptoWs(sym, SC.tf);
+    } else if (typeof _stopDirectCryptoWs === 'function') {
+      _stopDirectCryptoWs();
     }
     if ($('scSrc') && !(_snap && _snap.bars && _snap.bars.length)) $('scSrc').textContent = `Loading ${sym}…`;
   } else if (!window._SYM_AC && typeof AbortController !== 'undefined') {
@@ -3710,6 +3721,8 @@ function connectStream(symbol, dte, opts = {}) {
     const symU = String(symT || '').toUpperCase().replace(/\//g, '').trim();
     const closedT = Boolean(opts.closed);
     const tsSec = opts.ts || (Date.now() / 1000);
+    window._LIVE_WL_QUOTES = window._LIVE_WL_QUOTES || {};
+    window._LIVE_WL_QUOTES[symU] = { spot: spotV, ts: tsSec, bid: opts.bid, ask: opts.ask };
     const prevSpotT = (STATE && STATE.symbol === symU) ? STATE.spot : null;
     if (STATE && STATE.symbol === symU) {
       STATE.spot = spotV;
@@ -3718,7 +3731,7 @@ function connectStream(symbol, dte, opts = {}) {
       if (opts.ask > 0) STATE.ask = opts.ask;
     }
     const sEl = $('kSpot');
-    if (sEl && STATE && STATE.symbol === symU) {
+    if (sEl && (SC.sym === symU || (STATE && STATE.symbol === symU))) {
       const fTxt = fmtP(spotV);
       if (sEl.textContent !== fTxt) {
         sEl.textContent = fTxt;
@@ -3731,11 +3744,27 @@ function connectStream(symbol, dte, opts = {}) {
         $('kSpotSub').textContent = `Bid ${fmtP(opts.bid)} · Ask ${fmtP(opts.ask)}`;
       }
     }
-    if ($('ivSpotLeg') && STATE && STATE.symbol === symU) $('ivSpotLeg').textContent = `${symU} (${_ivFmtK(spotV)})`;
-    // Atomic SuperChart update (0ms lag, zero exponential smoothing!)
+    if (STATE && STATE.symbol === symU) {
+      if ($('ivSpotLeg')) $('ivSpotLeg').textContent = `${symU} (${_ivFmtK(spotV)})`;
+      if (STATE.call_wall > 0 && $('kCWSub')) {
+        const cwPct = ((STATE.call_wall - spotV) / spotV) * 100;
+        $('kCWSub').textContent = `${cwPct >= 0 ? '+' : ''}${cwPct.toFixed(2)}% from spot`;
+      }
+      if (STATE.put_wall > 0 && $('kPWSub')) {
+        const pwPct = ((STATE.put_wall - spotV) / spotV) * 100;
+        $('kPWSub').textContent = `${pwPct >= 0 ? '+' : ''}${pwPct.toFixed(2)}% from spot`;
+      }
+      if (STATE.flip > 0 && STATE.flip_exists !== false && $('kFlipSub')) {
+        $('kFlipSub').textContent = spotV >= STATE.flip ? 'spot above · stabilising' : 'spot below · accelerating';
+      }
+      if (STATE.em > 0 && $('kEMSub')) {
+        $('kEMSub').textContent = `${fmtP(spotV - STATE.em)}–${fmtP(spotV + STATE.em)} · ${STATE.iv}% IV · ${STATE.front_exp}`;
+      }
+    }
+    // Atomic 60 FPS SuperChart update: update SC.realSpot & SC.dirty so rAF loop detects dispSpot !== realSpot immediately (<16ms)!
     if (SC.sym === symU) {
       SC.realSpot = spotV;
-      SC.dispSpot = spotV;
+      SC.dirty = true;
       if (!closedT) updateSuperChartLiveTick(symU, spotV, tsSec, Boolean(opts.silent), Boolean(opts.snap));
     }
     // Atomic Radar + Watchlist + #wlBody row update
@@ -3758,12 +3787,13 @@ function connectStream(symbol, dte, opts = {}) {
       const wt = fmtP(spotV);
       if (cardSp.textContent !== wt) cardSp.textContent = wt;
     }
-    // Atomic Corr bar chip update
+    // Atomic Corr bar chip update (price + live chg_pct from prev_close!)
     const corrKey = symU === 'GOLD' ? 'GC' : symU;
     if (SC.corrData && SC.corrData.items && SC.corrData.items[corrKey]) {
       const ci = SC.corrData.items[corrKey];
       if (Number(ci.price) !== spotV) {
         ci.price = spotV;
+        if (Number(ci.prev_close) > 0) ci.chg_pct = Number(((spotV - ci.prev_close) / ci.prev_close * 100).toFixed(2));
         if (typeof _renderCorrBar === 'function' && SC.showCorr) _renderCorrBar();
       }
     }
@@ -3784,12 +3814,27 @@ function connectStream(symbol, dte, opts = {}) {
   const _onStreamFrame = (ev) => {
     if (mySeq !== STREAM_SEQ || PAUSED) return;
     let data;
-    try { data = JSON.parse(ev.data); } catch { return; }
+    try { data = (typeof ev.data === 'string') ? JSON.parse(ev.data) : ev.data; } catch { return; }
+    if (!data || data.symbol !== sym) return;
     const isFirst = !gotFirstFrame;
     gotFirstFrame = true;
     CLIENT_TICK_SEQ++;
     data.tick_seq = CLIENT_TICK_SEQ;
     const prevSpot = STATE && STATE.symbol === data.symbol ? STATE.spot : null;
+    // Never let a lagging server frame overwrite live 0-hop Direct Browser Binance WS spot/BBO!
+    const liveCryLock = Boolean(window._DIRECT_CRY_WS_OK && (data.symbol === 'BTC' || data.symbol === 'ETH'));
+    if (liveCryLock && STATE && STATE.symbol === data.symbol && STATE.spot > 0) {
+      data.spot = STATE.spot;
+      data.display_spot = STATE.spot;
+      if (STATE.bid > 0) data.bid = STATE.bid;
+      if (STATE.ask > 0) data.ask = STATE.ask;
+    } else if (liveCryLock && window._LIVE_WL_QUOTES && window._LIVE_WL_QUOTES[data.symbol] && window._LIVE_WL_QUOTES[data.symbol].spot > 0) {
+      const lq = window._LIVE_WL_QUOTES[data.symbol];
+      data.spot = lq.spot;
+      data.display_spot = lq.spot;
+      if (lq.bid > 0) data.bid = lq.bid;
+      if (lq.ask > 0) data.ask = lq.ask;
+    }
     STATE = data;
     if (data.heatmap && data.heatmap.cols && data.heatmap.cols.length) LAST_HM = data.heatmap;
     if (typeof _updateMarketClock === 'function') _updateMarketClock();
@@ -3862,38 +3907,43 @@ function connectStream(symbol, dte, opts = {}) {
   const _onStreamTick = (ev) => {
     if (mySeq !== STREAM_SEQ || PAUSED) return;
     let t;
-    try { t = JSON.parse(ev.data); } catch { return; }
+    try { t = (typeof ev.data === 'string') ? JSON.parse(ev.data) : ev.data; } catch { return; }
+    if (!t || (t.symbol && t.symbol !== sym)) return;
     // When direct 0-hop browser Binance WS is live for BTC/ETH, let it drive canonical spot exclusively!
     if (window._DIRECT_CRY_WS_OK && (t.symbol === 'BTC' || t.symbol === 'ETH')) return;
     CLIENT_TICK_SEQ++;
     const nowLbl = _fmtMsTime();
-    const closed = _isClosedState(STATE && STATE.market_state);
+    const closed = _isClosedState(t.state || (STATE && STATE.market_state));
     $('statusChip').className = closed ? 'chip paused' : 'chip';
-    $('statusTxt').textContent = closed ? `CLOSED · LAST ${nowLbl}` : `LIVE WS · ${nowLbl}`;
-    $('metaRight').textContent = `${t.feed_label} · ${Number(t.contracts || 0).toLocaleString()} contracts · tick #${CLIENT_TICK_SEQ}${closed ? ' (closed)' : ' (0ms)'}`;
-    if (STATE && t.spot != null) {
-      STATE.tick_seq = CLIENT_TICK_SEQ;
-      _applyCanonicalTick(t.symbol, t.spot, { bid: t.bid, ask: t.ask, ts: t.ts || (Date.now() / 1000), spot_dir: t.spot_dir, closed });
+    const latTag = (window._Q_LATENCY && window._Q_LATENCY.ws_rtt_ms != null) ? ` · ${window._Q_LATENCY.ws_rtt_ms}ms` : '';
+    $('statusTxt').textContent = closed ? `CLOSED · LAST ${nowLbl}` : `${window._Q_WS_ACTIVE ? 'LIVE /WS' : 'LIVE SSE'} · ${nowLbl}${latTag}`;
+    $('metaRight').textContent = `${t.feed_label || sym} · ${Number(t.contracts || (STATE && STATE.contracts) || 0).toLocaleString()} contracts · tick #${CLIENT_TICK_SEQ}${closed ? ' (closed)' : ' (<50ms)'}`;
+    if (t.spot != null) {
+      if (STATE) STATE.tick_seq = CLIENT_TICK_SEQ;
+      _applyCanonicalTick(t.symbol || sym, t.spot, { bid: t.bid, ask: t.ask, ts: t.ts || (Date.now() / 1000), spot_dir: t.spot_dir, closed });
     }
   };
 
   const _onStreamErr = (ev) => {
     if (mySeq !== STREAM_SEQ) return;
     let msg = 'Stream error';
-    try { msg = JSON.parse(ev.data).error || msg; } catch {}
+    try { msg = ((typeof ev.data === 'string') ? JSON.parse(ev.data) : ev.data).error || msg; } catch {}
     $('statusChip').className = 'chip err';
     $('statusTxt').textContent = 'ERROR';
     $('errBox').style.display = 'block';
     $('errBox').textContent = `Live flow error for ${sym}: ${msg}`;
   };
 
-  (async () => {
-    if (symChangedNow && reloadChart && !(_snapHit && _snapHit.bars && _snapHit.bars.length)) {
-      try {
-        await Promise.race([pChartStage1, new Promise((r) => setTimeout(r, window._IS_CLOUD_MODE ? 380 : 120))]);
-      } catch {}
-    }
-    if (mySeq !== STREAM_SEQ || PAUSED) return;
+  // Expose live handlers so persistent multiplexed /ws socket routes directly into the active stream!
+  window._Q_STREAM_HANDLERS = {
+    sym, dte, weight: WEIGHT_MODE, seq: mySeq,
+    onFrame: (d) => _onStreamFrame({ data: d }),
+    onTick: (t) => _onStreamTick({ data: t }),
+    onErr: (e) => _onStreamErr({ data: e }),
+  };
+
+  const _openSseFallback = () => {
+    if (mySeq !== STREAM_SEQ || PAUSED || window._Q_WS_ACTIVE) return;
     const es = new EventSource(url);
     STREAM = es;
     es.addEventListener('frame', _onStreamFrame);
@@ -3913,15 +3963,136 @@ function connectStream(symbol, dte, opts = {}) {
       $('statusTxt').textContent = 'RECONNECTING…';
       RECONNECT_TIMER = setTimeout(() => {
         if (mySeq === STREAM_SEQ && !PAUSED) connectStream(sym, dte);
-      }, 2500);
+      }, 1500);
     };
     if (symChangedNow && typeof window.__onSymChanged === 'function') {
-      if (window._deskOpenTimer) clearTimeout(window._deskOpenTimer);
-      window._deskOpenTimer = setTimeout(() => {
-        if (mySeq === STREAM_SEQ && SC.sym === sym && !PAUSED) window.__onSymChanged(sym);
-      }, window._IS_CLOUD_MODE ? 650 : 60);
+      window.__onSymChanged(sym);
     }
-  })();
+  };
+
+  const _ensureNativeWs = () => {
+    window._Q_LATENCY = window._Q_LATENCY || { ws_rtt_ms: null, cry_ms: null, transport: 'init' };
+    if (typeof WebSocket === 'undefined') { _openSseFallback(); return; }
+    const existing = window._Q_WS;
+    if (existing && existing.readyState === 1) {
+      window._Q_WS_ACTIVE = true;
+      window._Q_LATENCY.transport = 'ws';
+      try { existing.send(JSON.stringify({ op: 'sub', symbol: sym, dte, weight: WEIGHT_MODE })); } catch {}
+      if (symChangedNow && typeof window.__onSymChanged === 'function') window.__onSymChanged(sym);
+      return;
+    }
+    if (existing && existing.readyState === 0) {
+      // Handshake already in flight — onopen will send latest _Q_STREAM_HANDLERS sub immediately!
+      if (symChangedNow && typeof window.__onSymChanged === 'function') window.__onSymChanged(sym);
+      return;
+    }
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const wsUrl = `${proto}//${location.host}/ws?symbol=${encodeURIComponent(sym)}&dte=${encodeURIComponent(dte)}&weight=${encodeURIComponent(WEIGHT_MODE)}`;
+    let ws;
+    try { ws = new WebSocket(wsUrl); } catch { _openSseFallback(); return; }
+    window._Q_WS = ws;
+    let opened = false;
+    const fbTimer = setTimeout(() => {
+      if (!opened && window._Q_WS === ws) {
+        try { ws.close(); } catch {}
+        window._Q_WS_ACTIVE = false;
+        window._Q_LATENCY.transport = 'sse';
+        _openSseFallback();
+      }
+    }, 2000);
+    ws.onopen = () => {
+      opened = true;
+      clearTimeout(fbTimer);
+      window._Q_WS_ACTIVE = true;
+      window._Q_LATENCY.transport = 'ws';
+      if (STREAM) { try { STREAM.close(); } catch {} STREAM = null; }
+      if (typeof window.__closeDeskStream === 'function') window.__closeDeskStream();
+      const h = window._Q_STREAM_HANDLERS;
+      if (h && (h.sym !== sym || h.dte !== dte || h.weight !== WEIGHT_MODE)) {
+        try { ws.send(JSON.stringify({ op: 'sub', symbol: h.sym, dte: h.dte, weight: h.weight })); } catch {}
+      }
+      try { ws.send(JSON.stringify({ op: 'ping', t: performance.now() })); } catch {}
+      if (window._Q_WS_PING_TIMER) clearInterval(window._Q_WS_PING_TIMER);
+      window._Q_WS_PING_TIMER = setInterval(() => {
+        if (window._Q_WS === ws && ws.readyState === 1 && !document.hidden) {
+          try { ws.send(JSON.stringify({ op: 'ping', t: performance.now() })); } catch {}
+        }
+      }, 15000);
+      if (typeof window.__onSymChanged === 'function') window.__onSymChanged((h && h.sym) || sym);
+    };
+    ws.onmessage = (ev) => {
+      if (window._Q_WS !== ws || PAUSED) return;
+      let msg;
+      try { msg = JSON.parse(ev.data); } catch { return; }
+      const tp = msg.type;
+      const h = window._Q_STREAM_HANDLERS;
+      if (tp === 'tick') {
+        if (h) h.onTick(msg);
+      } else if (tp === 'frame') {
+        if (h && msg.data) h.onFrame(msg.data);
+      } else if (tp === 'desk') {
+        if (typeof window.__onDeskPayload === 'function') window.__onDeskPayload(msg);
+      } else if (tp === 'wl_tick') {
+        const wSym = String(msg.symbol || '').toUpperCase();
+        const wPx = Number(msg.spot || 0);
+        if (wSym && wPx > 0 && !(window._DIRECT_CRY_WS_OK && (wSym === 'BTC' || wSym === 'ETH'))) {
+          window._LIVE_WL_QUOTES = window._LIVE_WL_QUOTES || {};
+          window._LIVE_WL_QUOTES[wSym] = { spot: wPx, ts: msg.ts || (Date.now() / 1000) };
+          const rI = Array.isArray(RADAR_ITEMS) ? RADAR_ITEMS.findIndex((x) => x.symbol === wSym) : -1;
+          if (rI >= 0) {
+            RADAR_ITEMS[rI].spot = wPx;
+            if (msg.nearest_pct != null) RADAR_ITEMS[rI].nearest_pct = msg.nearest_pct;
+            if (msg.state) RADAR_ITEMS[rI].market_state = msg.state;
+          }
+          if (SC.wlData && Array.isArray(SC.wlData.items)) {
+            const wi = SC.wlData.items.find((x) => x.symbol === wSym);
+            if (wi) { wi.spot = wPx; if (msg.state) wi.market_state = msg.state; }
+          }
+          const cEl = document.querySelector(`#wlBody tr[data-wlsym="${wSym}"] .wl-spot`);
+          if (cEl) { const wt = fmtP(wPx); if (cEl.textContent !== wt) cEl.textContent = wt; }
+          const ck = wSym === 'GOLD' ? 'GC' : wSym;
+          if (SC.corrData && SC.corrData.items && SC.corrData.items[ck]) {
+            const ci = SC.corrData.items[ck];
+            if (Number(ci.price) !== wPx) {
+              ci.price = wPx;
+              if (Number(ci.prev_close) > 0) ci.chg_pct = Number(((wPx - ci.prev_close) / ci.prev_close * 100).toFixed(2));
+              if (typeof _renderCorrBar === 'function' && SC.showCorr) _renderCorrBar();
+            }
+          }
+        }
+      } else if (tp === 'corr') {
+        if (msg.items) {
+          SC.corrData = msg;
+          if (typeof _renderCorrBar === 'function' && SC.showCorr) _renderCorrBar();
+        }
+      } else if (tp === 'pong') {
+        if (typeof msg.t === 'number') {
+          window._Q_LATENCY.ws_rtt_ms = Math.max(0.5, Number(((performance.now() - msg.t) * 0.5).toFixed(1)));
+        }
+      } else if (tp === 'err') {
+        if (h) h.onErr(msg);
+      }
+    };
+    ws.onclose = () => {
+      clearTimeout(fbTimer);
+      if (window._Q_WS === ws) {
+        window._Q_WS = null;
+        window._Q_WS_ACTIVE = false;
+        if (window._Q_WS_PING_TIMER) { clearInterval(window._Q_WS_PING_TIMER); window._Q_WS_PING_TIMER = null; }
+        if (!PAUSED && opened) {
+          setTimeout(() => {
+            const h2 = window._Q_STREAM_HANDLERS;
+            if (!PAUSED && h2 && !window._Q_WS) connectStream(h2.sym, h2.dte, { reloadChart: false });
+          }, 1200);
+        } else if (!opened && !PAUSED) {
+          _openSseFallback();
+        }
+      }
+    };
+    ws.onerror = () => { try { ws.close(); } catch {} };
+  };
+
+  _ensureNativeWs();
 }
 
 const VISIBLE_PANELS = new Set();
@@ -4209,6 +4380,13 @@ async function pollRadar() {
     if (!r.ok) return;
     const j = await r.json();
     if (j.items && j.items.length) {
+      if (window._LIVE_WL_QUOTES) {
+        const nowS = Date.now() / 1000;
+        j.items.forEach((it) => {
+          const lq = window._LIVE_WL_QUOTES[it.symbol];
+          if (lq && lq.spot > 0 && (nowS - lq.ts) < 12) it.spot = lq.spot;
+        });
+      }
       RADAR_ITEMS = j.items;
       renderRadar(RADAR_ITEMS);
       const totWl = Math.max(j.items.length, (SC.wlData && Array.isArray(SC.wlData.items) && SC.wlData.items.length) || 5);
@@ -6968,10 +7146,10 @@ function _scMergeBars(incoming, feedId = '') {
         changed = true;
       }
     } else {
-      // Forming bar: trust exchange open & volume; only blend liveTip if within 0.4% (blocks stale-spike wicks!)
+      // Forming bar: trust exchange open & volume; preserve intra-bar live wicks & tip!
       const tipOk = liveTip > 0 && Math.abs(liveTip - nb.c) / nb.c < 0.004;
-      const nh = tipOk ? Math.max(nb.h, liveTip) : nb.h;
-      const nl = tipOk ? Math.min(nb.l, liveTip) : nb.l;
+      const nh = tipOk ? Math.max(nb.h, cur.h, liveTip) : nb.h;
+      const nl = tipOk ? Math.min(nb.l, cur.l, liveTip) : nb.l;
       const nc = tipOk ? liveTip : nb.c;
       const keepLocalQv = (cur.qv > 0 && nb.qv !== undefined && nb.qv < cur.qv && nb.ts === lastCurTs);
       const effQv = keepLocalQv ? cur.qv : nb.qv;
@@ -7036,6 +7214,73 @@ function _stopDirectCryptoWs() {
   window._DIRECT_CRY_WS_OK = false;
 }
 
+let _globalCryBgWs = null;
+function _ensureGlobalCryptoTickerWs() {
+  if (typeof WebSocket === 'undefined') return;
+  if (_globalCryBgWs && _globalCryBgWs.readyState <= 1) return;
+  let ws;
+  try { ws = new WebSocket('wss://data-stream.binance.vision/stream?streams=btcusdt@bookTicker/ethusdt@bookTicker'); } catch { return; }
+  _globalCryBgWs = ws;
+  ws.onmessage = (ev) => {
+    if (_globalCryBgWs !== ws || PAUSED) return;
+    let msg;
+    try { msg = JSON.parse(ev.data); } catch { return; }
+    const d = msg.data;
+    if (!d || !d.s) return;
+    const mSym = d.s === 'ETHUSDT' ? 'ETH' : (d.s === 'BTCUSDT' ? 'BTC' : '');
+    if (!mSym || (window._DIRECT_CRY_WS_OK && SC.sym === mSym)) return;
+    const bb = Number(d.b || 0), ba = Number(d.a || 0);
+    if (!(bb > 0 && ba >= bb)) return;
+    const mPx = Number(((bb + ba) * 0.5).toFixed(2));
+    window._LIVE_WL_QUOTES = window._LIVE_WL_QUOTES || {};
+    window._LIVE_WL_QUOTES[mSym] = { spot: mPx, ts: Date.now() / 1000, bid: bb, ask: ba };
+    const rI = Array.isArray(RADAR_ITEMS) ? RADAR_ITEMS.findIndex((x) => x.symbol === mSym) : -1;
+    if (rI >= 0) RADAR_ITEMS[rI].spot = mPx;
+    if (SC.wlData && Array.isArray(SC.wlData.items)) {
+      const wi = SC.wlData.items.find((x) => x.symbol === mSym);
+      if (wi) wi.spot = mPx;
+    }
+    const wlEl = document.querySelector(`#wlBody tr[data-wlsym="${mSym}"] .wl-spot`);
+    if (wlEl) { const wt = fmtP(mPx); if (wlEl.textContent !== wt) wlEl.textContent = wt; }
+    if (SC.corrData && SC.corrData.items && SC.corrData.items[mSym]) {
+      const ci = SC.corrData.items[mSym];
+      if (Number(ci.price) !== mPx) {
+        ci.price = mPx;
+        if (Number(ci.prev_close) > 0) ci.chg_pct = Number(((mPx - ci.prev_close) / ci.prev_close * 100).toFixed(2));
+        if (typeof _renderCorrBar === 'function' && SC.showCorr) _renderCorrBar();
+      }
+    }
+  };
+  ws.onclose = () => {
+    if (_globalCryBgWs === ws) {
+      _globalCryBgWs = null;
+      setTimeout(() => { if (!PAUSED) _ensureGlobalCryptoTickerWs(); }, 3000);
+    }
+  };
+  ws.onerror = () => { try { ws.close(); } catch {} };
+}
+setTimeout(_ensureGlobalCryptoTickerWs, 250);
+
+let _directCryTapeBuf = [];
+let _directCryLastAggTs = 0;
+let _directCryPendingDom = null;
+let _directCryPendingTape = false;
+let _directCryUiRaf = 0;
+
+function _flushDirectCryDeskUi(symU) {
+  _directCryUiRaf = 0;
+  if (SC.sym !== symU || PAUSED) return;
+  if (_directCryPendingDom && typeof window.__renderDirectCryDom === 'function') {
+    const domD = _directCryPendingDom;
+    _directCryPendingDom = null;
+    window.__renderDirectCryDom(symU, domD);
+  }
+  if (_directCryPendingTape && typeof window.__renderDirectCryTape === 'function') {
+    _directCryPendingTape = false;
+    window.__renderDirectCryTape(symU, _directCryTapeBuf);
+  }
+}
+
 function _startDirectCryptoWs(sym, tf) {
   const symU = String(sym || '').toUpperCase();
   if (symU !== 'BTC' && symU !== 'ETH') { _stopDirectCryptoWs(); return; }
@@ -7045,8 +7290,10 @@ function _startDirectCryptoWs(sym, tf) {
   if (_directCryWs && _directCryKey === key && _directCryWs.readyState <= 1) return;
   _stopDirectCryptoWs();
   _directCryKey = key;
+  _directCryTapeBuf = [];
+  _directCryLastAggTs = 0;
   const sLow = symU.toLowerCase();
-  const streams = `${sLow}usdt@aggTrade/${sLow}usdt@depth20@100ms/${sLow}usdt@kline_${bnIv}/btcusdt@miniTicker/ethusdt@miniTicker`;
+  const streams = `${sLow}usdt@aggTrade/${sLow}usdt@depth20@100ms/${sLow}usdt@kline_${bnIv}`;
   let ws;
   try {
     ws = new WebSocket(`wss://data-stream.binance.vision/stream?streams=${streams}`);
@@ -7072,8 +7319,27 @@ function _startDirectCryptoWs(sym, tf) {
     }
     if (sn.endsWith('@aggTrade')) {
       const px = Number(d.p);
+      const qv = Number(d.q || 0);
+      const tMs = Number(d.T) || Date.now();
       if (px > 0 && typeof window._applyCanonicalTick === 'function') {
-        window._applyCanonicalTick(symU, px, { ts: (Number(d.T) || Date.now()) / 1000, closed: false });
+        _directCryLastAggTs = tMs;
+        window._Q_LATENCY = window._Q_LATENCY || {};
+        window._Q_LATENCY.cry_ms = Math.max(0, Date.now() - tMs);
+        const nowLbl = new Date().toLocaleTimeString('en-GB', { timeZone: 'Asia/Ho_Chi_Minh', hour12: false }) + '.' + Math.floor((Date.now() % 1000) / 100);
+        if ($('statusTxt')) $('statusTxt').textContent = `DIRECT WS · ${nowLbl}`;
+        window._applyCanonicalTick(symU, px, { ts: tMs / 1000, closed: false });
+        const usd = Math.round(px * qv);
+        _directCryTapeBuf.unshift({
+          ts_ms: tMs,
+          side: d.m ? 'SELL' : 'BUY',
+          price: px,
+          qty: qv,
+          usd,
+          big: usd >= (symU === 'BTC' ? 50000 : 25000),
+        });
+        if (_directCryTapeBuf.length > 45) _directCryTapeBuf.length = 45;
+        _directCryPendingTape = true;
+        if (!_directCryUiRaf) _directCryUiRaf = requestAnimationFrame(() => _flushDirectCryDeskUi(symU));
       }
     } else if (sn.includes('@kline_')) {
       const k = d.k;
@@ -7086,7 +7352,13 @@ function _startDirectCryptoWs(sym, tf) {
         };
         const lastB = SC.bars[SC.bars.length - 1];
         if (bNew.ts === lastB.ts) {
-          Object.assign(lastB, bNew);
+          // Preserve fresher @aggTrade close & intra-bar wicks instead of snapping back to 1-2s kline!
+          const keepAgg = _directCryLastAggTs > 0 && lastB.c > 0 && Math.abs(lastB.c - bNew.c) / bNew.c < 0.005;
+          lastB.o = bNew.o;
+          lastB.h = Math.max(bNew.h, keepAgg ? lastB.h : bNew.h);
+          lastB.l = Math.min(bNew.l, keepAgg ? lastB.l : bNew.l);
+          if (!keepAgg) lastB.c = bNew.c;
+          lastB.v = bNew.v; lastB.tbv = bNew.tbv; lastB.qv = bNew.qv; lastB.tbqv = bNew.tbqv; lastB.tr = bNew.tr;
         } else if (bNew.ts > lastB.ts) {
           SC.bars.push(bNew);
           if (SC.bars.length > 7000) SC.bars.shift();
@@ -7094,27 +7366,15 @@ function _startDirectCryptoWs(sym, tf) {
         }
         SC.dirty = true;
       }
-    } else if (sn.endsWith('@miniTicker')) {
-      const mSym = sn.startsWith('ethusdt') ? 'ETH' : 'BTC';
-      const mPx = Number(d.c);
-      if (mPx > 0) {
-        if (SC.corrData && SC.corrData.items && SC.corrData.items[mSym]) {
-          SC.corrData.items[mSym].price = mPx;
-          if (typeof _renderCorrBar === 'function' && SC.showCorr) _renderCorrBar();
-        }
-        const wlEl = document.querySelector(`#wlBody tr[data-wlsym="${mSym}"] .wl-spot`);
-        if (wlEl) wlEl.textContent = fmtP(mPx);
-      }
     } else if (sn.includes('@depth20')) {
       if (Array.isArray(d.bids) && d.bids.length && Array.isArray(d.asks) && d.asks.length) {
         const bb = Number(d.bids[0][0]), ba = Number(d.asks[0][0]);
-        const canonMid = (STATE && STATE.symbol === symU && STATE.spot > 0) ? STATE.spot : (bb + ba) * 0.5;
-        if (typeof window._applyCanonicalTick === 'function' && STATE && STATE.symbol === symU && STATE.spot > 0) {
-          STATE.bid = bb; STATE.ask = ba;
+        if (bb > 0 && ba >= bb) {
+          if (STATE && STATE.symbol === symU) { STATE.bid = bb; STATE.ask = ba; }
           if ($('kSpotSub')) $('kSpotSub').textContent = `Bid ${fmtP(bb)} · Ask ${fmtP(ba)}`;
+          _directCryPendingDom = { bids: d.bids, asks: d.asks, bb, ba };
+          if (!_directCryUiRaf) _directCryUiRaf = requestAnimationFrame(() => _flushDirectCryDeskUi(symU));
         }
-        const dm = document.querySelector('#domBody [data-dom-mid]');
-        if (dm) dm.textContent = fmtP(canonMid);
       }
     }
   };
@@ -7123,7 +7383,7 @@ function _startDirectCryptoWs(sym, tf) {
       _directCryWs = null;
       window._DIRECT_CRY_WS_OK = false;
       if (!PAUSED && (SC.sym === 'BTC' || SC.sym === 'ETH')) {
-        _directCryReconn = setTimeout(() => _startDirectCryptoWs(SC.sym, SC.tf), 2000);
+        _directCryReconn = setTimeout(() => _startDirectCryptoWs(SC.sym, SC.tf), 1500);
       }
     }
   };
@@ -7903,7 +8163,16 @@ function _wireSuperChart() {
   toggleFlag('scDeltaBtn', 'showDeltaBT');
   toggleFlag('scDedupeBtn', 'dedupeBT');
   toggleFlag('scBiasBtn', 'showBias');
-  toggleFlag('scCorrBtn', 'showCorr');
+  $('scCorrBtn').addEventListener('click', () => {
+    SC.showCorr = !SC.showCorr;
+    SC.preset = 'custom';
+    _syncToolbarFromSC();
+    _saveScView();
+    if (SC.showCorr) {
+      if (SC.corrData && SC.corrData.items) _renderCorrBar();
+      else _fetchCorrSnapshot();
+    }
+  });
   toggleFlag('scVpLvBtn', 'showVpLevels');
   toggleFlag('scVpExtBtn', 'extendVpLines');
   toggleFlag('scGapsBtn', 'showGaps');
@@ -13300,6 +13569,104 @@ connectStream(initialSym, '0dte');
     _deskEsSym = '';
   };
   const _HL_SYMS = new Set(['BTC','ETH','XAUUSD','XAU','GOLD','GC','XAGUSD','XAG','USTEC','NAS100','NQ','NDX','US500','ES','SPX','SPXW','NVDA','AAPL','TSLA','EURUSD','CL']);
+  const _updClock = (d, symQ) => {
+    const sUse = symQ || (d && d.symbol) || SC.sym;
+    const t = new Date((d && d.ts_ms) || Date.now());
+    const ms = t.toLocaleTimeString('en-GB', { timeZone: 'Asia/Ho_Chi_Minh', hour12: false }) + '.' + Math.floor(t.getMilliseconds() / 100);
+    const isCry = sUse === 'BTC' || sUse === 'ETH';
+    const closed = !isCry && window._MKT_OPEN === false;
+    const wm = document.getElementById('wlMeta');
+    if (wm) wm.textContent = closed ? `CLOSED · synced ${ms}` : `● LIVE /WS · ${ms}`;
+    const ofS = document.getElementById('ofDeskSub');
+    if (ofS) {
+      const fInfoU = _getFeedInfo(sUse);
+      if (isCry) {
+        ofS.textContent = window._DIRECT_CRY_WS_OK ? `● DIRECT WS 0ms (Binance @aggTrade + @depth20@100ms) · ${ms}` : (d && d.ws_binance ? `● WS LIVE (Binance @aggTrade + @depth20@100ms) · ${ms}` : `● LIVE (REST fallback) · ${ms}`);
+      } else if (closed) {
+        ofS.textContent = `CLOSED · ${fInfoU.label} (last real exchange sub-bars / Interbank book) · ${ms}`;
+      } else {
+        ofS.textContent = (d && d.ws_tradfi) ? `● WS LIVE (${fInfoU.label}) · ${ms}` : `● SYNCING (${fInfoU.label}) · ${ms}`;
+      }
+    }
+    const opM = document.getElementById('optFlowMeta');
+    if (opM) {
+      opM.textContent = isCry
+        ? (d && d.ws_deribit ? `● Deribit WS Live Option Trades · ${ms}` : `● Deribit Option Trades · ${ms}`)
+        : `OPRA chain Vol/OI ${closed ? 'last snapshot' : 'live refresh'} · ${sUse} · ${ms}`;
+    }
+  };
+  const _handleDeskPayload = (d, symTarget) => {
+    if (!d || (symTarget && symTarget !== SC.sym) || PAUSED) return;
+    _deskEsOk = true;
+    _updClock(d, symTarget);
+    const cryDirectOn = Boolean(window._DIRECT_CRY_WS_OK && (symTarget === 'BTC' || symTarget === 'ETH'));
+    if (d.tape) {
+      if (!cryDirectOn || !_directCryTapeBuf.length) renderTapeAndFp(d.tape);
+      else {
+        const _origTb = document.getElementById('tapeBody');
+        const _keepHtml = _origTb ? _origTb.innerHTML : null;
+        renderTapeAndFp(d.tape);
+        if (_origTb && _keepHtml && _directCryTapeBuf.length) _origTb.innerHTML = _keepHtml;
+      }
+      _applyLiveTapeToFormingBar(d.tape);
+    }
+    if (d.depth && !_domUseHl && !cryDirectOn) {
+      SC.depthData = d.depth;
+      renderDomLadder(d.depth);
+      if (SC.showL2Walls && (SC.full || VISIBLE_PANELS.has('superchart'))) scheduleSuperChart();
+    }
+    if (d.option_flow) renderOptionFlow(d.option_flow);
+    if (d.watchlist && Array.isArray(d.watchlist.items)) {
+      if (window._LIVE_WL_QUOTES) {
+        const nowS = Date.now() / 1000;
+        d.watchlist.items.forEach((it) => {
+          const lq = window._LIVE_WL_QUOTES[it.symbol];
+          if (lq && lq.spot > 0 && (nowS - lq.ts) < 10) it.spot = lq.spot;
+        });
+      }
+      SC.wlData = d.watchlist;
+      if (typeof _renderUnifiedMarkets === 'function') _renderUnifiedMarkets();
+    }
+  };
+  window.__onDeskPayload = (d) => _handleDeskPayload(d, d && d.symbol ? d.symbol : SC.sym);
+  window.__renderDirectCryDom = (symC, domD) => {
+    if (_domUseHl || SC.sym !== symC) return;
+    const bb = domD.bb, ba = domD.ba;
+    const mid = (STATE && STATE.symbol === symC && STATE.spot > 0) ? STATE.spot : (bb + ba) * 0.5;
+    const asks = domD.asks.slice(0, 9).map(([p, q]) => {
+      const pf = Number(p), qf = Number(q);
+      return { price: pf, qty: qf, usd: pf * qf, dist_pct: Number(((pf - mid) / mid * 100).toFixed(3)) };
+    });
+    const bids = domD.bids.slice(0, 9).map(([p, q]) => {
+      const pf = Number(p), qf = Number(q);
+      return { price: pf, qty: qf, usd: pf * qf, dist_pct: Number(((pf - mid) / mid * 100).toFixed(3)) };
+    });
+    const totB = bids.reduce((a, x) => a + x.usd, 0);
+    const totA = asks.reduce((a, x) => a + x.usd, 0);
+    const imb = (totB + totA) > 0 ? Math.round((totB / (totB + totA)) * 100) : 50;
+    const upd = new Date().toLocaleTimeString('en-GB', { timeZone: 'Asia/Ho_Chi_Minh', hour12: false });
+    const obj = {
+      symbol: symC, supported: true, unit_mode: 'crypto',
+      source: `Direct Binance WS ${symC}USDT @depth20@100ms`,
+      bids, asks, best_bid: bb, best_ask: ba, mid, imbalance_pct: imb, updated: upd,
+    };
+    SC.depthData = obj;
+    renderDomLadder(obj);
+  };
+  window.__renderDirectCryTape = (symC, rows) => {
+    if (SC.sym !== symC || !rows || !rows.length) return;
+    const tb = document.getElementById('tapeBody');
+    if (!tb) return;
+    const _stTb = tb.scrollTop;
+    const tm = document.getElementById('tapeMeta');
+    if (tm) tm.textContent = `● DIRECT WS 0ms · Binance ${symC}USDT @aggTrade · ${new Date().toLocaleTimeString('en-GB', { timeZone: 'Asia/Ho_Chi_Minh', hour12: false })}`;
+    tb.innerHTML = `<table class="dk-tbl"><thead><tr><th>Time (VN)</th><th>Side</th><th>Price</th><th>Size</th><th>USD</th></tr></thead><tbody>` +
+      rows.map((t) => {
+        const c = t.side === 'BUY' ? '#047857' : '#be123c';
+        return `<tr class="${t.big ? 'is-big' : ''}"><td style="color:#64748b;">${_ffEsc(_fmtVnClock(t.ts_ms))}</td><td style="color:${c};font-weight:700;">${t.side}</td><td>${fmtP(t.price)}</td><td>${Number(t.qty).toLocaleString(undefined, { maximumFractionDigits: 4 })}</td><td style="font-weight:${t.big ? 700 : 500};">$${Number(t.usd).toLocaleString()}</td></tr>`;
+      }).join('') + `</tbody></table>`;
+    tb.scrollTop = _stTb;
+  };
   const _connectDeskEs = (symQ) => {
     if (!symQ) return;
     _closeDeskEs();
@@ -13308,57 +13675,25 @@ connectStream(initialSym, '0dte');
       _domUseHl = false;
       if (_hlBtn) { _hlBtn.className = 'sc-pill'; _hlBtn.textContent = 'HL L2'; }
     }
+    if (window._Q_WS_ACTIVE) {
+      // Multiplexed native /ws already delivers desk patches over ONE socket — zero extra HTTP/1.1 SSE connection!
+      _deskEsOk = true;
+      return;
+    }
     const es = new EventSource(`/api/desk_stream?symbol=${encodeURIComponent(symQ)}`);
     _deskEs = es;
-    const _updClock = (d) => {
-      const t = new Date(d.ts_ms || Date.now());
-      const ms = t.toLocaleTimeString('en-GB', { timeZone: 'Asia/Ho_Chi_Minh', hour12: false }) + '.' + Math.floor(t.getMilliseconds() / 100);
-      const isCry = symQ === 'BTC' || symQ === 'ETH';
-      const closed = !isCry && window._MKT_OPEN === false;
-      const wm = document.getElementById('wlMeta');
-      if (wm) wm.textContent = closed ? `CLOSED · synced ${ms}` : `● LIVE 0.15s · ${ms}`;
-      const ofS = document.getElementById('ofDeskSub');
-      if (ofS) {
-        const fInfoU = _getFeedInfo(symQ);
-        if (isCry) {
-          ofS.textContent = d.ws_binance ? `● WS LIVE 0.1s (Binance @aggTrade + @depth20@100ms) · ${ms}` : `● LIVE 0.15s (REST fallback) · ${ms}`;
-        } else if (closed) {
-          ofS.textContent = `CLOSED · ${fInfoU.label} (last real exchange sub-bars / Interbank book) · ${ms}`;
-        } else {
-          ofS.textContent = d.ws_tradfi ? `● WS LIVE (${fInfoU.label}) · ${ms}` : `● SYNCING (${fInfoU.label}) · ${ms}`;
-        }
-      }
-      const opM = document.getElementById('optFlowMeta');
-      if (opM) {
-        opM.textContent = isCry
-          ? (d.ws_deribit ? `● Deribit WS 0.1s Live Option Trades · ${ms}` : `● Deribit Option Trades (REST fallback) · ${ms}`)
-          : `OPRA chain Vol/OI ${closed ? 'last snapshot' : 'live refresh'} · ${symQ} · ${ms}`;
-      }
-    };
     es.addEventListener('desk', (ev) => {
       if (es !== _deskEs || symQ !== SC.sym || PAUSED) return;
       let d;
       try { d = JSON.parse(ev.data); } catch { return; }
-      _deskEsOk = true;
-      _updClock(d);
-      if (d.tape) { renderTapeAndFp(d.tape); _applyLiveTapeToFormingBar(d.tape); }
-      if (d.depth && !_domUseHl) {
-        SC.depthData = d.depth;
-        renderDomLadder(d.depth);
-        if (SC.showL2Walls && (SC.full || VISIBLE_PANELS.has('superchart'))) scheduleSuperChart();
-      }
-      if (d.option_flow) renderOptionFlow(d.option_flow);
-      if (d.watchlist && Array.isArray(d.watchlist.items)) {
-        SC.wlData = d.watchlist;
-        if (typeof _renderUnifiedMarkets === 'function') _renderUnifiedMarkets();
-      }
+      _handleDeskPayload(d, symQ);
     });
     es.addEventListener('beat', (ev) => {
       if (es !== _deskEs || symQ !== SC.sym || PAUSED) return;
       let d;
       try { d = JSON.parse(ev.data); } catch { return; }
       _deskEsOk = true;
-      _updClock(d);
+      _updClock(d, symQ);
     });
     es.onerror = () => {
       if (es !== _deskEs) return;
@@ -13403,7 +13738,7 @@ connectStream(initialSym, '0dte');
   setInterval(() => {
     if (SC.sym && SC.sym !== lastExtSym && (Date.now() - _deskSwitchTs) > 300) {
       _onSymChanged(SC.sym);
-    } else if (!PAUSED && SC.sym && !_deskEs && !_deskReconnect && (Date.now() - _deskSwitchTs) > 300) {
+    } else if (!PAUSED && SC.sym && !window._Q_WS_ACTIVE && !_deskEs && !_deskReconnect && (Date.now() - _deskSwitchTs) > 300) {
       _connectDeskEs(SC.sym);
     }
     evalAlerts();

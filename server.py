@@ -30,6 +30,7 @@ import http.cookiejar
 import json
 import math
 import os
+import queue
 import re
 import secrets
 import select
@@ -330,6 +331,78 @@ DESK_COND = threading.Condition(LOCK)
 TICK_SEQ: dict[str, int] = collections.defaultdict(int)
 _TRADFI_TAPE_OWNER: dict[str, str] = {}
 YAHOO_WS_QUOTES: dict[str, dict] = {}
+_WS_SUB_LOCK = threading.Lock()
+_WS_SUBS: dict[int, dict] = {}
+_WS_SUB_SEQ = 0
+_WS_WL_LAST_PUSH: dict[str, float] = {}
+
+
+def _ws_server_build_frame(opcode: int, payload: bytes | str) -> bytes:
+    """Build RFC 6455 unmasked server->client WebSocket frame."""
+    if isinstance(payload, str):
+        payload = payload.encode("utf-8")
+    n = len(payload)
+    hdr = bytearray([0x80 | (opcode & 0x0F)])
+    if n < 126:
+        hdr.append(n)
+    elif n < 65536:
+        hdr.append(126)
+        hdr.extend(struct.pack("!H", n))
+    else:
+        hdr.append(127)
+        hdr.extend(struct.pack("!Q", n))
+    hdr.extend(payload)
+    return bytes(hdr)
+
+
+def _ws_q_put(q_obj: queue.Queue, item: tuple) -> None:
+    try:
+        q_obj.put_nowait(item)
+    except queue.Full:
+        try:
+            q_obj.get_nowait()
+        except queue.Empty:
+            pass
+        try:
+            q_obj.put_nowait(item)
+        except queue.Full:
+            pass
+
+
+def _ws_fanout_tick(sym_u: str, tick_pkt: dict, wl_delta: dict | None = None) -> None:
+    """Push 0ms tick + watchlist/corr delta directly to matching /ws subscriber queues (never holds global LOCK)."""
+    now_f = time.time()
+    send_wl = False
+    if wl_delta is not None:
+        with _WS_SUB_LOCK:
+            last_w = _WS_WL_LAST_PUSH.get(sym_u, 0.0)
+            if (now_f - last_w) >= (0.04 if IS_CLOUD else 0.015):
+                _WS_WL_LAST_PUSH[sym_u] = now_f
+                send_wl = True
+            subs_snap = list(_WS_SUBS.values())
+    else:
+        with _WS_SUB_LOCK:
+            subs_snap = list(_WS_SUBS.values())
+    if not subs_snap:
+        return
+    tick_raw = None
+    wl_raw = None
+    for sub in subs_snap:
+        if sub.get("sym") == sym_u:
+            if tick_raw is None:
+                tick_raw = _ws_server_build_frame(1, json.dumps({"type": "tick", **tick_pkt}, separators=(",", ":")))
+            _ws_q_put(sub["q"], ("raw", tick_raw))
+        elif send_wl and wl_delta is not None:
+            if wl_raw is None:
+                wl_raw = _ws_server_build_frame(1, json.dumps({"type": "wl_tick", **wl_delta}, separators=(",", ":")))
+            _ws_q_put(sub["q"], ("raw", wl_raw))
+
+
+def _ws_fanout_frame(fk: str, sym_u: str, ver: int, hm_ver: int, bytes_full: bytes, bytes_slim: bytes) -> None:
+    with _WS_SUB_LOCK:
+        subs_snap = [s for s in _WS_SUBS.values() if s.get("fk") == fk]
+    for sub in subs_snap:
+        _ws_q_put(sub["q"], ("frame", ver, hm_ver, bytes_full, bytes_slim))
 
 
 def _ws_owns_tradfi_key(writer: str, sym_u: str) -> bool:
@@ -344,7 +417,8 @@ def _ws_owns_tradfi_key(writer: str, sym_u: str) -> bool:
         return writer == "ctrader"
     if has_cap and sym_u in CAPITAL_EPIC_MAP:
         return writer == "capital"
-    if has_bq and sym_u in BIQUOTE_MAP:
+    is_cfd_bq = sym_u in SPOT_GOLD_SYMS or sym_u in CASH_CFD_IDX_SYMS or sym_u in ("XAGUSD", "XAG")
+    if has_bq and is_cfd_bq and sym_u in BIQUOTE_MAP:
         return writer == "biquote"
     if has_sf and (sym_u in FUT_NDX_SYMS or sym_u in FUT_SPX_SYMS or sym_u in FUT_GOLD_SYMS) and _is_market_open_now(sym_u)[0]:
         return writer == "sina_fut"
@@ -473,8 +547,28 @@ def _publish_ws_tick(
                 if px < float(lb_c.get("l") or px):
                     lb_c["l"] = px
         TICK_SEQ[sym_u] += 1
+        tseq_now = TICK_SEQ[sym_u]
+        prev_sp_v = float(prev_tk.get("spot") or 0.0)
+        s_dir_v = "up" if (prev_sp_v > 0 and px > prev_sp_v) else ("down" if (prev_sp_v > 0 and px < prev_sp_v) else "flat")
+        rc_nw = rc.get("nearest_pct") if rc else None
         TICK_COND.notify_all()
         DESK_COND.notify_all()
+    _ws_fanout_tick(
+        sym_u,
+        {
+            "symbol": sym_u,
+            "spot": px,
+            "bid": b_out,
+            "ask": a_out,
+            "spot_dir": s_dir_v,
+            "tick_seq": tseq_now,
+            "ts": ts if ts > 0 else now_t,
+            "srv_ms": int(now_t * 1000),
+            "feed_label": source,
+            "state": state,
+        },
+        {"symbol": sym_u, "spot": px, "state": state, "nearest_pct": rc_nw, "ts": now_t},
+    )
 
 
 def _resolve_authoritative_spot(sym_u: str, allow_network: bool = True) -> float:
@@ -1602,6 +1696,10 @@ def _tv_ws_connect(timeout: float = 5.0) -> tuple[ssl.SSLSocket, bytes]:
     path = "/socket.io/websocket?from=chart%2F"
     raw_sock = socket.create_connection((host, 443), timeout=timeout)
     try:
+        raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except Exception:
+        pass
+    try:
         ctx = _SHARED_SSL_CTX
         ssock = ctx.wrap_socket(raw_sock, server_hostname=host)
     except Exception:
@@ -2261,7 +2359,7 @@ def _fetch_sina_futures_bbo() -> dict[str, dict]:
     now_t = time.time()
     with LOCK:
         hit = SINA_BBO_CACHE.get("_all")
-    if hit and (now_t - hit[0]) < 1.5:
+    if hit and (now_t - hit[0]) < 0.25:
         return hit[1]
     try:
         req = urllib.request.Request(
@@ -6305,8 +6403,32 @@ def ensure_tick_poller(sym: str, under: str, ref: str | None, base_spot_u: float
                 t0 = time.time()
                 try:
                     t_new = fetch_live_tick(sym, sp_cfg["under"], sp_cfg["ref"], sp_cfg["base_spot_u"], sp_cfg["base_scale"])
+                    pub_rest = None
                     with LOCK:
-                        LIVE_TICK_CACHE[sym] = {"tick": t_new, "ts": time.time()}
+                        cur_c = LIVE_TICK_CACHE.get(sym)
+                        ws_fresh = bool(cur_c and cur_c.get("ws_pushed") and (time.time() - float(cur_c.get("ts") or 0.0)) < 15.0)
+                        if not ws_fresh:
+                            prev_sp_r = float(((cur_c or {}).get("tick") or {}).get("spot") or 0.0)
+                            LIVE_TICK_CACHE[sym] = {"tick": t_new, "ts": time.time()}
+                            TICK_SEQ[sym] += 1
+                            tseq_r = TICK_SEQ[sym]
+                            TICK_COND.notify_all()
+                            sp_r = float(t_new.get("spot") or 0.0)
+                            if sp_r > 0:
+                                pub_rest = {
+                                    "symbol": sym,
+                                    "spot": sp_r,
+                                    "bid": t_new.get("bid"),
+                                    "ask": t_new.get("ask"),
+                                    "spot_dir": "up" if (prev_sp_r > 0 and sp_r > prev_sp_r) else ("down" if (prev_sp_r > 0 and sp_r < prev_sp_r) else "flat"),
+                                    "tick_seq": tseq_r,
+                                    "ts": float(t_new.get("ts") or time.time()),
+                                    "srv_ms": int(time.time() * 1000),
+                                    "feed_label": str(t_new.get("feed") or ""),
+                                    "state": str(t_new.get("state") or ""),
+                                }
+                    if pub_rest is not None:
+                        _ws_fanout_tick(sym, pub_rest, {"symbol": sym, "spot": pub_rest["spot"], "state": pub_rest["state"], "ts": pub_rest["ts"]})
                     backoff = base_iv
                 except Exception:
                     backoff = min(0.9, base_iv * 3.0)
@@ -6435,10 +6557,18 @@ def _load_chain_bundle_unlocked(sym: str, dte_key: str, force: bool = False) -> 
         # Prefetch live cash/CFD reference quote IN PARALLEL with Cboe/Yahoo options chain!
         def _pref_ref_quote():
             # Futures (NQ/ES/GOLD/GC): always fetch real CME/COMEX ref quote, never Cash CFD!
+            # During open session, prefer live Sina L1 mid (validated <=2% vs Yahoo) over 10m-delayed Yahoo futures!
             if sym in ("NQ", "ES", "GOLD", "GC") and ref:
                 q_f = _fetch_yahoo_v8_quote(ref)
-                if q_f and float(q_f.get("regularMarketPrice") or 0.0) > 0:
-                    return ("fut", float(q_f["regularMarketPrice"]))
+                yh_f_px = float((q_f or {}).get("regularMarketPrice") or 0.0)
+                if _is_market_open_now(sym, now_t)[0] and sym in SINA_FUT_MAP:
+                    sb_p = _fetch_sina_futures_bbo().get(SINA_FUT_MAP[sym][0])
+                    if sb_p and sb_p.get("bid", 0) > 0 and sb_p.get("ask", 0) >= sb_p.get("bid", 0):
+                        mid_s = (float(sb_p["bid"]) + float(sb_p["ask"])) * 0.5
+                        if yh_f_px <= 0 or abs(mid_s - yh_f_px) / yh_f_px <= 0.02:
+                            return ("fut", _quantize_px(sym, mid_s))
+                if yh_f_px > 0:
+                    return ("fut", yh_f_px)
                 return ("fut", 0.0)
             # Cash CFD / Spot Gold: match fetch_live_tick exact priority (cTrader -> Capital -> OANDA -> Biquote -> Swissquote)
             with LOCK:
@@ -7529,6 +7659,10 @@ def start_radar_thread() -> None:
 def _ws_connect(host: str, path: str, timeout: float = 8.0) -> tuple[ssl.SSLSocket, bytes]:
     raw_sock = socket.create_connection((host, 443), timeout=timeout)
     try:
+        raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except Exception:
+        pass
+    try:
         ctx = _SHARED_SSL_CTX
         ssock = ctx.wrap_socket(raw_sock, server_hostname=host)
     except Exception:
@@ -7767,7 +7901,8 @@ def _binance_ws_loop() -> None:
                     if "@aggTrade" in stream_n:
                         px = float(d.get("p") or 0.0)
                         if px > 0:
-                            _record_live_tape(sym_u, round(px, 2), now_t)
+                            px_r = round(px, 2)
+                            _record_live_tape(sym_u, px_r, now_t)
                             with LOCK:
                                 WS_TRADES[sym_u].append({
                                     "a": d.get("a"),
@@ -7779,14 +7914,18 @@ def _binance_ws_loop() -> None:
                                 WS_TAPE_SEQ[sym_u] += 1
                                 WS_STATUS["binance_last"] = now_t
                                 prev_tc = LIVE_TICK_CACHE.get(sym_u)
-                                sc_prev = float((prev_tc or {}).get("tick", {}).get("scale") or 1.0)
+                                prev_tk_b = (prev_tc or {}).get("tick") or {}
+                                prev_sp_b = float(prev_tk_b.get("spot") or 0.0)
+                                sc_prev = float(prev_tk_b.get("scale") or 1.0)
+                                bid_b = prev_tk_b.get("bid")
+                                ask_b = prev_tk_b.get("ask")
                                 LIVE_TICK_CACHE[sym_u] = {
                                     "tick": {
-                                        "spot": round(px, 2),
-                                        "spot_u": round(px / max(sc_prev, 1e-6), 6),
+                                        "spot": px_r,
+                                        "spot_u": round(px_r / max(sc_prev, 1e-6), 6),
                                         "scale": sc_prev,
-                                        "bid": (prev_tc or {}).get("tick", {}).get("bid"),
-                                        "ask": (prev_tc or {}).get("tick", {}).get("ask"),
+                                        "bid": bid_b,
+                                        "ask": ask_b,
                                         "feed": f"Binance WS {sym_u}USDT (0ms)",
                                         "state": "OPEN",
                                         "ts": now_t,
@@ -7796,14 +7935,51 @@ def _binance_ws_loop() -> None:
                                     "writer": "binance",
                                 }
                                 rc = RADAR_CACHE.get(sym_u)
+                                rc_nw_b = None
                                 if rc:
-                                    rc["spot"] = round(px, 2)
+                                    rc["spot"] = px_r
+                                    cws_b = [float(x) for x in (rc.get("call_wall"), rc.get("put_wall")) if x and float(x) > 0]
+                                    if cws_b:
+                                        nw_b = min(cws_b, key=lambda w: abs(w - px_r))
+                                        rc_nw_b = round((nw_b - px_r) / px_r * 100.0, 2)
+                                        rc["nearest_pct"] = rc_nw_b
                                 if now_t - _LAST_WL_BUMP >= 0.25:
                                     WS_WL_SEQ += 1
                                     _LAST_WL_BUMP = now_t
+                                pref_b = f"{sym_u}|"
+                                for ck_b, hit_b in list(CANDLE_CACHE.items()):
+                                    if not ck_b.startswith(pref_b):
+                                        continue
+                                    bs_b = hit_b[1].get("bars") if isinstance(hit_b[1], dict) else None
+                                    if bs_b:
+                                        lb_b = bs_b[-1]
+                                        if lb_b.get("c", 0) > 0 and abs(px_r - lb_b["c"]) / lb_b["c"] < 0.02:
+                                            lb_b["c"] = px_r
+                                            if px_r > lb_b["h"]:
+                                                lb_b["h"] = px_r
+                                            if px_r < lb_b["l"]:
+                                                lb_b["l"] = px_r
                                 TICK_SEQ[sym_u] += 1
+                                tseq_b = TICK_SEQ[sym_u]
                                 TICK_COND.notify_all()
                                 DESK_COND.notify_all()
+                            s_dir_b = "up" if (prev_sp_b > 0 and px_r > prev_sp_b) else ("down" if (prev_sp_b > 0 and px_r < prev_sp_b) else "flat")
+                            _ws_fanout_tick(
+                                sym_u,
+                                {
+                                    "symbol": sym_u,
+                                    "spot": px_r,
+                                    "bid": bid_b,
+                                    "ask": ask_b,
+                                    "spot_dir": s_dir_b,
+                                    "tick_seq": tseq_b,
+                                    "ts": (float(d.get("T") or 0.0) / 1000.0) if d.get("T") else now_t,
+                                    "srv_ms": int(now_t * 1000),
+                                    "feed_label": f"Binance WS {sym_u}USDT (0ms)",
+                                    "state": "OPEN",
+                                },
+                                {"symbol": sym_u, "spot": px_r, "state": "OPEN", "nearest_pct": rc_nw_b, "ts": now_t},
+                            )
                     elif "@depth20" in stream_n:
                         bids = d.get("bids") or []
                         asks = d.get("asks") or []
@@ -7968,7 +8144,10 @@ def _radar_spot_feeder_loop() -> None:
             for sym_u, tk, is_fut in q_map:
                 with LOCK:
                     rc = RADAR_CACHE.get(sym_u)
+                    tc_live_r = LIVE_TICK_CACHE.get(sym_u)
                 if not rc:
+                    continue
+                if tc_live_r and tc_live_r.get("ws_pushed") and (now_t - float(tc_live_r.get("ts") or 0.0)) < 15.0:
                     continue
                 mkt_o, mkt_st = _is_market_open_now(sym_u, now_t)
                 direct_px = 0.0
@@ -8222,6 +8401,10 @@ def _biquote_ws_loop() -> None:
                 raise RuntimeError("missing biquote token")
             ctx = _SHARED_SSL_CTX
             raw = socket.create_connection(("biquote.io", 443), timeout=8.0)
+            try:
+                raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except Exception:
+                pass
             sock = ctx.wrap_socket(raw, server_hostname="biquote.io")
             sock.settimeout(30.0)
             key = base64.b64encode(os.urandom(16)).decode("ascii")
@@ -8339,6 +8522,10 @@ def _hyperliquid_ws_loop() -> None:
         try:
             ctx = _SHARED_SSL_CTX
             raw = socket.create_connection(("api.hyperliquid.xyz", 443), timeout=8.0)
+            try:
+                raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except Exception:
+                pass
             sock = ctx.wrap_socket(raw, server_hostname="api.hyperliquid.xyz")
             sock.settimeout(30.0)
             key = base64.b64encode(os.urandom(16)).decode("ascii")
@@ -8659,6 +8846,10 @@ def _ctrader_ws_loop() -> None:
         try:
             ctx = _SHARED_SSL_CTX
             raw = socket.create_connection((host, 5036), timeout=10.0)
+            try:
+                raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except Exception:
+                pass
             sock = ctx.wrap_socket(raw, server_hostname=host)
             sock.settimeout(30.0)
             key = base64.b64encode(os.urandom(16)).decode("ascii")
@@ -8829,6 +9020,7 @@ def _ctrader_ws_loop() -> None:
                     now_t = time.time()
                     bid_v = float(bid_r) / 100000.0 if bid_r is not None else 0.0
                     ask_v = float(ask_r) / 100000.0 if ask_r is not None else 0.0
+                    ct_pub_list: list[tuple[str, float, float, str, float, float]] = []
                     with LOCK:
                         WS_STATUS["ctrader_last"] = now_t
                         if tb_list:
@@ -8873,10 +9065,14 @@ def _ctrader_ws_loop() -> None:
                                     })
                                     TRADFI_TAPE_SEQ[tv_k] += 1
                                     DESK_COND.notify_all()
-                                TICK_SEQ[gs] += 1
-                                TICK_COND.notify_all()
-                            if CTRADER_IS_LIVE and gs not in _FUT_OR_IDX_EXCL:
-                                _publish_ws_tick(gs, mid_v, float(p.get("timestamp") or (now_t * 1000)) / 1000.0, f"cTrader Live {b_nm}", "CTRADER LIVE" if _is_market_open_now(gs, now_t)[0] else "CLOSED", "ctrader", bid=b_eff, ask=a_eff, is_trade=False)
+                                if CTRADER_IS_LIVE:
+                                    ct_pub_list.append((gs, mid_v, float(p.get("timestamp") or (now_t * 1000)) / 1000.0, b_nm, b_eff, a_eff))
+                    for gs_p, mid_p, ts_p, b_nm_p, b_ef_p, a_ef_p in ct_pub_list:
+                        _publish_ws_tick(
+                            gs_p, mid_p, ts_p, f"cTrader Live {b_nm_p}",
+                            "CTRADER LIVE" if _is_market_open_now(gs_p, now_t)[0] else "CLOSED",
+                            "ctrader", bid=b_ef_p, ask=a_ef_p, is_trade=False,
+                        )
                 elif pt == 2155:
                     s_id = int(p.get("symbolId") or 0)
                     meta = id_to_syms.get(s_id)
@@ -9208,6 +9404,10 @@ def _capital_ws_loop() -> None:
         try:
             host = "api-streaming-capital.backend-capital.com"
             raw = socket.create_connection((host, 443), timeout=10.0)
+            try:
+                raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except Exception:
+                pass
             sock = _SHARED_SSL_CTX.wrap_socket(raw, server_hostname=host)
             sock.settimeout(75.0)
             key = base64.b64encode(os.urandom(16)).decode("ascii")
@@ -9228,15 +9428,18 @@ def _capital_ws_loop() -> None:
             def _cap_send(dest: str, payload: dict, cid: str):
                 _ws_send_frame(sock, 1, json.dumps({"destination": dest, "correlationId": cid, "cst": cst, "securityToken": sec, "payload": payload}))
 
-            _cap_send("marketData.subscribe", {"epics": sub_epics[:40]}, "cap_q")
-            _cap_send("OHLCMarketData.subscribe", {"epics": sub_epics[:40], "resolutions": ["MINUTE", "MINUTE_5"], "type": "classic"}, "cap_o")
+            # Capital.com enforces a strict 40-subscription cap per WS socket:
+            # 19 epics * (quote + MINUTE_5) = 38 <= 40 (M1/M5/H1 forming bars update 0ms via quote ticks in _publish_ws_tick!).
+            cap_epics = sub_epics[:20]
+            _cap_send("marketData.subscribe", {"epics": cap_epics}, "cap_q")
+            _cap_send("OHLCMarketData.subscribe", {"epics": cap_epics, "resolutions": ["MINUTE_5"], "type": "classic"}, "cap_o")
             with LOCK:
                 WS_STATUS["capital"] = True
-                CAPITAL_META["epics"] = len(sub_epics[:40])
+                CAPITAL_META["epics"] = len(cap_epics)
                 CAPITAL_META["env"] = env
                 CAPITAL_META["error"] = ""
             backoff = 3.0
-            print(f"[capital-ws] Connected ({env}), subscribed {len(sub_epics[:40])} epics (quote + M1/M5 OHLC)", flush=True)
+            print(f"[capital-ws] Connected ({env}), subscribed {len(cap_epics)} epics ({len(cap_epics) * 2}/40 subs: quote + M5 OHLC)", flush=True)
             last_hb = time.time()
             frag_parts: list[bytes] = []
             while True:
@@ -9474,6 +9677,10 @@ def _okx_ws_loop() -> None:
         sock = None
         try:
             raw = socket.create_connection(("ws.okx.com", 8443), timeout=10.0)
+            try:
+                raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except Exception:
+                pass
             sock = _SHARED_SSL_CTX.wrap_socket(raw, server_hostname="ws.okx.com")
             sock.settimeout(30.0)
             key = base64.b64encode(os.urandom(16)).decode("ascii")
@@ -9658,6 +9865,10 @@ def _yahoo_ws_loop() -> None:
         sock = None
         try:
             raw = socket.create_connection(("streamer.finance.yahoo.com", 443), timeout=8.0)
+            try:
+                raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except Exception:
+                pass
             sock = _SHARED_SSL_CTX.wrap_socket(raw, server_hostname="streamer.finance.yahoo.com")
             sock.settimeout(45.0)
             key = base64.b64encode(os.urandom(16)).decode("ascii")
@@ -9766,7 +9977,7 @@ def _sina_futures_pusher_loop() -> None:
                             _publish_ws_tick(gsym, mid_v, now_t, f"Sina {lbl} L1 Live", "LIVE", "sina_fut", bid=bv, ask=av, is_trade=False)
         except Exception:
             pass
-        time.sleep(1.0 if IS_CLOUD else 0.5)
+        time.sleep(0.6 if IS_CLOUD else 0.25)
 
 
 def start_realtime_ws_hub() -> None:
@@ -10971,15 +11182,17 @@ def ensure_frame_builder(sym_u: str, dte: str, weight: str) -> None:
                                 "chain_age_sec": frame["chain_age_sec"],
                                 "ts": last_build_ts,
                             }
+                            TICK_COND.notify_all()
+                        _ws_fanout_frame(fk, sym_u, ver, hm_ver, f_bytes_full, f_bytes_slim)
                 except Exception:
                     time.sleep(0.5)
                     continue
                 elapsed = time.time() - t0
-                min_gap = 0.40 if IS_CLOUD else 0.12
+                min_gap = 0.25 if IS_CLOUD else 0.05
                 if elapsed < min_gap:
                     time.sleep(min_gap - elapsed)
                 with LOCK:
-                    TICK_COND.wait_for(lambda: TICK_SEQ.get(sym_u, 0) != last_b_tseq, timeout=(2.0 if IS_CLOUD else 0.6))
+                    TICK_COND.wait_for(lambda: TICK_SEQ.get(sym_u, 0) != last_b_tseq, timeout=(1.5 if IS_CLOUD else 0.4))
         finally:
             with LOCK:
                 LIVE_FRAME_BUILDERS.discard(fk)
@@ -11725,9 +11938,8 @@ def fetch_superchart_candles(symbol: str, tf: str = "m5", tail_only: bool = Fals
                 return _stamp_live_spot_on_candle_resp(sym_u, tf_l, out)
         bq_sym = "US500" if sym_u in ("SPX", "SPXW") else BIQUOTE_MAP.get(sym_u, "")
         is_idx_or_metal = sym_u in ("USTEC", "NQ", "NAS100", "US500", "SP500", "ES", "SPX", "SPXW", "XAUUSD", "XAU")
-        stock_closed = (not is_idx_or_metal) and (not _is_market_open_now(sym_u, now_t)[0])
-        if (not bq_sym) or stock_closed:
-            # Match fetch_live_tick: use Yahoo Extended Hours consistently when US stock market is closed!
+        if (not bq_sym) or (not is_idx_or_metal):
+            # Single source of truth: US equities use Capital.com / Yahoo Exchange (never MT5 CFD Biquote)!
             bq_bars, hist_bars, yh_sym = [], [], ""
         elif tail_only:
             bq_bars = fetch_biquote_bars(bq_sym, iv=tf_l, limit=40)
@@ -12775,10 +12987,15 @@ def _overlay_live_corr(resp: dict) -> dict:
             age_i = now_t - float(tc_i.get("ts") or 0.0)
             if sp_i > 0 and (age_i < 15.0 or not _is_market_open_now(tk_s, now_t)[0]):
                 cur_row = src_items[ck_i]
-                if round(sp_i, 2) != float(cur_row.get("price") or 0.0):
+                sp_r = round(sp_i, 2)
+                if sp_r != float(cur_row.get("price") or 0.0):
                     if out_items is None:
                         out_items = dict(src_items)
-                    out_items[ck_i] = {**cur_row, "price": round(sp_i, 2)}
+                    upd_row = {**cur_row, "price": sp_r}
+                    pc_i = float(cur_row.get("prev_close") or 0.0)
+                    if pc_i > 0:
+                        upd_row["chg_pct"] = round((sp_r - pc_i) / pc_i * 100.0, 2)
+                    out_items[ck_i] = upd_row
     return {**resp, "items": out_items} if out_items is not None else resp
 
 
@@ -12814,6 +13031,7 @@ def fetch_corr_snapshot() -> dict:
                     "label": lbl,
                     "ticker": tk,
                     "price": round(px, 3 if key in ("DXY", "US10Y") else 2),
+                    "prev_close": round(prev, 4) if prev > 0 else 0.0,
                     "chg_pct": round(pct, 2),
                     "state": str(q.get("marketState") or ""),
                     "source": "Yahoo",
@@ -12834,6 +13052,7 @@ def fetch_corr_snapshot() -> dict:
                         return k_i, {
                             "sym": k_i, "label": lb_i, "ticker": tk_i,
                             "price": round(px_i, 3 if k_i in ("DXY", "US10Y") else 2),
+                            "prev_close": round(prev_i, 4) if prev_i > 0 else 0.0,
                             "chg_pct": round(pct_i, 2),
                             "state": "CLOSED" if not _is_market_open_now(k_i, now_t)[0] else "LIVE", "source": "Yahoo v8",
                         }
@@ -12863,12 +13082,16 @@ def fetch_corr_snapshot() -> dict:
                     if sp_c > 0:
                         px = sp_c
             pct = float(row.get("priceChangePercent") or 0.0)
+            bn_open = float(row.get("openPrice") or 0.0)
             if px > 0:
+                if bn_open > 0:
+                    pct = (px - bn_open) / bn_open * 100.0
                 items[key] = {
                     "sym": key,
                     "label": key,
                     "ticker": s_raw,
                     "price": round(px, 2),
+                    "prev_close": round(bn_open, 4) if bn_open > 0 else 0.0,
                     "chg_pct": round(pct, 2),
                     "state": "24/7",
                     "source": "Binance",
@@ -14026,6 +14249,378 @@ def _get_index_html_cached() -> tuple[bytes, bytes]:
 class H(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
+    def setup(self):
+        try:
+            self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except Exception:
+            pass
+        super().setup()
+
+    def _handle_ws(self, sym: str, dte: str, weight: str):
+        """Zero-dependency RFC 6455 native WebSocket multiplexed stream (<5ms local, <35ms cloud)."""
+        global _WS_SUB_SEQ
+        ws_key = (self.headers.get("Sec-WebSocket-Key") or "").strip()
+        if not ws_key:
+            return self._send(400, b'{"error":"Missing Sec-WebSocket-Key"}')
+        accept = base64.b64encode(
+            hashlib.sha1((ws_key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")).digest()
+        ).decode("ascii")
+        try:
+            self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except Exception:
+            pass
+        resp = (
+            "HTTP/1.1 101 Switching Protocols\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Accept: {accept}\r\n"
+            "X-Accel-Buffering: no\r\n\r\n"
+        ).encode("ascii")
+        sock = self.connection
+        try:
+            sock.sendall(resp)
+        except OSError:
+            return
+        self.close_connection = True
+
+        sym_u = sym.upper().replace("/", "").strip() or "USTEC"
+        dte_s = (dte or "all").lower().strip()
+        w_s = (weight or "oi").lower().strip()
+        fk = f"{sym_u}|{dte_s}|{w_s}"
+        sub_q: queue.Queue = queue.Queue(maxsize=96)
+        stop_ev = threading.Event()
+        sub_state = {"sym": sym_u, "dte": dte_s, "weight": w_s, "fk": fk, "q": sub_q, "gen": 1}
+        with _WS_SUB_LOCK:
+            _WS_SUB_SEQ += 1
+            sub_id = _WS_SUB_SEQ
+            _WS_SUBS[sub_id] = sub_state
+
+        def _bootstrap_sub(gen_id: int, s_sym: str, s_dte: str, s_w: str) -> None:
+            s_fk = f"{s_sym}|{s_dte}|{s_w}"
+            now_b = time.time()
+            # 1) Push cached live tick immediately (0ms) before chain even loads!
+            with LOCK:
+                LIVE_FRAME_LAST_SEEN[s_fk] = now_b
+                LIVE_TICK_LAST_SEEN[s_sym] = now_b
+                tc0 = LIVE_TICK_CACHE.get(s_sym)
+                fc0 = LIVE_FRAME_CACHE.get(s_fk)
+                c0 = CACHE.get(s_fk)
+                rc0 = RADAR_CACHE.get(s_sym)
+                cp_ep0 = CAPITAL_EPIC_MAP.get(s_sym)
+                cp_q0 = CAPITAL_QUOTES.get(cp_ep0) if cp_ep0 else None
+                yw_q0 = YAHOO_WS_QUOTES.get(s_sym)
+            init_sp = 0.0
+            init_bid = None
+            init_ask = None
+            init_feed = s_sym
+            init_st = ""
+            init_ts = now_b
+            if tc0 and tc0.get("tick") and float(tc0["tick"].get("spot") or 0.0) > 0:
+                tk_b = tc0["tick"]
+                init_sp = float(tk_b["spot"])
+                init_bid, init_ask = tk_b.get("bid"), tk_b.get("ask")
+                init_feed = str(tk_b.get("feed") or s_sym)
+                init_st = str(tk_b.get("state") or "")
+                init_ts = float(tk_b.get("ts") or now_b)
+            elif cp_q0 and float(cp_q0.get("mid") or 0.0) > 0:
+                init_sp = round(float(cp_q0["mid"]), 2)
+                init_bid, init_ask = cp_q0.get("bid"), cp_q0.get("ask")
+                init_feed = str(cp_q0.get("source") or f"Capital.com {cp_ep0}")
+                init_st = "LIVE" if _is_market_open_now(s_sym, now_b)[0] else "CLOSED"
+            elif rc0 and float(rc0.get("spot") or 0.0) > 0:
+                init_sp = float(rc0["spot"])
+                init_feed = f"Quantira {s_sym}"
+                init_st = str(rc0.get("market_state") or "")
+            elif yw_q0 and float(yw_q0.get("mid") or 0.0) > 0 and _is_market_open_now(s_sym, now_b)[0]:
+                init_sp = round(float(yw_q0["mid"]), 2)
+                init_bid, init_ask = yw_q0.get("bid"), yw_q0.get("ask")
+                init_feed = str(yw_q0.get("source") or f"Yahoo WS {s_sym}")
+                init_st = "LIVE"
+            if init_sp > 0:
+                _ws_q_put(sub_q, ("raw", _ws_server_build_frame(1, json.dumps({
+                    "type": "tick",
+                    "symbol": s_sym,
+                    "spot": init_sp,
+                    "bid": init_bid,
+                    "ask": init_ask,
+                    "spot_dir": "flat",
+                    "tick_seq": TICK_SEQ.get(s_sym, 1),
+                    "ts": init_ts,
+                    "srv_ms": int(now_b * 1000),
+                    "feed_label": init_feed,
+                    "state": init_st,
+                }, separators=(",", ":")))))
+            else:
+                def _fast_cold_spot(g_id: int, sym_c: str) -> None:
+                    try:
+                        sp_c = _resolve_authoritative_spot(sym_c, allow_network=True)
+                        if sp_c > 0 and sub_state["gen"] == g_id and not stop_ev.is_set():
+                            now_c = time.time()
+                            _ws_q_put(sub_q, ("raw", _ws_server_build_frame(1, json.dumps({
+                                "type": "tick",
+                                "symbol": sym_c,
+                                "spot": sp_c,
+                                "bid": None,
+                                "ask": None,
+                                "spot_dir": "flat",
+                                "tick_seq": TICK_SEQ.get(sym_c, 1),
+                                "ts": now_c,
+                                "srv_ms": int(now_c * 1000),
+                                "feed_label": f"{sym_c} Live",
+                                "state": "LIVE" if _is_market_open_now(sym_c, now_c)[0] else "CLOSED",
+                            }, separators=(",", ":")))))
+                    except Exception:
+                        pass
+                threading.Thread(target=_fast_cold_spot, args=(gen_id, s_sym), daemon=True).start()
+            if sub_state["gen"] != gen_id or stop_ev.is_set():
+                return
+            # 2) Ensure chain bundle + Frame #1
+            try:
+                bundle = load_chain_bundle(s_sym, s_dte, force=False)
+                if sub_state["gen"] != gen_id or stop_ev.is_set():
+                    return
+                with LOCK:
+                    fc_now = LIVE_FRAME_CACHE.get(s_fk)
+                if fc_now:
+                    _ws_q_put(sub_q, ("frame", fc_now["ver"], int(fc_now.get("hm_ver") or 1), fc_now["bytes"], fc_now.get("bytes_slim", fc_now["bytes"])))
+                elif c0:
+                    _cb = json.dumps(c0[1], separators=(",", ":")).encode("utf-8")
+                    _ws_q_put(sub_q, ("frame", 0, 1, _cb, _cb))
+                else:
+                    _tk0 = get_fast_live_tick(bundle["sym"], bundle["under"], bundle["ref"], bundle["base_spot_u"], bundle["base_scale"])
+                    _f0, _hm0, _, _ = compute_frame(bundle, _tk0, s_dte, weight_mode=s_w, tick_seq=1, include_heatmap=True)
+                    _fb0 = json.dumps(_f0, separators=(",", ":")).encode("utf-8")
+                    now_f0 = time.time()
+                    with LOCK:
+                        CACHE[s_fk] = (now_f0, _f0)
+                        if s_w in ("oi", ""):
+                            CACHE[f"{s_sym}|{s_dte}"] = (now_f0, _f0)
+                        LIVE_FRAME_CACHE[s_fk] = {
+                            "ver": 0, "hm_ver": 1, "ts": now_f0, "bytes": _fb0, "bytes_slim": _fb0,
+                            "spot": _f0.get("spot"), "bid": _f0.get("bid"), "ask": _f0.get("ask"),
+                            "feed_label": _f0.get("feed_label", ""), "contracts": _f0.get("contracts", 0),
+                            "chain_age_sec": _f0.get("chain_age_sec", 0),
+                        }
+                    _ws_q_put(sub_q, ("frame", 0, 1, _fb0, _fb0))
+                ensure_frame_builder(s_sym, s_dte, s_w)
+            except Exception as e:
+                _ws_q_put(sub_q, ("raw", _ws_server_build_frame(1, json.dumps({"type": "err", "symbol": s_sym, "error": str(e)}, separators=(",", ":")))))
+
+        def _desk_worker() -> None:
+            last_gen = -1
+            last_tape_seq = -1
+            last_depth_seq = -1
+            last_opt_seq = -1
+            last_wl_seq = -1
+            last_opt_poll = 0.0
+            last_depth_poll = 0.0
+            last_tape_poll = 0.0
+            last_wl_push = 0.0
+            last_corr_push = 0.0
+            while not stop_ev.is_set():
+                cur_gen = sub_state["gen"]
+                s_sym = sub_state["sym"]
+                s_fk = sub_state["fk"]
+                if cur_gen != last_gen:
+                    last_gen = cur_gen
+                    last_tape_seq = -1
+                    last_depth_seq = -1
+                    last_opt_seq = -1
+                    last_wl_seq = -1
+                    last_opt_poll = 0.0
+                    last_depth_poll = 0.0
+                    last_tape_poll = 0.0
+                t0 = time.time()
+                is_cry = s_sym in ("BTC", "ETH")
+                spec_d = TRADFI_TV_SPEC.get(s_sym)
+                tv_sym_d = spec_d[0] if spec_d else ""
+                with LOCK:
+                    LIVE_FRAME_LAST_SEEN[s_fk] = t0
+                    LIVE_TICK_LAST_SEEN[s_sym] = t0
+                    cur_tape_seq = WS_TAPE_SEQ.get(s_sym, 0) if is_cry else TRADFI_TAPE_SEQ.get(tv_sym_d, 0)
+                    cur_depth_seq = WS_DEPTH_SEQ.get(s_sym, 0) if is_cry else TRADFI_DEPTH_SEQ.get(tv_sym_d, 0)
+                    cur_opt_seq = WS_OPT_SEQ.get(s_sym, 0) if is_cry else 0
+                    cur_wl_seq = WS_WL_SEQ
+                    ws_bn = bool(WS_STATUS.get("binance"))
+                    ws_tf = bool(WS_STATUS.get("tradfi") or WS_STATUS.get("biquote") or WS_STATUS.get("capital") or WS_STATUS.get("ctrader") or WS_STATUS.get("yahoo_ws") or WS_STATUS.get("sina_fut"))
+                    ws_bq = bool(WS_STATUS.get("biquote"))
+                    ws_db = bool(WS_STATUS.get("deribit"))
+                patch: dict[str, object] = {}
+                try:
+                    if is_cry:
+                        if cur_tape_seq != last_tape_seq:
+                            patch["tape"] = fetch_orderflow_desk(s_sym)
+                            last_tape_seq = cur_tape_seq
+                        if cur_depth_seq != last_depth_seq:
+                            patch["depth"] = fetch_orderbook_walls(s_sym)
+                            last_depth_seq = cur_depth_seq
+                        if cur_opt_seq != last_opt_seq:
+                            patch["option_flow"] = fetch_option_flow(s_sym)
+                            last_opt_seq = cur_opt_seq
+                    else:
+                        if cur_tape_seq != last_tape_seq or (t0 - last_tape_poll) >= 15.0:
+                            patch["tape"] = fetch_orderflow_desk(s_sym)
+                            last_tape_seq = cur_tape_seq
+                            last_tape_poll = t0
+                        if (t0 - last_opt_poll) >= 6.0 or last_opt_seq == -1:
+                            patch["option_flow"] = fetch_option_flow(s_sym)
+                            last_opt_seq = 0
+                            last_opt_poll = t0
+                        if cur_depth_seq != last_depth_seq or (t0 - last_depth_poll) >= 5.0:
+                            patch["depth"] = fetch_orderbook_walls(s_sym)
+                            last_depth_seq = cur_depth_seq
+                            last_depth_poll = t0
+                    if (cur_wl_seq != last_wl_seq and (t0 - last_wl_push) >= (1.0 if IS_CLOUD else 0.35)) or last_wl_seq == -1:
+                        patch["watchlist"] = get_watchlist_snapshot()
+                        last_wl_seq = cur_wl_seq
+                        last_wl_push = t0
+                    if patch and sub_state["gen"] == cur_gen:
+                        patch["type"] = "desk"
+                        patch["symbol"] = s_sym
+                        patch["ts_ms"] = int(time.time() * 1000)
+                        patch["ws_binance"] = ws_bn
+                        patch["ws_bybit"] = bool(WS_STATUS.get("bybit"))
+                        patch["ws_okx"] = bool(WS_STATUS.get("okx"))
+                        patch["ws_coinbase"] = bool(WS_STATUS.get("coinbase"))
+                        patch["ws_tradfi"] = ws_tf
+                        patch["ws_biquote"] = ws_bq
+                        patch["ws_deribit"] = ws_db
+                        patch["of_venue"] = f"{s_sym}USDT" if is_cry else (tv_sym_d or s_sym)
+                        _ws_q_put(sub_q, ("raw", _ws_server_build_frame(1, json.dumps(patch, separators=(",", ":")))))
+                    if (t0 - last_corr_push) >= (10.0 if IS_CLOUD else 5.0):
+                        last_corr_push = t0
+                        with LOCK:
+                            c_cached = CORR_CACHE.get("data")
+                        if c_cached:
+                            c_live = _overlay_live_corr(c_cached)
+                            _ws_q_put(sub_q, ("raw", _ws_server_build_frame(1, json.dumps({"type": "corr", **c_live}, separators=(",", ":")))))
+                except Exception:
+                    pass
+                d_el = time.time() - t0
+                d_fl = 0.25 if IS_CLOUD else 0.12
+                if d_el < d_fl:
+                    stop_ev.wait(d_fl - d_el)
+                with LOCK:
+                    DESK_COND.wait_for(
+                        lambda: stop_ev.is_set()
+                        or sub_state["gen"] != cur_gen
+                        or WS_WL_SEQ != last_wl_seq
+                        or (WS_TAPE_SEQ.get(s_sym, 0) if is_cry else TRADFI_TAPE_SEQ.get(tv_sym_d, 0)) != last_tape_seq
+                        or (WS_DEPTH_SEQ.get(s_sym, 0) if is_cry else TRADFI_DEPTH_SEQ.get(tv_sym_d, 0)) != last_depth_seq,
+                        timeout=0.5,
+                    )
+
+        def _reader_worker() -> None:
+            buf = bytearray()
+            try:
+                sock.settimeout(30.0)
+                while not stop_ev.is_set():
+                    try:
+                        fin, op, pl = _ws_recv_frame(sock, buf)
+                    except socket.timeout:
+                        continue
+                    if op == 8:
+                        break
+                    if op == 9:
+                        _ws_q_put(sub_q, ("raw", _ws_server_build_frame(10, pl)))
+                        continue
+                    if op == 10:
+                        continue
+                    if op == 1 and fin:
+                        try:
+                            cmd = json.loads(pl.decode("utf-8", "ignore"))
+                        except Exception:
+                            continue
+                        if isinstance(cmd, dict) and cmd.get("op") == "sub":
+                            ns = str(cmd.get("symbol") or "").upper().replace("/", "").strip()
+                            nd = str(cmd.get("dte") or sub_state["dte"]).lower().strip()
+                            nw = str(cmd.get("weight") or sub_state["weight"]).lower().strip()
+                            if ns:
+                                with _WS_SUB_LOCK:
+                                    sub_state["sym"] = ns
+                                    sub_state["dte"] = nd
+                                    sub_state["weight"] = nw
+                                    sub_state["fk"] = f"{ns}|{nd}|{nw}"
+                                    sub_state["gen"] += 1
+                                    ng = sub_state["gen"]
+                                with LOCK:
+                                    DESK_COND.notify_all()
+                                threading.Thread(target=_bootstrap_sub, args=(ng, ns, nd, nw), daemon=True).start()
+                        elif isinstance(cmd, dict) and cmd.get("op") == "ping":
+                            _ws_q_put(sub_q, ("raw", _ws_server_build_frame(1, json.dumps({"type": "pong", "t": cmd.get("t"), "srv_ms": int(time.time() * 1000)}, separators=(",", ":")))))
+            except Exception:
+                pass
+            finally:
+                stop_ev.set()
+                with LOCK:
+                    DESK_COND.notify_all()
+                _ws_q_put(sub_q, ("stop",))
+
+        threading.Thread(target=_bootstrap_sub, args=(1, sym_u, dte_s, w_s), daemon=True).start()
+        threading.Thread(target=_desk_worker, daemon=True).start()
+        threading.Thread(target=_reader_worker, daemon=True).start()
+
+        last_sent_ver = -1
+        last_sent_hm_ver = 0
+        last_gen_w = 1
+        last_ping = time.time()
+        try:
+            while not stop_ev.is_set():
+                try:
+                    item = sub_q.get(timeout=15.0)
+                except queue.Empty:
+                    if time.time() - last_ping >= 20.0:
+                        sock.sendall(_ws_server_build_frame(9, b"hb"))
+                        last_ping = time.time()
+                    continue
+                kind = item[0]
+                if kind == "stop":
+                    break
+                if sub_state["gen"] != last_gen_w:
+                    last_gen_w = sub_state["gen"]
+                    last_sent_ver = -1
+                    last_sent_hm_ver = 0
+                if kind == "raw":
+                    sock.sendall(item[1])
+                elif kind == "frame":
+                    _, f_ver, f_hm_ver, b_full, b_slim = item
+                    need_full = (last_sent_ver < 0) or (f_hm_ver != last_sent_hm_ver)
+                    last_sent_ver = f_ver
+                    last_sent_hm_ver = f_hm_ver
+                    fb = b_full if need_full else b_slim
+                    # Wrap pre-serialized JSON object directly as {"type":"frame","data":<fb>} without re-parsing!
+                    sock.sendall(_ws_server_build_frame(1, b'{"type":"frame","data":' + fb + b"}"))
+                    # Immediately append latest live tick if LIVE_TICK_CACHE moved ahead of frame spot!
+                    with LOCK:
+                        tc_af = LIVE_TICK_CACHE.get(sub_state["sym"])
+                    if tc_af and tc_af.get("tick"):
+                        tk_af = tc_af["tick"]
+                        _ws_q_put(sub_q, ("raw", _ws_server_build_frame(1, json.dumps({
+                            "type": "tick",
+                            "symbol": sub_state["sym"],
+                            "spot": tk_af["spot"],
+                            "bid": tk_af.get("bid"),
+                            "ask": tk_af.get("ask"),
+                            "spot_dir": "flat",
+                            "tick_seq": TICK_SEQ.get(sub_state["sym"], 1),
+                            "ts": float(tk_af.get("ts") or time.time()),
+                            "srv_ms": int(time.time() * 1000),
+                            "feed_label": tk_af.get("feed", ""),
+                            "state": tk_af.get("state", ""),
+                        }, separators=(",", ":")))))
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            pass
+        finally:
+            stop_ev.set()
+            with _WS_SUB_LOCK:
+                _WS_SUBS.pop(sub_id, None)
+            with LOCK:
+                DESK_COND.notify_all()
+            try:
+                sock.sendall(_ws_server_build_frame(8, b""))
+            except Exception:
+                pass
+
     def _send(self, code: int, body: bytes, ctype: str = "application/json", extra_headers: list[tuple[str, str]] | None = None, pre_gz: bytes | None = None):
         ae = self.headers.get("Accept-Encoding", "")
         use_gz = ("gzip" in ae.lower()) and (len(body) >= 4096)
@@ -14189,6 +14784,23 @@ class H(BaseHTTPRequestHandler):
                     last_spot = fc["spot"]
                     frame_bytes = fc["bytes"] if need_full else fc.get("bytes_slim", fc["bytes"])
                     self.wfile.write(b"event: frame\ndata: " + frame_bytes + b"\n\n")
+                    tk_af = tc["tick"] if tc else None
+                    if tk_af and tk_af.get("spot") is not None and tk_af["spot"] != fc["spot"]:
+                        s_dir_af = "up" if tk_af["spot"] > fc["spot"] else "down"
+                        last_spot = tk_af["spot"]
+                        tiny_af = {
+                            "symbol": bundle["sym"],
+                            "spot": tk_af["spot"],
+                            "bid": tk_af.get("bid"),
+                            "ask": tk_af.get("ask"),
+                            "spot_dir": s_dir_af,
+                            "tick_seq": tick_seq,
+                            "ts": tk_af.get("ts") or t_start,
+                            "feed_label": tk_af.get("feed") or fc["feed_label"],
+                            "contracts": fc["contracts"],
+                            "chain_age_sec": fc["chain_age_sec"],
+                        }
+                        self.wfile.write(b"event: tick\ndata: " + json.dumps(tiny_af, separators=(",", ":")).encode("utf-8") + b"\n\n")
                     self.wfile.flush()
                 else:
                     tk = tc["tick"] if tc else None
@@ -14228,13 +14840,13 @@ class H(BaseHTTPRequestHandler):
                 continue
 
             elapsed = time.time() - t_start
-            min_floor = 0.08 if IS_CLOUD else 0.025
+            min_floor = 0.015 if IS_CLOUD else 0.004
             if elapsed < min_floor:
                 time.sleep(min_floor - elapsed)
             with LOCK:
                 TICK_COND.wait_for(
                     lambda: TICK_SEQ.get(sym_u, 0) != last_t_seq or (LIVE_FRAME_CACHE.get(fk) or {}).get("ver", -1) != last_sent_ver,
-                    timeout=(1.5 if IS_CLOUD else 0.8),
+                    timeout=(1.0 if IS_CLOUD else 0.5),
                 )
 
     def _handle_desk_stream(self, sym: str):
@@ -14353,7 +14965,7 @@ class H(BaseHTTPRequestHandler):
                 time.sleep(0.5)
                 continue
             elapsed = time.time() - t0
-            desk_floor = 0.12 if IS_CLOUD else 0.04
+            desk_floor = 0.05 if IS_CLOUD else 0.015
             if elapsed < desk_floor:
                 time.sleep(desk_floor - elapsed)
             with LOCK:
@@ -14480,6 +15092,12 @@ class H(BaseHTTPRequestHandler):
         u = urllib.parse.urlparse(self.path)
         q = urllib.parse.parse_qs(u.query)
         clean_path = u.path.rstrip("/") or "/"
+
+        if clean_path == "/ws" and "websocket" in (self.headers.get("Upgrade") or "").lower():
+            sym_w = (q.get("symbol") or ["USTEC"])[0]
+            dte_w = (q.get("dte") or ["all"])[0]
+            wt_w = (q.get("weight") or ["oi"])[0]
+            return self._handle_ws(sym_w, dte_w, wt_w)
 
         if clean_path == "/robots.txt":
             return self._send(200, b"User-agent: *\nDisallow: /\n", "text/plain; charset=utf-8")

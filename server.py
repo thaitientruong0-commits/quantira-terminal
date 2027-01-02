@@ -4440,6 +4440,27 @@ def fetch_orderflow_desk(symbol: str) -> dict:
         if tv_rows:
             sub_bars = [r for r in tv_rows if r[5] > 0]
             sub_src = f"{tv_sym}"
+    if not sub_bars and (not yh_1m_sym) and sym_u not in SPOT_GOLD_SYMS and sym_u not in ("XAGUSD", "XAG"):
+        under_1m, _ = ALIASES.get(sym_u, (sym_u, None))
+        if under_1m:
+            try:
+                cookie_hdr = get_yahoo_cookie_optional()
+                yd = _yh_fetch_sub(under_1m, "interval=1m&range=5d&includePrePost=true", cookie_hdr, 30.0, 8.0)
+                res = yd["chart"]["result"][0]
+                ts_l = res.get("timestamp") or []
+                q0 = (res.get("indicators") or {}).get("quote", [{}])[0]
+                for ix, (t, op, hi, lo, cl) in enumerate(zip(ts_l, q0.get("open") or [], q0.get("high") or [], q0.get("low") or [], q0.get("close") or [])):
+                    vl = float((q0.get("volume") or [])[ix] or 0.0) if ix < len(q0.get("volume") or []) else 0.0
+                    if cl is not None and float(cl) > 0 and vl > 0:
+                        cf = float(cl)
+                        of = float(op) if op is not None and float(op) > 0 else cf
+                        hf = max(float(hi) if hi is not None and float(hi) > 0 else cf, of, cf)
+                        lf = min(float(lo) if lo is not None and float(lo) > 0 else cf, of, cf)
+                        sub_bars.append((int(t), of, hf, lf, cf, vl))
+                if sub_bars:
+                    sub_src = f"Yahoo {under_1m}"
+            except Exception:
+                pass
     if not sub_bars:
         return {"symbol": sym_u, "supported": False, "reason": f"No 1m exchange sub-bars returned for {sym_u}.", "tape": [], "footprint": [], "tape_speed": None}
     items = []
@@ -4462,7 +4483,7 @@ def fetch_orderflow_desk(symbol: str) -> dict:
     out = _build_tradfi_desk_from_units(sym_u, items, f"{sub_src} (1m Real Exchange Sub-Bars{st_sfx})", unit_lbl, ws_live=False)
     with LOCK:
         TAPE_CACHE[sym_u] = (now_t, out)
-    return out
+    return _reanchor_desk_resp(sym_u, out)
 
 
 def _build_deribit_opt_flow(sym_u: str, trs: list, source_lbl: str) -> dict:
@@ -8105,7 +8126,7 @@ def _tradfi_ws_loop() -> None:
                     with LOCK:
                         prev = dict(TRADFI_QUOTES.get(tv_sym) or {})
                         cur = dict(prev)
-                        for fk in ("lp", "bid", "ask", "bid_size", "ask_size", "volume", "lp_time", "ch", "chp"):
+                        for fk in ("lp", "rtc", "rtc_time", "bid", "ask", "bid_size", "ask_size", "volume", "lp_time", "ch", "chp"):
                             if fk in v and v[fk] is not None:
                                 try:
                                     cur[fk] = float(v[fk])
@@ -8146,14 +8167,25 @@ def _tradfi_ws_loop() -> None:
                             })
                             TRADFI_TAPE_SEQ[tv_sym] += 1
                             DESK_COND.notify_all()
-                    if tv_owner_sym and lp > 0:
-                        _publish_ws_tick(
-                            tv_owner_sym, lp, now_t, f"TV {tv_sym} WS",
-                            "LIVE" if sess_st == "market" else "CLOSED", "tradfi",
-                            bid=float(cur.get("bid") or 0.0) or None,
-                            ask=float(cur.get("ask") or 0.0) or None,
-                            is_trade=False,
-                        )
+                    if tv_owner_sym and _is_market_open_now(tv_owner_sym, now_t)[0]:
+                        rtc_p = float(cur.get("rtc") or 0.0)
+                        if sess_st == "market" and lp > 0:
+                            eff_tv_px = lp
+                            tv_st = "LIVE"
+                        elif sess_st in ("pre_market", "post_market") and rtc_p > 0:
+                            eff_tv_px = rtc_p
+                            tv_st = "PRE" if sess_st == "pre_market" else "POST"
+                        else:
+                            eff_tv_px = 0.0
+                            tv_st = "CLOSED"
+                        if eff_tv_px > 0:
+                            _publish_ws_tick(
+                                tv_owner_sym, eff_tv_px, now_t, f"TV {tv_sym} WS",
+                                tv_st, "tradfi",
+                                bid=float(cur.get("bid") or 0.0) or None,
+                                ask=float(cur.get("ask") or 0.0) or None,
+                                is_trade=False,
+                            )
         except Exception:
             pass
         finally:
@@ -8272,9 +8304,11 @@ def _biquote_ws_loop() -> None:
                         WS_STATUS["biquote_last"] = now_t
                         if is_fresh:
                             _BQ_QUOTE_CACHE[sym_k] = (now_t, {"mid": mid_v, "bid": bid_v, "ask": ask_v, "ts": ts_tick, "source": str(tk.get("source") or "MT5")})
-                    if is_fresh:
+                    bq_mkt_open = _is_market_open_now(sym_k, now_t)[0]
+                    is_bq_cfd = sym_k in SPOT_GOLD_SYMS or sym_k in CASH_CFD_IDX_SYMS or sym_k in ("XAGUSD", "XAG")
+                    if is_fresh and (is_bq_cfd or bq_mkt_open):
                         pub_targets = [sym_k] + (["SP500"] if sym_k == "US500" else [])
-                        mkt_bq_st = "CFD LIVE" if _is_market_open_now(sym_k, now_t)[0] else "CLOSED"
+                        mkt_bq_st = "CFD LIVE" if bq_mkt_open else "CLOSED"
                         for pt_s in pub_targets:
                             _publish_ws_tick(
                                 pt_s, mid_v, ts_tick, f"Biquote WS {sym_k} ({str(tk.get('source') or 'MT5')})",
@@ -11581,7 +11615,7 @@ def fetch_superchart_candles(symbol: str, tf: str = "m5", tail_only: bool = Fals
             y1 = dt.datetime.fromtimestamp(bars[-1]["ts"], dt.timezone.utc).year if bars else dt.datetime.now(dt.timezone.utc).year
             src_lbl = f"Binance Vision {sym_u}USDT ({tf_l.upper()}, {y0}-{y1} real OHLCV)"
             feed_id = f"binance:{sym_u}USDT"
-    elif sym_u in BIQUOTE_MAP or sym_u in ("SPX", "SPXW"):
+    elif sym_u in BIQUOTE_MAP or sym_u in CAPITAL_EPIC_MAP or sym_u in ("SPX", "SPXW"):
         # Priority 0: Live cTrader Open API 2.0 Trendbars (isLive=true broker account only; never crypto/demo!)
         with LOCK:
             ct_ok_sc = bool(WS_STATUS.get("ctrader") and CTRADER_IS_LIVE)
@@ -11689,10 +11723,10 @@ def fetch_superchart_candles(symbol: str, tf: str = "m5", tail_only: bool = Fals
                 with LOCK:
                     CANDLE_CACHE[ck] = (now_t, out)
                 return _stamp_live_spot_on_candle_resp(sym_u, tf_l, out)
-        bq_sym = "US500" if sym_u in ("SPX", "SPXW") else BIQUOTE_MAP[sym_u]
+        bq_sym = "US500" if sym_u in ("SPX", "SPXW") else BIQUOTE_MAP.get(sym_u, "")
         is_idx_or_metal = sym_u in ("USTEC", "NQ", "NAS100", "US500", "SP500", "ES", "SPX", "SPXW", "XAUUSD", "XAU")
         stock_closed = (not is_idx_or_metal) and (not _is_market_open_now(sym_u, now_t)[0])
-        if stock_closed:
+        if (not bq_sym) or stock_closed:
             # Match fetch_live_tick: use Yahoo Extended Hours consistently when US stock market is closed!
             bq_bars, hist_bars, yh_sym = [], [], ""
         elif tail_only:

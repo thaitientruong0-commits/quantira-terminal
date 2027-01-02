@@ -3445,6 +3445,10 @@ const PICKS = [
   'AVGO', 'TSLA', 'JPM', 'WMT', 'V', 'XOM', 'AMD'
 ];
 let STATE = null;
+function _isClosedState(st) {
+  const u = String(st || '').toUpperCase();
+  return u === 'CLOSED' || window._MKT_OPEN === false;
+}
 let LAST_HM = null;
 let LAST_RENDER_SIG = '';
 let LAST_MX_STRUCT = '';
@@ -3681,10 +3685,6 @@ function connectStream(symbol, dte, opts = {}) {
   const _fmtMsTime = () => {
     const d = new Date();
     return d.toLocaleTimeString('en-GB', { timeZone: 'Asia/Ho_Chi_Minh', hour12: false }) + '.' + Math.floor(d.getMilliseconds() / 100);
-  };
-  const _isClosedState = (st) => {
-    const u = String(st || '').toUpperCase();
-    return u === 'CLOSED' || window._MKT_OPEN === false;
   };
 
   const _patchVisibleOnTick = (t, prevTickSpot) => {
@@ -4821,27 +4821,68 @@ function _nyHm(ts) {
   const m = Math.floor(loc / 60) % 1440;
   return m < 0 ? m + 1440 : m;
 }
+const _GLOBEX_VP_SYMS = new Set(['USTEC', 'NQ', 'NAS100', 'US500', 'SP500', 'ES', 'SPX', 'SPXW', 'XAUUSD', 'XAU', 'GOLD', 'GC', 'XAGUSD', 'XAG']);
+function _isGlobexVpSym(sym) {
+  return _GLOBEX_VP_SYMS.has(String(sym || SC.sym || '').toUpperCase());
+}
+function _vpSessionKey(ts, anchor, tf) {
+  const sym = String(SC.sym || '').toUpperCase();
+  const isCry = sym === 'BTC' || sym === 'ETH';
+  // Daily bars (00:00 UTC timestamps) always stay on UTC calendar date so equities don't shift back to Sunday!
+  if (tf === 'd1' && (Math.round(ts) % 86400 === 0)) {
+    const dayInt = Math.floor(ts / 86400);
+    if (anchor === 'week') {
+      const wkInt = Math.floor((dayInt + 3) / 7);
+      return `W-${new Date((wkInt * 7 - 3) * 86400000).toISOString().slice(0, 10)}`;
+    }
+    return new Date(dayInt * 86400000).toISOString().slice(0, 10);
+  }
+  if (!isCry && (anchor === 'session' || anchor === 'week')) {
+    // Globex futures/metals roll at 18:00 NY (+21600s); US equities/ETFs stay strictly on NY calendar date (04:00-20:00 NY)!
+    const shift = _isGlobexVpSym(sym) ? 21600 : 0;
+    const nyTradeDay = Math.floor((ts + _nyOffsetSec(ts) + shift) / 86400);
+    if (anchor === 'session') return _nyDateStrFromDayInt(nyTradeDay);
+    const wkInt = Math.floor((nyTradeDay + 3) / 7);
+    return `W-${_nyDateStrFromDayInt(wkInt * 7 - 3)}`;
+  }
+  const dayInt = Math.floor(ts / 86400);
+  if (anchor === 'week') {
+    const wkInt = Math.floor((dayInt + 3) / 7);
+    return `W-${new Date((wkInt * 7 - 3) * 86400000).toISOString().slice(0, 10)}`;
+  }
+  return new Date(dayInt * 86400000).toISOString().slice(0, 10);
+}
 function _calcVpSummary(slice, idxList, nBins = 800, vaFrac = 0.70) {
   if (!slice || slice.length < 3) return null;
-  let lo = Infinity, hi = -Infinity, realCnt = 0;
+  const isCry = _isCryptoSym(SC.sym);
+  const fInfo = _getFeedInfo(SC.sym);
+  let lo = Infinity, hi = -Infinity, realCnt = 0, nonTapeCnt = 0;
   for (let i = 0; i < slice.length; i++) {
     const b = slice[i];
     if (b.l < lo) lo = b.l;
     if (b.h > hi) hi = b.h;
-    if (!b.is_tape && b.v > 0) realCnt++;
+    if (!b.is_tape) {
+      nonTapeCnt++;
+      const bv = isCry ? b.v : (b.of_v > 0 ? b.of_v : b.v);
+      if (bv > 0) realCnt++;
+    }
   }
-  if (!(hi > lo) || realCnt < 2) return null;
+  if (!(hi > lo) || nonTapeCnt < 3) return null;
+  const eqFallback = realCnt < 2;
   const bins = new Float64Array(nBins);
   const step = (hi - lo) / nBins;
   let totV = 0;
   for (let i = 0; i < slice.length; i++) {
     const b = slice[i];
-    if (b.is_tape || !(b.v > 0)) continue;
+    if (b.is_tape) continue;
+    const rawV = isCry ? b.v : (b.of_v > 0 ? b.of_v : b.v);
+    const w = eqFallback ? 1 : (rawV > 0 ? rawV : 0);
+    if (!(w > 0)) continue;
     const b0 = Math.max(0, Math.min(nBins - 1, Math.floor((b.l - lo) / step)));
     const b1 = Math.max(b0, Math.min(nBins - 1, Math.floor((b.h - lo) / step)));
-    const per = b.v / (b1 - b0 + 1);
+    const per = w / (b1 - b0 + 1);
     for (let k = b0; k <= b1; k++) bins[k] += per;
-    totV += b.v;
+    totV += w;
   }
   if (!(totV > 0)) return null;
   let pocB = 0;
@@ -4897,6 +4938,10 @@ async function _fetchVpRefs(symU) {
     if (!r.ok) return;
     const j = await r.json();
     if (seq !== SC.vpRefsSeq || symU !== SC.sym) return;
+    // Never wipe valid cached VP levels with a transient empty/error payload!
+    if (j && j.error && !j.pd && !j.pw && !j.pon && SC.vpRefsData && SC.vpRefsData.symbol === symU && (SC.vpRefsData.pd || SC.vpRefsData.pw || SC.vpRefsData.pon)) {
+      return;
+    }
     SC.vpRefsData = j;
     SC._vpRefsLastFetch = Date.now();
     scheduleSuperChart();
@@ -4919,37 +4964,48 @@ function _startVpRefsSync(symU) {
   }
 }
 
-function _computeVpRefProfiles(bars, tf) {
+function _computeVpRefProfiles(bars, tf, isReplay = false) {
   const n = bars.length;
-  const ck = `${SC.sym}|${tf}|${SC.dataVer}|${n}|${n ? bars[n - 1].ts : 0}`;
+  const ck = `${SC.sym}|${tf}|${SC.dataVer}|${n}|${n ? bars[n - 1].ts : 0}|${isReplay ? 1 : 0}`;
   if (_REF_VP_CACHE.key === ck && _REF_VP_CACHE.data) return _REF_VP_CACHE.data;
   const res = { pd: null, pw: null, pon: null };
   if (n < 6 || tf === 'd1') { _REF_VP_CACHE.key = ck; _REF_VP_CACHE.data = res; return res; }
   const isCry = SC.sym === 'BTC' || SC.sym === 'ETH';
+  const isGlobex = _isGlobexVpSym(SC.sym);
+  const onStartHm = isGlobex ? 1080 : 960; // Globex 18:00 NY; Equities 16:00 NY
   const dayMap = new Map(), wkMap = new Map();
   for (let i = 0; i < n; i++) {
-    const dk = _scAnchorKey(bars[i].ts, 'session');
+    const dk = _vpSessionKey(bars[i].ts, 'session', tf);
     if (!dayMap.has(dk)) dayMap.set(dk, []);
     dayMap.get(dk).push(i);
-    const wk = _scAnchorKey(bars[i].ts, 'week');
+    const wk = _vpSessionKey(bars[i].ts, 'week', tf);
     if (!wkMap.has(wk)) wkMap.set(wk, []);
     wkMap.get(wk).push(i);
   }
   const nowS = Date.now() / 1000;
-  const lastBarClosed = bars[n - 1].ts < (nowS - 3600);
+  const lastTs = bars[n - 1].ts;
+  const nowDayKey = _vpSessionKey(nowS, 'session', tf);
+  const nowWkKey = _vpSessionKey(nowS, 'week', tf);
+  const nyNow = _nyParts(nowS);
+  const nyNowDow = new Date(Date.UTC(nyNow.y, nyNow.mo - 1, nyNow.d)).getUTCDay();
+  const wkDoneWeekend = !isCry && !isReplay && (nyNowDow === 0 || nyNowDow === 6 || (nyNowDow === 5 && nyNow.h >= 16 && window._MKT_OPEN === false));
   const dKeys = Array.from(dayMap.keys());
   if (dKeys.length >= 1) {
-    const dPickKey = (lastBarClosed || dKeys.length < 2) ? dKeys[dKeys.length - 1] : dKeys[dKeys.length - 2];
+    const lastDK = dKeys[dKeys.length - 1];
+    const isDayLive = isReplay ? (dKeys.length >= 2) : (lastDK === nowDayKey && (isCry || window._MKT_OPEN !== false));
+    const dPickKey = (isDayLive && dKeys.length >= 2) ? dKeys[dKeys.length - 2] : lastDK;
     const idx = dayMap.get(dPickKey);
     res.pd = _calcVpSummary(idx.map((j) => bars[j]), idx, 800, 0.70);
   }
   const wKeys = Array.from(wkMap.keys());
   if (wKeys.length >= 1) {
-    const wPickKey = (lastBarClosed || wKeys.length < 2) ? wKeys[wKeys.length - 1] : wKeys[wKeys.length - 2];
+    const lastWK = wKeys[wKeys.length - 1];
+    const isWkLive = isReplay ? (wKeys.length >= 2) : (!wkDoneWeekend && lastWK === nowWkKey);
+    const wPickKey = (isWkLive && wKeys.length >= 2) ? wKeys[wKeys.length - 2] : lastWK;
     const idx = wkMap.get(wPickKey);
     res.pw = _calcVpSummary(idx.map((j) => bars[j]), idx, 800, 0.70);
   }
-  // Previous Overnight (completed block): crypto 21:00–07:00 UTC | traditional 16:00–09:30 NY (skip Fri post-close weekend stub!)
+  // Previous Overnight (completed block): crypto 21:00–07:00 UTC | Globex 18:00–09:30 NY | Equities 16:00–09:30 NY (skip Fri stub!)
   const onBlocks = [];
   let curBlk = null;
   for (let i = 0; i < n; i++) {
@@ -4965,23 +5021,34 @@ function _computeVpRefProfiles(bars, tf) {
       const np = _nyParts(ts);
       const hm = _nyHm(ts);
       const nyDow = new Date(Date.UTC(np.y, np.mo - 1, np.d)).getUTCDay();
-      if (nyDow === 5 && hm >= 960) continue; // skip Friday 16:00–20:00 NY weekend stub
-      inOn = (hm >= 960 || hm < 570);
-      bTag = _nyDateStr(hm >= 960 ? ts + 86400 : ts);
+      if (nyDow === 5 && hm >= onStartHm) continue; // skip Friday post-close weekend stub
+      inOn = (hm >= onStartHm || hm < 570);
+      bTag = _nyDateStr(hm >= onStartHm ? ts + 86400 : ts);
     }
     if (inOn) {
       if (!curBlk || curBlk.tag !== bTag) { curBlk = { tag: bTag, idx: [i] }; onBlocks.push(curBlk); }
       else curBlk.idx.push(i);
     }
   }
-  const fullOn = onBlocks.filter((blk) => blk.idx.length >= 6);
-  const useOn = fullOn.length ? fullOn : onBlocks;
-  if (useOn.length >= 1) {
-    const lastBlk = useOn[useOn.length - 1];
-    const lastBlkTs = bars[lastBlk.idx[lastBlk.idx.length - 1]].ts;
-    const nowInOn = isCry ? ((new Date().getUTCHours() >= 21) || (new Date().getUTCHours() < 7)) : ((_nyHm(nowS) >= 960) || (_nyHm(nowS) < 570));
-    const lastIsStillOpen = nowInOn && (lastBlkTs >= nowS - 900);
-    const pick = (lastIsStillOpen && useOn.length >= 2) ? useOn[useOn.length - 2] : lastBlk;
+  const minOnBars = isGlobex ? 12 : 6;
+  const fullOn = onBlocks.filter((blk) => blk.idx.length >= minOnBars);
+  const useOn = fullOn.length ? fullOn : onBlocks.filter((blk) => blk.idx.length >= 6);
+  const finalOn = useOn.length ? useOn : onBlocks;
+  if (finalOn.length >= 1) {
+    const lastBlk = finalOn[finalOn.length - 1];
+    const refTs = isReplay ? lastTs : nowS;
+    let refInOn = false, refOnTag = '';
+    if (isCry) {
+      const hr = new Date(refTs * 1000).getUTCHours();
+      refInOn = (hr >= 21 || hr < 7);
+      refOnTag = new Date((hr >= 21 ? refTs + 86400 : refTs) * 1000).toISOString().slice(0, 10);
+    } else {
+      const hm = _nyHm(refTs);
+      refInOn = (hm >= onStartHm || hm < 570);
+      refOnTag = _nyDateStr(hm >= onStartHm ? refTs + 86400 : refTs);
+    }
+    const lastIsStillOpen = refInOn && (lastBlk.tag === refOnTag);
+    const pick = (lastIsStillOpen && finalOn.length >= 2) ? finalOn[finalOn.length - 2] : lastBlk;
     if (pick && pick.idx.length >= 3) {
       res.pon = _calcVpSummary(pick.idx.map((j) => bars[j]), pick.idx, 800, 0.70);
     }
@@ -5027,25 +5094,28 @@ function _computeGaps(bars, tf) {
 function _computeIb60(bars, tf) {
   if (bars.length < 10 || tf === 'd1' || tf === 'h4') return null;
   const isCry = SC.sym === 'BTC' || SC.sym === 'ETH';
-  const lastDay = _scAnchorKey(bars[bars.length - 1].ts, 'session');
+  const lastDay = _vpSessionKey(bars[bars.length - 1].ts, 'session', tf);
+  const minNeed = (tf === 'h1' || tf === 'm30') ? 1 : 2;
   const ibIdx = [];
   if (!isCry) {
     for (let i = 0; i < bars.length; i++) {
-      if (_scAnchorKey(bars[i].ts, 'session') !== lastDay) continue;
+      if (_vpSessionKey(bars[i].ts, 'session', tf) !== lastDay) continue;
       const hm = _nyHm(bars[i].ts);
       if (hm >= 570 && hm < 630) ibIdx.push(i);
     }
   }
   let lbl = 'IB60 NY';
-  if (ibIdx.length < 2) {
+  if (ibIdx.length < minNeed) {
+    // Clear partial RTH match before falling back to session open (never mix 09:30 NY with 18:00 NY!)
+    ibIdx.length = 0;
     lbl = isCry ? 'IB60 UTC' : 'IB60 SESS';
-    const d0 = bars.findIndex((b) => _scAnchorKey(b.ts, 'session') === lastDay);
+    const d0 = bars.findIndex((b) => _vpSessionKey(b.ts, 'session', tf) === lastDay);
     if (d0 >= 0) {
       const tEnd = bars[d0].ts + 3600;
       for (let i = d0; i < bars.length && bars[i].ts < tEnd; i++) ibIdx.push(i);
     }
   }
-  if (ibIdx.length < 2) return null;
+  if (ibIdx.length < minNeed) return null;
   let ibh = -Infinity, ibl = Infinity;
   for (const j of ibIdx) { if (bars[j].h > ibh) ibh = bars[j].h; if (bars[j].l < ibl) ibl = bars[j].l; }
   const rng = ibh - ibl;
@@ -5060,53 +5130,77 @@ function _computeWvwapAndDpoc(bars, tf) {
   const n = bars.length;
   const wVwap = new Array(n);
   const dPoc = new Array(n);
+  if (!n) return { wVwap, dPoc };
+  const isCry = _isCryptoSym(SC.sym);
+  const fInfo = _getFeedInfo(SC.sym);
+  const cd = (SC.cvdData && SC.cvdData.symbol === SC.sym && SC.cvdData.tf === tf) ? SC.cvdData : null;
+  const fpMap = (cd && cd.fp) ? cd.fp : null;
+  const _barVol = (b) => {
+    if (b.is_tape) return 0;
+    if (isCry) return b.v > 0 ? b.v : 0;
+    const fl = _resolveTradfiFlow(b, fpMap, fInfo);
+    return fl.v > 0 ? fl.v : (b.v > 0 ? b.v : 0);
+  };
+
   let curW = '', cV = 0, cPV = 0;
-  let curD = '', dLo = 0, dHi = 0, dBins = null, dStep = 1, dBest = 0, dBestP = 0;
-  const lastDay = n ? _scAnchorKey(bars[n - 1].ts, 'session') : '';
-  const prevDayStart = Math.max(0, n - 450);
+  let curD = '', dTick = 0.1, dMap = null, dBestV = 0, dBestP = 0, dHasRealVol = false;
+  const lastDay = _vpSessionKey(bars[n - 1].ts, 'session', tf);
+  // Snap prevDayStart back to the exact start of its session so prior-day dPOC is NEVER truncated mid-session!
+  let prevDayStart = Math.max(0, n - 450);
+  if (prevDayStart > 0) {
+    const startDk = _vpSessionKey(bars[prevDayStart].ts, 'session', tf);
+    while (prevDayStart > 0 && _vpSessionKey(bars[prevDayStart - 1].ts, 'session', tf) === startDk) prevDayStart--;
+  }
   for (let i = 0; i < n; i++) {
     const b = bars[i];
-    const wk = _scAnchorKey(b.ts, 'week');
+    const wk = _vpSessionKey(b.ts, 'week', tf);
     const tp = (b.h + b.l + b.c) / 3;
     const isNewW = wk !== curW;
     if (isNewW) { curW = wk; cV = 0; cPV = 0; }
-    const w = (!b.is_tape && b.v > 0) ? b.v : (b.is_tape ? 0 : 1);
+    const bv = _barVol(b);
+    const w = bv > 0 ? bv : (b.is_tape ? 0 : 1);
     if (w > 0) { cV += w; cPV += w * tp; }
     wVwap[i] = { isNew: isNewW, p: cV > 0 ? cPV / cV : tp };
 
-    const dk = _scAnchorKey(b.ts, 'session');
+    const dk = _vpSessionKey(b.ts, 'session', tf);
     if (i >= prevDayStart || dk === lastDay) {
-      if (dk !== curD) {
+      const isNewD = dk !== curD;
+      if (isNewD) {
         curD = dk;
-        // Pre-scan current day bounds? NO! Strictly expand dynamically (zero look-ahead in Replay!)
-        dLo = b.l; dHi = Math.max(b.h, b.l + Math.max(b.c * 0.004, 0.01));
-        dBins = new Float64Array(80);
-        dStep = (dHi - dLo) / 80;
-        dBest = 0; dBestP = tp;
-      } else if (b.l < dLo || b.h > dHi) {
-        const nLo = Math.min(dLo, b.l), nHi = Math.max(dHi, b.h);
-        const nBins = new Float64Array(80), nStep = Math.max((nHi - nLo) / 80, 1e-6);
-        for (let k = 0; k < 80; k++) {
-          if (dBins[k] <= 0) continue;
-          const p0 = dLo + (k + 0.5) * dStep;
-          const nk = Math.max(0, Math.min(79, Math.floor((p0 - nLo) / nStep)));
-          nBins[nk] += dBins[k];
-        }
-        dLo = nLo; dHi = nHi; dBins = nBins; dStep = nStep;
-        dBest = 0;
-        for (let k = 0; k < 80; k++) if (dBins[k] > dBins[dBest]) dBest = k;
+        // Fixed tick-quantized Map per session: ZERO re-binning quantization aliasing & strict zero look-ahead!
+        const pRef = Math.max(b.c, 1e-4);
+        dTick = Math.max(pRef * 0.00025, pRef >= 10000 ? 1.0 : (pRef >= 1000 ? 0.25 : (pRef >= 100 ? 0.05 : 0.01)));
+        dMap = new Map();
+        dBestV = 0;
+        dBestP = tp;
+        dHasRealVol = false;
       }
-      if (!b.is_tape && b.v > 0 && dBins) {
-        const k0 = Math.max(0, Math.min(79, Math.floor((b.l - dLo) / dStep)));
-        const k1 = Math.max(k0, Math.min(79, Math.floor((b.h - dLo) / dStep)));
-        const per = b.v / (k1 - k0 + 1);
-        for (let k = k0; k <= k1; k++) {
-          dBins[k] += per;
-          if (dBins[k] > dBins[dBest]) dBest = k;
+      if (!b.is_tape && dMap) {
+        // If session had only zero-vol bars before a real-vol bar arrives, reset equal-weight placeholder map
+        if (bv > 0 && !dHasRealVol) {
+          dMap.clear();
+          dBestV = 0;
+          dHasRealVol = true;
         }
-        dBestP = dLo + (dBest + 0.5) * dStep;
+        const addW = dHasRealVol ? bv : 1;
+        if (addW > 0) {
+          const k0 = Math.floor(b.l / dTick);
+          const k1 = Math.max(k0, Math.floor(b.h / dTick));
+          const span = Math.min(400, k1 - k0 + 1);
+          const stride = span < (k1 - k0 + 1) ? Math.ceil((k1 - k0 + 1) / 400) : 1;
+          const cnt = Math.floor((k1 - k0) / stride) + 1;
+          const per = addW / cnt;
+          for (let k = k0; k <= k1; k += stride) {
+            const nv = (dMap.get(k) || 0) + per;
+            dMap.set(k, nv);
+            if (nv > dBestV) {
+              dBestV = nv;
+              dBestP = (k + 0.5) * dTick;
+            }
+          }
+        }
       }
-      dPoc[i] = { isNew: (i === 0 || _scAnchorKey(bars[i - 1].ts, 'session') !== dk), p: dBestP };
+      dPoc[i] = { isNew: isNewD || i === 0, p: dBestP };
     } else {
       dPoc[i] = null;
     }
@@ -5185,9 +5279,13 @@ function _computeRvol(bars, tf) {
   const todBuckets = new Map();
   let rollSum = 0;
   const rollQ = [];
+  const isCry = _isCryptoSym(SC.sym);
+  const fInfo = _getFeedInfo(SC.sym);
+  const cd = (SC.cvdData && SC.cvdData.symbol === SC.sym && SC.cvdData.tf === tf) ? SC.cvdData : null;
+  const fpMap = (cd && cd.fp) ? cd.fp : null;
   for (let i = 0; i < n; i++) {
     const b = bars[i];
-    const v = (!b.is_tape && b.v > 0) ? b.v : 0;
+    const v = b.is_tape ? 0 : (isCry ? (b.v > 0 ? b.v : 0) : (_resolveTradfiFlow(b, fpMap, fInfo).v || (b.v > 0 ? b.v : 0)));
     const dt = new Date(b.ts * 1000);
     const slot = tf === 'd1' ? 'D' : (tf === 'h1' || tf === 'h4' ? String(dt.getUTCHours()) : `${dt.getUTCHours()}:${dt.getUTCMinutes()}`);
     const st = todBuckets.get(slot);
@@ -5968,29 +6066,48 @@ function _fmtUsdCompact(n) {
 }
 
 function _resolveTradfiFlow(b, fpMap, fInfo) {
-  // Single authoritative TradFi flow resolver shared by HEAVY ABS, BIG TRADE, DELTA BT, and HUD Vol
-  // Guarantees bubble quantities ALWAYS match real CME/CBOE/NASDAQ/OANDA/ECN & CVD delta (even on Stage-1 bars!)
+  // Single authoritative TradFi flow resolver shared by HEAVY ABS, BIG TRADE, DELTA BT, Histogram, RVOL, and HUD Vol
+  // Guarantees bubble quantities ALWAYS match real CME/CBOE/NASDAQ/OANDA/ECN & CVD delta with ZERO unscaled quote-depth leaks!
   const fp = fpMap ? fpMap[String(b.ts)] : null;
   const fpMode = fp ? Number(fp[6]) : -1;
   const fpTot = (fp && fp.length >= 6) ? (Math.max(0, Number(fp[4]) || 0) + Math.max(0, Number(fp[5]) || 0)) : 0;
   const hasBarOf = (!b.is_tape && b.of_v > 0 && b.of_tbv !== undefined);
-  const useFpTicks = (fp && fpMode === 6 && fpTot > 0 && (!hasBarOf || !b.of_ticks));
-  const useFpSub = (fp && fpMode >= 5 && fpTot > 0 && !hasBarOf);
+  const isRatioOnlyFp = (fp && fpMode === 7 && fpTot > 0);
+  const useFpTicks = (fp && fpMode === 6 && fpTot > 0 && !hasBarOf);
+  const useFpSub = (fp && fpMode === 5 && fpTot > 0 && !hasBarOf);
   let v = 0, buyV = 0, sellV = 0, isReal = false, aggrKind = 'ohlc_est', ofSym = b.of_sym || fInfo.code, ofUnit = b.of_unit || fInfo.unit;
-  if (useFpTicks || useFpSub) {
+  if (hasBarOf) {
+    v = b.of_v;
+    // Never replace real bar of_v with fpTot; if ECN quote-rule fp (mode 6/7) adds higher-res buy/sell split, borrow ratio ONLY!
+    if (!b.of_ticks && (fpMode === 6 || fpMode === 7) && fpTot > 0) {
+      const bf = Math.max(0.02, Math.min(0.98, (Math.max(0, Number(fp[4]) || 0)) / fpTot));
+      buyV = v * bf;
+      sellV = Math.max(0, v - buyV);
+      aggrKind = 'quote_rule';
+    } else {
+      buyV = Math.min(v, Math.max(0, b.of_tbv));
+      sellV = Math.max(0, v - buyV);
+      aggrKind = (b.of_aggr === 'quote_rule' || Number(b.of_ticks) > 0) ? 'quote_rule' : 'ohlc_est';
+    }
+    isReal = true;
+    if ((SC.sym === 'SPX' || SC.sym === 'SPXW') && v < 100000) ofUnit = 'ticks';
+  } else if (isRatioOnlyFp) {
+    v = (!b.is_tape && b.v > 0) ? b.v : 0;
+    if (v > 0) {
+      const bf = Math.max(0.02, Math.min(0.98, (Math.max(0, Number(fp[4]) || 0)) / fpTot));
+      buyV = v * bf;
+      sellV = Math.max(0, v - buyV);
+      isReal = true;
+      aggrKind = 'quote_rule';
+      if ((SC.sym === 'SPX' || SC.sym === 'SPXW') && v < 100000) ofUnit = 'ticks';
+    }
+  } else if (useFpTicks || useFpSub) {
     v = fpTot;
     buyV = Math.max(0, Number(fp[4]) || 0);
     sellV = Math.max(0, Number(fp[5]) || 0);
     isReal = true;
     aggrKind = (fpMode === 6) ? 'quote_rule' : 'ohlc_est';
     if (useFpTicks && (SC.sym === 'SPX' || SC.sym === 'SPXW') && v < 100000) ofUnit = 'ticks';
-  } else if (hasBarOf) {
-    v = b.of_v;
-    buyV = b.of_tbv;
-    sellV = Math.max(0, b.of_v - b.of_tbv);
-    isReal = true;
-    aggrKind = (b.of_aggr === 'quote_rule' || Number(b.of_ticks) > 0) ? 'quote_rule' : 'ohlc_est';
-    if ((SC.sym === 'SPX' || SC.sym === 'SPXW') && v < 100000 && String(ofSym).startsWith('ECN:')) ofUnit = 'ticks';
   } else if (!b.is_tape && b.v > 0) {
     v = b.v;
     if ((SC.sym === 'SPX' || SC.sym === 'SPXW') && v < 100000) ofUnit = 'ticks';
@@ -6003,7 +6120,7 @@ function _computeAbsorptionBubbles(bars, tf) {
   const bEnd = bn ? bars[bn - 1].ts : 0;
   const bLast = bn ? bars[bn - 1] : null;
   const isReplayA = Boolean(SC.replay && SC.replay.active);
-  const lastSig = bLast ? `${bLast.ts}:${bLast.o}:${bLast.h}:${bLast.l}:${bLast.c}:${Math.round((bLast.v || 0) * 100)}:${Math.round((bLast.of_v || 0) * 100)}:${Math.round((bLast.tbqv || 0) * 10)}:${isReplayA ? 1 : 0}` : '';
+  const lastSig = bLast ? `${bLast.ts}:${bLast.o}:${bLast.h}:${bLast.l}:${bLast.c}:${Math.round((bLast.v || 0) * 100)}:${Math.round((bLast.tbv || 0) * 100)}:${Math.round((bLast.qv || 0) * 10)}:${Math.round((bLast.tbqv || 0) * 10)}:${Math.round((bLast.of_v || 0) * 100)}:${Math.round((bLast.of_tbv || 0) * 100)}:${bLast.is_tape ? 1 : 0}:${isReplayA ? 1 : 0}` : '';
   const cd = (SC.cvdData && SC.cvdData.symbol === SC.sym && SC.cvdData.tf === tf) ? SC.cvdData : null;
   const fpMap = (cd && cd.fp) ? cd.fp : null;
   const fpSig = cd ? `${cd.updated || ''}:${Object.keys(fpMap || {}).length}` : '';
@@ -6015,7 +6132,7 @@ function _computeAbsorptionBubbles(bars, tf) {
   const isCryA = _isCryptoSym(SC.sym);
   const fInfoA = _getFeedInfo(SC.sym);
   const nowSec = Date.now() / 1000;
-  const winStart = Math.max(20, bars.length - 450);
+  const winStart = Math.max(20, bars.length - 1800);
   for (let i = winStart; i < bars.length; i++) {
     const b = bars[i];
     if (b.is_tape) continue;
@@ -6047,8 +6164,10 @@ function _computeAbsorptionBubbles(bars, tf) {
     const avgV = sumV / cntV;
     const avgQv = cntQv >= 10 ? (sumQv / cntQv) : 0;
     const volRatio = (isCryA && b.qv > 0 && avgQv > 0) ? (b.qv / avgQv) : (ofV / avgV);
-    const elapsedFrac = isLive ? Math.max(0.20, Math.min(1.0, (nowSec - b.ts) / Math.max(SC.tfSec, 1))) : 1.0;
-    const effVolRatio = isLive ? Math.max(volRatio, (volRatio / Math.sqrt(elapsedFrac)) * 0.85) : volRatio;
+    const elapsedFrac = isLive ? Math.max(0.25, Math.min(1.0, (nowSec - b.ts) / Math.max(SC.tfSec, 1))) : 1.0;
+    // Never project below-average early ticks into a fake live Heavy Absorption orb (require raw >= 1.0x or >= 35% elapsed!)
+    const canProjLive = isLive && (volRatio >= 1.0 || elapsedFrac >= 0.35);
+    const effVolRatio = canProjLive ? Math.max(volRatio, (volRatio / Math.sqrt(elapsedFrac)) * 0.85) : volRatio;
     if (effVolRatio < 1.50 && volRatio < 2.2) continue;
 
     const lowerWick = Math.min(b.o, b.c) - b.l;
@@ -6085,9 +6204,12 @@ function _computeAbsorptionBubbles(bars, tf) {
     }
 
     // Video-matched ATAS/NinjaTrader Heavy Absorption (trapped buyers at highs = GREEN bearish; trapped sellers at lows = RED bullish)
+    // Require genuine wick rejection (eliminates zero-wick Marubozu trend candles false-firing Heavy Absorption!)
     const absEffRatio = (2 * Math.min(buyV, sellV)) / Math.max(ofV, 1e-9);
-    const topCond = effVolRatio >= 1.50 && (upperWick / rng >= 0.30 || (b.h - b.c) / rng >= 0.32 || (effVolRatio >= 1.85 && body / rng <= 0.38 && buyV >= sellV)) && (buyV >= sellV * 0.82 || (upperWick / rng >= 0.42 && absEffRatio >= 0.30));
-    const botCond = effVolRatio >= 1.50 && (lowerWick / rng >= 0.30 || (b.c - b.l) / rng >= 0.32 || (effVolRatio >= 1.85 && body / rng <= 0.38 && sellV > buyV)) && (sellV >= buyV * 0.82 || (lowerWick / rng >= 0.42 && absEffRatio >= 0.30));
+    const hasTopWick = (upperWick / rng >= 0.30) || (upperWick / rng >= 0.25 && (b.h - b.c) / rng >= 0.38);
+    const hasBotWick = (lowerWick / rng >= 0.30) || (lowerWick / rng >= 0.25 && (b.c - b.l) / rng >= 0.38);
+    const topCond = effVolRatio >= 1.50 && (hasTopWick || (effVolRatio >= 1.85 && body / rng <= 0.38 && absEffRatio >= 0.25 && buyV >= sellV)) && (buyV >= sellV * 0.82 || (upperWick / rng >= 0.42 && absEffRatio >= 0.30));
+    const botCond = effVolRatio >= 1.50 && (hasBotWick || (effVolRatio >= 1.85 && body / rng <= 0.38 && absEffRatio >= 0.25 && sellV > buyV)) && (sellV >= buyV * 0.82 || (lowerWick / rng >= 0.42 && absEffRatio >= 0.30));
     const isHeavyAbs = topCond || botCond;
     const isBigTrade = volRatio >= 2.2;
     if (!isHeavyAbs && !isBigTrade) continue;
@@ -6118,10 +6240,8 @@ function _computeAbsorptionBubbles(bars, tf) {
       if (fp && (fpMode === 1 || fpMode === 2) && fp[1] > 0) binAbsQv = fp[1];
     } else if (hasRealOfV) {
       absVol = 2 * Math.min(buyV, sellV);
-    } else if (fp && fpMode >= 1 && fp[1] > 0) {
-      absQv = qv > 0 ? Math.min(qv, fp[1]) : 0;
-      absVol = qv > 0 ? Math.min(ofV, ofV * (absQv / qv)) : Math.min(ofV, fp[1]);
-      if (isCryA) binAbsQv = fp[1];
+    } else if (!isCryA && fp && fpMode >= 1 && fpMode !== 7 && fp[1] > 0) {
+      absVol = Math.min(ofV, fp[1]);
     } else {
       absVol = 2 * Math.min(buyV, sellV);
     }
@@ -6132,7 +6252,7 @@ function _computeAbsorptionBubbles(bars, tf) {
     let anchorP, anchorSrc;
     const fpPeakP = (fp && (fpMode === 2 || fpMode === 1) && isCryA)
       ? Math.max(b.l, Math.min(b.h, (kind === 'big') ? fp[2] : fp[0]))
-      : ((fp && (fpMode === 6 || fpMode === 5 || fpMode === 0)) ? (b.l + Math.max(0, Math.min(1, (kind === 'big') ? fp[2] : fp[0])) * rng) : NaN);
+      : ((fp && (fpMode === 7 || fpMode === 6 || fpMode === 5 || fpMode === 0)) ? (b.l + Math.max(0, Math.min(1, (kind === 'big') ? fp[2] : fp[0])) * rng) : NaN);
     if (isHeavyAbs && trapped === 'buyers') {
       if (Number.isFinite(fpPeakP) && fpPeakP >= b.l + rng * 0.55) {
         anchorP = fpPeakP;
@@ -6331,16 +6451,7 @@ function _computeHvnZones(bars, tf, isReplay = false) {
   const sessMap = new Map();
   for (let m = 0; m < items.length; m++) {
     const it = items[m];
-    const ts = it.b.ts;
-    let sk;
-    if (isCry) {
-      const d = new Date(ts * 1000);
-      sk = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`;
-    } else {
-      const np = _nyParts(ts);
-      const roll = np.h >= 18 ? _nyParts(ts + 8 * 3600) : np;
-      sk = roll.dayKey || `${roll.y}-${String(roll.mo).padStart(2, '0')}-${String(roll.d).padStart(2, '0')}`;
-    }
+    const sk = _vpSessionKey(it.b.ts, 'session', tf);
     let arr = sessMap.get(sk);
     if (!arr) { arr = []; sessMap.set(sk, arr); }
     arr.push(it);
@@ -6355,8 +6466,8 @@ function _computeHvnZones(bars, tf, isReplay = false) {
       candidates.push(..._extractLocalPeaks(curSessItems, 96, 10, 'DEV', 1.15, 0.58));
     }
   }
-  // 1b) Composite HVNs across ALL loaded bars (up to 2000 bars — fills gaps when session is early!)
-  candidates.push(..._extractLocalPeaks(items, 160, 18, 'DEV', 1.18, 0.60));
+  // 1b) Composite HVNs across ALL loaded bars (labeled COMP — NOT mislabeled DEV!)
+  candidates.push(..._extractLocalPeaks(items, 160, 18, 'COMP', 1.18, 0.60));
 
   // 1c) Per-session HVNs across prior sessions inside bars (up to 10 most recent prior sessions)
   const sStart = Math.max(0, sKeys.length - 11);
@@ -6372,12 +6483,32 @@ function _computeHvnZones(bars, tf, isReplay = false) {
       list.forEach((nd) => {
         if (!nd || !(nd.p_hi > nd.p_lo) || !(nd.vol > 0)) return;
         const tUse = nd.src || tag;
-        candidates.push({
+        const baseCand = {
           pLo: Number(nd.p_lo), pHi: Number(nd.p_hi), midP: Number(nd.mid),
           originIdx: _idxForTs(Number(nd.start_ts)),
           vol: Number(nd.vol), buyV: Number(nd.buy_v || 0), sellV: Number(nd.sell_v || 0),
           src: tUse,
-        });
+        };
+        if (nd.pre_scored) {
+          const srcs = Array.isArray(nd.sources) && nd.sources.length ? nd.sources : [tUse];
+          candidates.push({
+            ...baseCand,
+            src: srcs[0], extraSources: srcs.slice(1),
+            preScored: true,
+            isHist4Y: false,
+            histTests: Number(nd.tests || 0),
+            histReversals: Number(nd.reversals || 0),
+            histRevPct: (nd.rev_pct !== null && nd.rev_pct !== undefined) ? Number(nd.rev_pct) : null,
+            histAbsEffPct: Number(nd.abs_eff_pct || 0),
+            histUntested: Boolean(nd.untested),
+            histDispPct: Number(nd.disp_pct || 0),
+            histPass34: Boolean(nd.pass34),
+            histMitigated: Boolean(nd.mitigated),
+            mitigateTs: Number(nd.mitigate_ts || 0),
+          });
+        } else {
+          candidates.push(baseCand);
+        }
       });
     };
     if (vpSrv.pw) addSrvHvns(vpSrv.pw.hvns, 'PW');
@@ -6394,6 +6525,7 @@ function _computeHvnZones(bars, tf, isReplay = false) {
           vol: Number(nd.vol), buyV: Number(nd.buy_v || 0), sellV: Number(nd.sell_v || 0),
           src: srcs[0], extraSources: srcs.slice(1),
           preScored: true,
+          isHist4Y: true,
           histTests: Number(nd.tests || 0),
           histReversals: Number(nd.reversals || 0),
           histRevPct: (nd.rev_pct !== null && nd.rev_pct !== undefined) ? Number(nd.rev_pct) : null,
@@ -6410,7 +6542,7 @@ function _computeHvnZones(bars, tf, isReplay = false) {
   }
 
   // Score every candidate against post-origin price action + video-matched mitigation freeze!
-  // Pre-scored 2023–present multi-year daily HVNs keep their real 4Y daily reversal rates (NOT overwritten by 5d M5 bars!)
+  // Pre-scored server HVNs (PW/PD/OVN/prev_hvns on 30d 5m & 2023–present on 4Y daily) stay 100% timeframe-independent!
   const maxJ = bars.length - 1;
   const scored = candidates.map((c) => {
     const buyPct = Math.round((c.buyV / Math.max(c.vol, 1e-9)) * 100);
@@ -6420,13 +6552,15 @@ function _computeHvnZones(bars, tf, isReplay = false) {
     const domSide = isAbove ? 'bear' : 'bull';
     const srcInit = c.extraSources && c.extraSources.length ? [c.src, ...c.extraSources] : [c.src];
     if (c.preScored) {
+      const is4y = Boolean(c.isHist4Y);
+      const mitEnd = (!is4y && c.histMitigated && c.mitigateTs > 0) ? Math.max(c.originIdx + 1, _idxForTs(c.mitigateTs)) : maxJ;
       return {
-        ...c, originIdx: 0, mitigated: false, endIdx: maxJ,
+        ...c, originIdx: is4y ? 0 : c.originIdx, mitigated: is4y ? false : Boolean(c.histMitigated), endIdx: mitEnd,
         buyPct, domPct,
         absEffPct: c.histAbsEffPct,
         tests: c.histTests, reversals: c.histReversals, revPct: c.histRevPct,
         untested: c.histUntested, dispPct: c.histDispPct, pass34: c.histPass34, pct: c.histDispPct,
-        role, domSide, sources: srcInit, isHist4Y: true,
+        role, domSide, sources: srcInit, isHist4Y: is4y,
       };
     }
     let tests = 0, reversals = 0, lastTouch = -99;
@@ -6436,8 +6570,11 @@ function _computeHvnZones(bars, tf, isReplay = false) {
       const bj = bars[j];
       if (bj.is_tape) continue;
       const touches = (bj.l <= c.pHi && bj.h >= c.pLo);
-      if (!exitedCluster && !touches && j >= oIdx + 2) exitedCluster = true;
-      if (!mitigated && exitedCluster && touches) {
+      if (!exitedCluster) {
+        if (!touches && j >= oIdx + 2) exitedCluster = true;
+        continue;
+      }
+      if (!mitigated && touches) {
         mitigated = true;
         mitigateIdx = j;
       }
@@ -6452,10 +6589,19 @@ function _computeHvnZones(bars, tf, isReplay = false) {
           const bf = bars[f];
           if (fromAbove) {
             if (bf.c < c.pLo - 0.15 * atr) { held = false; break; }
-            if (bf.h >= c.pHi + 0.45 * atr || (f > j && bf.c >= c.midP + 0.25 * atr)) rejected = true;
+            if (f === j) {
+              // Touch candle must CLOSE back above zone (downward entry bar high is NOT a bounce!)
+              if (bf.c >= c.pHi + 0.25 * atr) rejected = true;
+            } else if (bf.h >= c.pHi + 0.45 * atr || bf.c >= c.midP + 0.25 * atr) {
+              rejected = true;
+            }
           } else {
             if (bf.c > c.pHi + 0.15 * atr) { held = false; break; }
-            if (bf.l <= c.pLo - 0.45 * atr || (f > j && bf.c <= c.midP - 0.25 * atr)) rejected = true;
+            if (f === j) {
+              if (bf.c <= c.pLo - 0.25 * atr) rejected = true;
+            } else if (bf.l <= c.pLo - 0.45 * atr || bf.c <= c.midP - 0.25 * atr) {
+              rejected = true;
+            }
           }
         }
         if (held && rejected) reversals++;
@@ -6466,7 +6612,8 @@ function _computeHvnZones(bars, tf, isReplay = false) {
     const revPct = tests > 0 ? Math.round((reversals / tests) * 100) : null;
     const untested = tests === 0;
     const dispPct = untested ? absEffPct : revPct;
-    const pass34 = dispPct > 34;
+    // Strictly require >=1 real test AND >34% reversal rate (zero untested 0-test nodes hijacking >34% or primary!)
+    const pass34 = (tests >= 1 && revPct !== null && revPct > 34);
     const pct = dispPct;
     return {
       ...c, originIdx: oIdx, mitigated, endIdx, buyPct, domPct, absEffPct, tests, reversals, revPct, untested, dispPct, pass34, pct, role, domSide,
@@ -6474,8 +6621,8 @@ function _computeHvnZones(bars, tf, isReplay = false) {
     };
   });
 
-  // Merge overlapping bands: prefer passing >34% reversal nodes, keep highest rate / volume and union source tags!
-  scored.sort((a, b2) => (Number(b2.pass34) - Number(a.pass34)) || (b2.dispPct - a.dispPct) || (b2.vol - a.vol));
+  // Merge overlapping bands: tested >34% nodes ALWAYS outrank untested nodes!
+  scored.sort((a, b2) => (Number(b2.pass34) - Number(a.pass34)) || (Number(!b2.untested) - Number(!a.untested)) || (b2.dispPct - a.dispPct) || (b2.vol - a.vol));
   const merged = [];
   for (const cand of scored) {
     const hit = merged.find((z) => Math.abs(z.midP - cand.midP) < minSep);
@@ -6491,19 +6638,20 @@ function _computeHvnZones(bars, tf, isReplay = false) {
     }
   }
 
-  const coreSet = new Set(['PW', 'PD', 'OVN', 'DEV', 'Y27', 'Y26', 'Y25', 'Y24', 'Y23', '23-27']);
+  const coreSet = new Set(['PW', 'PD', 'OVN', 'DEV', 'COMP', 'Y27', 'Y26', 'Y25', 'Y24', 'Y23', '23-27']);
   const srcRank = (s) => {
     if (s === 'PW') return 0;
     if (s === 'PD') return 1;
     if (s === 'OVN') return 2;
     if (s === 'DEV') return 3;
-    if (s === 'Y27') return 4;
-    if (s === 'Y26') return 5;
-    if (s === 'Y25') return 6;
-    if (s === 'Y24') return 7;
-    if (s === 'Y23') return 8;
-    if (/^\d{2}-\d{2}$/.test(s)) return 9;
-    return 10;
+    if (s === 'COMP') return 4;
+    if (s === 'Y27') return 5;
+    if (s === 'Y26') return 6;
+    if (s === 'Y25') return 7;
+    if (s === 'Y24') return 8;
+    if (s === 'Y23') return 9;
+    if (/^\d{2}-\d{2}$/.test(s)) return 10;
+    return 11;
   };
   const rankBand = (a, b2) => {
     const aCore = a.sources.some((s) => coreSet.has(s)) ? 1 : 0;
@@ -7154,6 +7302,7 @@ function _scSanitizeBar(nb, tfSec, tfL) {
   if (!isTape && nb.of_sym) out.of_sym = String(nb.of_sym);
   if (!isTape && nb.of_unit) out.of_unit = String(nb.of_unit);
   if (!isTape && Number(nb.of_ticks) > 0) out.of_ticks = Math.round(Number(nb.of_ticks));
+  if (!isTape && nb.of_aggr) out.of_aggr = String(nb.of_aggr);
   return out;
 }
 
@@ -7169,9 +7318,15 @@ function _scEnsureBarRollover(nowSec) {
     const px = SC.realSpot > 0 ? SC.realSpot : last.c;
     const newTs = Math.floor(nowSec / tfSec) * tfSec;
     if (newTs <= last.ts) return false;
+    const prevSess = _vpSessionKey(last.ts, 'session', SC.tf);
+    const nextSess = _vpSessionKey(newTs, 'session', SC.tf);
     SC.bars.push({ ts: newTs, o: px, h: px, l: px, c: px, v: 0, is_tape: true });
     if (SC.bars.length > 7000) SC.bars.shift();
     SC.barsVer++;
+    // Proactively refresh PW/PD/pON Volume Profile when live session rolls over!
+    if (nextSess !== prevSess && SC.sym && (SC.showVpLevels || SC.showIbLvn || SC.showHvn || SC.showStruct)) {
+      _fetchVpRefs(SC.sym);
+    }
     return true;
   }
   return false;
@@ -7227,21 +7382,25 @@ function _scMergeBars(incoming, feedId = '') {
         changed = true;
       }
     } else {
-      // Forming bar: trust exchange open & volume; preserve intra-bar live wicks & tip!
+      // Forming bar: ALWAYS trust authoritative exchange volume/delta (no ratcheting!); keep local of_* bundle atomically ONLY if incoming bar lacks enrichment!
       const tipOk = liveTip > 0 && Math.abs(liveTip - nb.c) / nb.c < 0.004;
       const nh = tipOk ? Math.max(nb.h, cur.h, liveTip) : nb.h;
       const nl = tipOk ? Math.min(nb.l, cur.l, liveTip) : nb.l;
       const nc = tipOk ? liveTip : nb.c;
-      const keepLocalQv = (cur.qv > 0 && nb.qv !== undefined && nb.qv < cur.qv && nb.ts === lastCurTs);
-      const effQv = keepLocalQv ? cur.qv : nb.qv;
-      const effTbqv = keepLocalQv ? cur.tbqv : nb.tbqv;
-      const effTr = keepLocalQv ? cur.tr : nb.tr;
-      const keepLocalOf = keepLocalQv || (cur.of_v > 0 && nb.of_v !== undefined && nb.of_v < cur.of_v && nb.ts === lastCurTs && !_isCryptoSym(SC.sym));
+      const keepLocalOf = (cur.of_v > 0 && nb.of_v === undefined && nb.ts === lastCurTs && !_isCryptoSym(SC.sym));
       const effOfV = keepLocalOf ? cur.of_v : nb.of_v;
       const effOfTbv = keepLocalOf ? cur.of_tbv : nb.of_tbv;
-      const effV = (keepLocalQv && cur.tbv !== undefined && nb.v < cur.v) ? cur.v : nb.v;
-      const effTbv = (keepLocalQv && cur.tbv !== undefined && nb.v < cur.v) ? cur.tbv : nb.tbv;
-      if (cur.o !== nb.o || nh !== cur.h || nl !== cur.l || nc !== cur.c || effV !== cur.v || effTbv !== cur.tbv || effQv !== cur.qv || effTbqv !== cur.tbqv || effTr !== cur.tr || effOfV !== cur.of_v || effOfTbv !== cur.of_tbv || nb.of_vwap !== cur.of_vwap || nb.of_sym !== cur.of_sym || nb.of_unit !== cur.of_unit || nb.of_ticks !== cur.of_ticks || nb.of_aggr !== cur.of_aggr || Boolean(cur.is_tape) !== Boolean(nb.is_tape)) {
+      const effOfVw = keepLocalOf ? cur.of_vwap : nb.of_vwap;
+      const effOfSym = keepLocalOf ? cur.of_sym : nb.of_sym;
+      const effOfUnit = keepLocalOf ? cur.of_unit : nb.of_unit;
+      const effOfTicks = keepLocalOf ? cur.of_ticks : nb.of_ticks;
+      const effOfAggr = keepLocalOf ? cur.of_aggr : nb.of_aggr;
+      const effV = nb.v;
+      const effTbv = nb.tbv;
+      const effQv = nb.qv;
+      const effTbqv = nb.tbqv;
+      const effTr = nb.tr;
+      if (cur.o !== nb.o || nh !== cur.h || nl !== cur.l || nc !== cur.c || effV !== cur.v || effTbv !== cur.tbv || effQv !== cur.qv || effTbqv !== cur.tbqv || effTr !== cur.tr || effOfV !== cur.of_v || effOfTbv !== cur.of_tbv || effOfVw !== cur.of_vwap || effOfSym !== cur.of_sym || effOfUnit !== cur.of_unit || effOfTicks !== cur.of_ticks || effOfAggr !== cur.of_aggr || Boolean(cur.is_tape) !== Boolean(nb.is_tape)) {
         cur.o = nb.o; cur.h = nh; cur.l = nl; cur.c = nc; cur.v = effV;
         if (effTbv !== undefined) cur.tbv = effTbv; else delete cur.tbv;
         if (effQv !== undefined) cur.qv = effQv; else delete cur.qv;
@@ -7249,11 +7408,11 @@ function _scMergeBars(incoming, feedId = '') {
         if (effTr !== undefined) cur.tr = effTr; else delete cur.tr;
         if (effOfV !== undefined) cur.of_v = effOfV; else delete cur.of_v;
         if (effOfTbv !== undefined) cur.of_tbv = effOfTbv; else delete cur.of_tbv;
-        if (nb.of_vwap !== undefined) cur.of_vwap = nb.of_vwap; else delete cur.of_vwap;
-        if (nb.of_sym) cur.of_sym = nb.of_sym; else delete cur.of_sym;
-        if (nb.of_unit) cur.of_unit = nb.of_unit; else delete cur.of_unit;
-        if (nb.of_ticks) cur.of_ticks = nb.of_ticks; else delete cur.of_ticks;
-        if (nb.of_aggr) cur.of_aggr = nb.of_aggr; else delete cur.of_aggr;
+        if (effOfVw !== undefined) cur.of_vwap = effOfVw; else delete cur.of_vwap;
+        if (effOfSym) cur.of_sym = effOfSym; else delete cur.of_sym;
+        if (effOfUnit) cur.of_unit = effOfUnit; else delete cur.of_unit;
+        if (effOfTicks) cur.of_ticks = effOfTicks; else delete cur.of_ticks;
+        if (effOfAggr) cur.of_aggr = effOfAggr; else delete cur.of_aggr;
         if (nb.is_tape) cur.is_tape = true; else delete cur.is_tape;
         changed = true;
       }
@@ -7425,25 +7584,32 @@ function _startDirectCryptoWs(sym, tf) {
     } else if (sn.includes('@kline_')) {
       const k = d.k;
       if (k && Number(k.c) > 0 && SC.bars.length) {
+        const kv = Math.max(0, Number(k.v) || 0);
+        const ktbv = Math.max(0, Math.min(kv, Number(k.V) || 0));
+        const kqv = Math.max(0, Number(k.q) || 0);
+        const ktbqv = Math.max(0, Math.min(kqv, Number(k.Q) || 0));
         const bNew = {
           ts: Number(k.t) / 1000,
           o: Number(k.o), h: Number(k.h), l: Number(k.l), c: Number(k.c),
-          v: Number(k.v || 0), tbv: Number(k.V || 0), qv: Number(k.q || 0),
-          tbqv: Number(k.Q || 0), tr: Number(k.n || 0),
+          v: kv, tbv: ktbv, qv: kqv,
+          tbqv: ktbqv, tr: Math.max(0, Math.round(Number(k.n) || 0)),
         };
         const lastB = SC.bars[SC.bars.length - 1];
         if (bNew.ts === lastB.ts) {
-          // Preserve fresher @aggTrade close & intra-bar wicks instead of snapping back to 1-2s kline!
+          // Preserve fresher @aggTrade close & intra-bar wicks; ALWAYS clear rollover is_tape & bump dataVer!
           const keepAgg = _directCryLastAggTs > 0 && lastB.c > 0 && Math.abs(lastB.c - bNew.c) / bNew.c < 0.005;
           lastB.o = bNew.o;
           lastB.h = Math.max(bNew.h, keepAgg ? lastB.h : bNew.h);
           lastB.l = Math.min(bNew.l, keepAgg ? lastB.l : bNew.l);
           if (!keepAgg) lastB.c = bNew.c;
           lastB.v = bNew.v; lastB.tbv = bNew.tbv; lastB.qv = bNew.qv; lastB.tbqv = bNew.tbqv; lastB.tr = bNew.tr;
+          if (lastB.is_tape) delete lastB.is_tape;
+          SC.dataVer = (SC.dataVer || 0) + 1;
         } else if (bNew.ts > lastB.ts) {
           SC.bars.push(bNew);
           if (SC.bars.length > 7000) SC.bars.shift();
           SC.barsVer++;
+          SC.dataVer = (SC.dataVer || 0) + 1;
         }
         SC.dirty = true;
       }
@@ -8210,6 +8376,11 @@ function _wireSuperChart() {
       SC.preset = 'custom';
       _syncToolbarFromSC();
       _saveScView();
+      if (SC[key] && ['showVpLevels', 'showIbLvn', 'showHvn', 'showStruct'].includes(key) && SC.sym) {
+        if (!SC.vpRefsData || SC.vpRefsData.symbol !== SC.sym || Date.now() - (SC._vpRefsLastFetch || 0) > 60000) {
+          _fetchVpRefs(SC.sym);
+        }
+      }
       scheduleSuperChart();
     });
   };
@@ -8235,6 +8406,9 @@ function _wireSuperChart() {
       SC.preset = 'custom';
       _syncToolbarFromSC();
       _saveScView();
+      if (SC.showHvn && SC.sym && (!SC.vpRefsData || SC.vpRefsData.symbol !== SC.sym || Date.now() - (SC._vpRefsLastFetch || 0) > 60000)) {
+        _fetchVpRefs(SC.sym);
+      }
       scheduleSuperChart();
     });
   };
@@ -8675,10 +8849,19 @@ function renderSuperChart(d) {
   const endIdx = Math.min(bars.length - 1, Math.ceil(rightIdx));
   const xOfIdx = (i) => padL + (i - firstF + 0.5) * barW;
 
-  // Volume max for visible bars + one-shot initial Y fit (auto-crop permanently OFF once locked!)
+  // Volume max for visible bars (using authoritative TradFi flow volume so Histogram == HUD == Trade Bubbles!)
+  const _isCryHist = _isCryptoSym(SC.sym);
+  const _fInfoHist = _getFeedInfo(SC.sym);
+  const _fpMapHist = (!_isCryHist && SC.cvdData && SC.cvdData.symbol === SC.sym && SC.cvdData.tf === SC.tf && SC.cvdData.fp) ? SC.cvdData.fp : null;
+  const _histVol = (b) => {
+    if (b.is_tape) return 0;
+    if (_isCryHist) return b.v > 0 ? b.v : 0;
+    return _resolveTradfiFlow(b, _fpMapHist, _fInfoHist).v || (b.v > 0 ? b.v : 0);
+  };
   let maxVol = 1;
   for (let i = startIdx; i <= endIdx; i++) {
-    if (bars[i].v > maxVol) maxVol = bars[i].v;
+    const hv = _histVol(bars[i]);
+    if (hv > maxVol) maxVol = hv;
   }
   const hasState = d && d.symbol === SC.sym;
   if (!SC.yInit || !Number.isFinite(SC.yLo) || !Number.isFinite(SC.yHi) || SC.yHi <= SC.yLo) {
@@ -8734,9 +8917,9 @@ function renderSuperChart(d) {
   ctx.rect(padL, padT, pw, ph);
   ctx.clip();
 
-  // Precompute Entry Confirmation Indicators with per-dataVer memoization (60fps smooth + instant Stage-2 enrichment upgrade!)
+  // Precompute Entry Confirmation Indicators with live-tip memoization (60fps smooth + real-time forming-bar dPOC/W-VWAP/IB60!)
   const _lbInd = bars[bars.length - 1];
-  const _indKey = `${SC.sym}|${SC.tf}|${SC.dataVer}|${bars.length}|${_lbInd.ts}`;
+  const _indKey = `${SC.sym}|${SC.tf}|${SC.dataVer}|${bars.length}|${_lbInd.ts}|${_lbInd.h}:${_lbInd.l}:${_lbInd.c}:${Math.round((_lbInd.v || 0) * 100)}:${Math.round((_lbInd.of_v || 0) * 100)}`;
   if (_SC_IND_CACHE.key !== _indKey) {
     _SC_IND_CACHE.key = _indKey;
     _SC_IND_CACHE.atr14 = _computeAtr14(bars);
@@ -8748,7 +8931,7 @@ function renderSuperChart(d) {
   }
   const _atr14 = _SC_IND_CACHE.atr14;
   // Merge multi-week 5m server Volume Profile refs (guarantees PW/PD/pON on M1/M3/M5/D1!) in live mode; keep strict local in Bar Replay
-  const _vpLocal = (SC.showVpLevels || SC.showIbLvn) ? _computeVpRefProfiles(bars, SC.tf) : { pd: null, pw: null, pon: null };
+  const _vpLocal = (SC.showVpLevels || SC.showIbLvn) ? _computeVpRefProfiles(bars, SC.tf, isReplay) : { pd: null, pw: null, pon: null };
   const _vpSrv = (!isReplay && SC.vpRefsData && SC.vpRefsData.symbol === SC.sym) ? SC.vpRefsData : null;
   const _vpRefs = {
     pw: (_vpSrv && _vpSrv.pw) ? _vpSrv.pw : _vpLocal.pw,
@@ -8901,7 +9084,8 @@ function renderSuperChart(d) {
     const lvnSrc = _vpRefs.pd || _vpRefs.pon;
     if (lvnSrc && Array.isArray(lvnSrc.lvns)) {
       const lIdx = lvnSrc.start_ts != null ? _idxForRefTs(lvnSrc.start_ts, lvnSrc.firstIdx) : (lvnSrc.firstIdx || 0);
-      const lx0 = Math.max(padL, xOfIdx(lIdx));
+      const rawLx0 = (lvnSrc.start_ts != null && bars.length && lvnSrc.start_ts <= bars[0].ts) ? padL : xOfIdx(lIdx);
+      const lx0 = Math.max(padL, rawLx0);
       lvnSrc.lvns.forEach((lp) => {
         if (lp < viewLo || lp > viewHi) return;
         const ly = yOfP(lp);
@@ -8909,9 +9093,8 @@ function renderSuperChart(d) {
         ctx.strokeStyle = _ct.isDark ? 'rgba(244, 114, 182, 0.78)' : 'rgba(219, 39, 119, 0.72)'; ctx.lineWidth = 0.9; ctx.setLineDash([2, 4]);
         ctx.beginPath(); ctx.moveTo(lx0, ly); ctx.lineTo(padL + pw, ly); ctx.stroke();
         ctx.setLineDash([]);
-        ctx.font = '700 7.5px JetBrains Mono, monospace'; ctx.fillStyle = _scBoostCol('#be185d', _ct.isDark); ctx.textAlign = 'left';
-        ctx.fillText(`LVN ${fmtP(lp)}`, lx0 + 4, ly - 2);
         ctx.restore();
+        _vpRefLinesPending.push({ p: lp, lbl: `LVN ${fmtP(lp)}`, tag: 'LVN', col: _scBoostCol('#be185d', _ct.isDark), major: false, prio: 5, kind: 'lvn' });
       });
     }
   }
@@ -8922,12 +9105,16 @@ function renderSuperChart(d) {
   let _hvnNearRes = null, _hvnNearSup = null, _hvnResCnt = 0, _hvnSupCnt = 0;
   if (SC.showHvn && (SC.showHvnRes || SC.showHvnSup)) {
     const _hvnZones = _computeHvnZones(bars, SC.tf, isReplay);
-    const _hvnRefC = bars.length ? bars[bars.length - 1].c : 0;
+    const _hvnRefC = (!isReplay && effDispSpot > 0) ? effDispSpot : (bars.length ? bars[bars.length - 1].c : 0);
     const _liveEdgeX = Math.min(padL + pw - 2, xOfIdx(bars.length - 1));
     _hvnZones.forEach((z) => {
-      if (z.role === 'RES' && !SC.showHvnRes) return;
-      if (z.role === 'SUP' && !SC.showHvnSup) return;
-      if (z.role === 'RES') {
+      // Dynamically classify Resistance/Support against exact live spot so crossing an HVN mid flips immediately!
+      const liveRole = z.midP > _hvnRefC ? 'RES' : 'SUP';
+      z.role = liveRole;
+      z.domSide = liveRole === 'RES' ? 'bear' : 'bull';
+      if (liveRole === 'RES' && !SC.showHvnRes) return;
+      if (liveRole === 'SUP' && !SC.showHvnSup) return;
+      if (liveRole === 'RES') {
         _hvnResCnt++;
         if (!_hvnNearRes || Math.abs(z.midP - _hvnRefC) < Math.abs(_hvnNearRes.midP - _hvnRefC)) _hvnNearRes = z;
       } else {
@@ -9107,9 +9294,10 @@ function renderSuperChart(d) {
   const volDnCol = _cc.syncVolLine ? _hexToRgba(_cc.dnBody, 0.30) : 'rgba(126, 34, 206, 0.30)';
   for (let i = startIdx; i <= endIdx; i++) {
     const b = bars[i];
-    if (b.is_tape || b.v <= 0) continue;
+    const hv = _histVol(b);
+    if (b.is_tape || hv <= 0) continue;
     const x = xOfIdx(i);
-    const vh = Math.max(1, (b.v / maxVol) * volH);
+    const vh = Math.max(1, (hv / maxVol) * volH);
     ctx.fillStyle = b.c >= b.o ? volUpCol : volDnCol;
     const bw = Math.max(1.2, barW * 0.66);
     ctx.fillRect(x - bw / 2, padT + ph - vh, bw, vh);
@@ -9920,8 +10108,8 @@ function renderSuperChart(d) {
         ctx.fillText(bLbl, ax, ay);
         ctx.textBaseline = 'alphabetic';
         ctx.restore();
-        // Push Heavy Abs hitboxes AFTER DELTA BT loop so dedupeBT NEVER removes any DELTA BT bubble!
-        _pendingAbsHits.push({ x: ax, y: ay, r: r + 2, a });
+        // Push Heavy Abs hitboxes directly into SC._drawnBubbles so dedupeBT genuinely hides overlapping Delta BT & hover z-order matches draw order!
+        SC._drawnBubbles.push({ x: ax, y: ay, r: r + 2, a });
       } else if (showBigRing) {
         const r = Math.max(6.2, Math.min(8.6, 4.8 + Math.sqrt(a.volRatio) * 1.3));
         const isBull = a.side === 'bull';
@@ -9992,9 +10180,10 @@ function renderSuperChart(d) {
     }
   }
 
-  // Ensure extended PW/PD/pON VP labels still render when GEX & STRUCT are turned off!
-  if (_vpRefLinesPending.length && !(SC.showGexProf || SC.showFlow || SC.showMtf || SC.showExtraG)) {
+  // Always drain remaining extended PW/PD/pON/IB60/LVN labels (even when hasState === false or GEX layers are OFF!)
+  if (_vpRefLinesPending.length) {
     _vpRefLinesPending.forEach((vl) => _gexLabels.push(vl));
+    _vpRefLinesPending.length = 0;
   }
 
   // Draw SVP & GEX labels ABOVE candlesticks with shared collision registry (theme-aware pills)
@@ -10054,10 +10243,16 @@ function renderSuperChart(d) {
       // Anchor right-aligned at the band's actual right edge (frozen at mitigating bar OR live candle edge!)
       const px0 = Math.max(padL + 2, Math.min(padL + pw - tw - 2, hp.x1 - tw - 2));
       let py = Math.max(padT + 7, Math.min(padT + ph - 7, hp.y));
-      for (let g = 0; g < 28; g++) {
-        const hit = placedPills.some((p2) => Math.abs(p2.y - py) < 10.5 && !(px0 + tw < p2.x0 - 2 || px0 > p2.x1 + 2));
-        if (!hit) break;
-        py = py + 10.5 <= padT + ph - 7 ? py + 10.5 : Math.max(padT + 7, py - 10.5);
+      const _hitsPill = (yTest) => placedPills.some((p2) => Math.abs(p2.y - yTest) < 10.5 && !(px0 + tw < p2.x0 - 2 || px0 > p2.x1 + 2));
+      if (_hitsPill(py)) {
+        let foundY = py;
+        for (let step = 1; step <= 28; step++) {
+          const yDn = py + step * 10.5;
+          const yUp = py - step * 10.5;
+          if (yDn <= padT + ph - 7 && !_hitsPill(yDn)) { foundY = yDn; break; }
+          if (yUp >= padT + 7 && !_hitsPill(yUp)) { foundY = yUp; break; }
+        }
+        py = foundY;
       }
       placedPills.push({ x0: px0, x1: px0 + tw, y: py });
       ctx.fillStyle = hp.isPri ? _ct.hvnPriBg : _ct.hvnSecBg;
@@ -10099,9 +10294,9 @@ function renderSuperChart(d) {
       const hasRealTbv = (_isCryNow && b.tbv !== undefined && b.v > 0 && !b.is_tape);
       const tfFlowD = _isCryNow ? null : _resolveTradfiFlow(b, _fpMapCvd, _fInfoNow);
       const hasRealOfV = (!_isCryNow && tfFlowD.isReal);
-      const aggrKindD = _isCryNow ? ((hasRealQv || hasRealTbv) ? 'real_exec' : 'ohlc_est') : tfFlowD.aggrKind;
+      let aggrKindD = _isCryNow ? ((hasRealQv || hasRealTbv) ? 'real_exec' : 'ohlc_est') : tfFlowD.aggrKind;
       const ofSymB = _isCryNow ? _fInfoNow.code : tfFlowD.ofSym;
-      const ofUnitB = _isCryNow ? _fInfoNow.unit : tfFlowD.ofUnit;
+      let ofUnitB = _isCryNow ? _fInfoNow.unit : tfFlowD.ofUnit;
       let buyV = 0, sellV = 0, delta = 0, buyQv = 0, sellQv = 0, deltaQv = 0, isRealD = false;
       if (hasRealQv) {
         const realV = b.v;
@@ -10125,19 +10320,24 @@ function renderSuperChart(d) {
         delta = buyV - sellV;
         isRealD = true;
       } else {
-        const volBase = (!b.is_tape && b.v > 0) ? b.v : (isLive && SC._liveTick ? (SC._liveTick.up + SC._liveTick.dn) : 0);
-        // Institutional OHLC tick-path decomposition (never skip a visible candle!)
+        const hasOwnVol = (!b.is_tape && b.v > 0);
+        const liveTkMatch = (isLive && SC._liveTick && SC._liveTick.ts === b.ts);
+        const liveTkTot = liveTkMatch ? (SC._liveTick.up + SC._liveTick.dn) : 0;
+        const volBase = hasOwnVol ? b.v : liveTkTot;
+        if (!hasOwnVol && liveTkTot > 0) {
+          ofUnitB = 'quote ticks';
+          aggrKindD = 'live_tick';
+        }
+        // Institutional OHLC tick-path decomposition (never blend fake browser ticks into real bar volume!)
         let buyFrac = 0.50;
-        if (hVal - lVal > 1e-9) {
+        if (!hasOwnVol && liveTkTot > 0) {
+          buyFrac = SC._liveTick.up / liveTkTot;
+        } else if (hVal - lVal > 1e-9) {
           const up = cVal >= b.o ? (hVal - lVal) : ((hVal - b.o) + (cVal - lVal));
           const dn = cVal >= b.o ? ((b.o - lVal) + (hVal - cVal)) : (hVal - lVal);
           buyFrac = Math.max(0.04, Math.min(0.96, up / Math.max(up + dn, 1e-9)));
         } else if (i > 0 && bars[i - 1].c > 0 && cVal !== bars[i - 1].c) {
           buyFrac = cVal > bars[i - 1].c ? 0.72 : 0.28;
-        }
-        if (isLive && SC._liveTick && SC._liveTick.ts === b.ts && (SC._liveTick.up + SC._liveTick.dn) >= 2) {
-          const tTot = SC._liveTick.up + SC._liveTick.dn;
-          buyFrac = buyFrac * 0.65 + (SC._liveTick.up / tTot) * 0.35;
         }
         buyV = volBase * buyFrac;
         sellV = Math.max(0, volBase - buyV);
@@ -10151,7 +10351,7 @@ function renderSuperChart(d) {
         anchorY = Math.max(lVal, Math.min(hVal, _fpD[0]));
         realAbsQv = _fpD[1] || 0;
         anchorSrc = _fpM === 2 ? 'Binance aggTrades bin' : 'Binance 1s/1m real VWAP';
-      } else if (!_isCryNow && _fpD && _fpM === 6) {
+      } else if (!_isCryNow && _fpD && (_fpM === 6 || _fpM === 7)) {
         anchorY = lVal + Math.max(0, Math.min(1, _fpD[0])) * rng;
         anchorSrc = `${ofSymB} Real ECN Tick Peak${b.of_ticks ? ` (${b.of_ticks} ticks)` : ''}`;
       } else if (!_isCryNow && _fpD && _fpM === 5) {
@@ -10182,10 +10382,14 @@ function renderSuperChart(d) {
       const mags = deltaItems.map((x) => Math.abs(x.hasRealQv ? x.deltaQv : x.delta)).sort((a, b2) => a - b2);
       const p90 = Math.max(mags[Math.floor(mags.length * 0.90)] || 1, 1e-6);
       deltaItems.forEach((it) => {
+        const totFlow = it.hasRealQv ? (it.buyQv + it.sellQv) : (it.buyV + it.sellV);
+        // Never draw fake blue "0.00" buyer bubbles on zero-volume historical bars!
+        if (!it.isLive && !(totFlow > 0)) return;
         const cx = xOfIdx(it.i);
         const cy = yOfP(it.anchorY);
         if (cy < padT || cy > padT + ph) return;
-        const magVal = Math.abs(it.hasRealQv ? it.deltaQv : it.delta);
+        const effDelta = it.hasRealQv ? it.deltaQv : it.delta;
+        const magVal = Math.abs(effDelta);
         const norm = Math.min(1.6, magVal / p90);
         const r = it.isLive
           ? Math.max(6.0, Math.min(9.5, 4.8 + Math.sqrt(norm) * 2.2))
@@ -10198,34 +10402,35 @@ function renderSuperChart(d) {
             return;
           }
         }
-        const isBuy = (it.hasRealQv ? it.deltaQv : it.delta) >= 0;
+        const isZeroLive = it.isLive && !(totFlow > 0);
+        const isBuy = effDelta >= 0;
         ctx.save();
         if (it.isLive) {
           // Compact live pulse halo around the moving candle's Delta bubble
           ctx.beginPath();
           ctx.arc(cx, cy, r + 2.2, 0, Math.PI * 2);
-          ctx.fillStyle = isBuy ? 'rgba(37, 99, 235, 0.22)' : 'rgba(185, 28, 28, 0.22)';
+          ctx.fillStyle = isZeroLive ? 'rgba(100, 116, 139, 0.22)' : (isBuy ? 'rgba(37, 99, 235, 0.22)' : 'rgba(185, 28, 28, 0.22)');
           ctx.fill();
         }
         ctx.beginPath();
         ctx.arc(cx, cy, r, 0, Math.PI * 2);
-        ctx.fillStyle = isBuy ? 'rgba(37, 99, 235, 0.78)' : 'rgba(24, 24, 34, 0.78)';
+        ctx.fillStyle = isZeroLive ? 'rgba(71, 85, 105, 0.72)' : (isBuy ? 'rgba(37, 99, 235, 0.78)' : 'rgba(24, 24, 34, 0.78)');
         ctx.fill();
         ctx.lineWidth = it.isLive ? 1.2 : 0.85;
-        ctx.strokeStyle = isBuy ? '#1e3a8a' : '#dc2626';
+        ctx.strokeStyle = isZeroLive ? '#475569' : (isBuy ? '#1e3a8a' : '#dc2626');
         ctx.stroke();
         if (barW >= 3.0 || it.isLive) {
-          const sgnTxt = it.hasRealQv
+          const sgnTxt = isZeroLive ? '0' : (it.hasRealQv
             ? ((isBuy ? '' : '-') + _fmtUsdCompact(Math.abs(it.deltaQv)))
-            : ((isBuy ? '' : '-') + _fmtVolShort(Math.abs(it.delta)));
+            : ((isBuy ? '' : '-') + _fmtVolShort(Math.abs(it.delta))));
           ctx.font = it.isLive ? '700 8.5px JetBrains Mono, monospace' : '700 7.8px JetBrains Mono, monospace';
           ctx.textAlign = 'center';
           ctx.textBaseline = 'middle';
           ctx.lineJoin = 'round';
           ctx.lineWidth = 2.4;
-          ctx.strokeStyle = isBuy ? 'rgba(15, 23, 42, 0.92)' : 'rgba(127, 29, 29, 0.92)';
+          ctx.strokeStyle = isZeroLive ? 'rgba(15, 23, 42, 0.88)' : (isBuy ? 'rgba(15, 23, 42, 0.92)' : 'rgba(127, 29, 29, 0.92)');
           ctx.strokeText(sgnTxt, cx, cy);
-          ctx.fillStyle = isBuy ? '#ffffff' : '#fecaca';
+          ctx.fillStyle = isZeroLive ? '#e2e8f0' : (isBuy ? '#ffffff' : '#fecaca');
           ctx.fillText(sgnTxt, cx, cy);
           ctx.textBaseline = 'alphabetic';
         }
@@ -10234,7 +10439,7 @@ function renderSuperChart(d) {
           x: cx, y: cy, r: r + 2,
           a: {
             kind: 'delta', side: isBuy ? 'bull' : 'bear',
-            status: it.isLive ? 'LIVE' : (it.isRealD ? 'REAL Δ' : (it.aggrKind === 'quote_rule' ? 'QUOTE Δ' : 'EST Δ')),
+            status: it.isLive ? 'LIVE' : (it.isRealD ? 'REAL Δ' : (it.aggrKind === 'quote_rule' ? 'QUOTE Δ' : (it.aggrKind === 'live_tick' ? 'TICK Δ' : 'EST Δ'))),
             aggrKind: it.aggrKind,
             ts: it.b.ts, levelP: it.anchorY, anchorSrc: it.anchorSrc, realAbsQv: it.realAbsQv, buyV: it.buyV, sellV: it.sellV, delta: it.delta,
             buyQv: it.buyQv, sellQv: it.sellQv, deltaQv: it.deltaQv, hasRealQv: it.hasRealQv, qv: it.b.qv || 0, tr: it.b.tr || 0,
@@ -10290,11 +10495,12 @@ function renderSuperChart(d) {
         ttl = `DELTA BIG TRADE (${a.status})`;
         if (a.hasRealQv) {
           const unitLbl = a.ofUnit || _ofUnitLabel(SC.sym);
+          const effD = a.deltaQv;
           lines = [
-            `${ttl} · ${a.delta >= 0 ? 'BUYERS' : 'SELLERS'}`,
+            `${ttl} · ${effD >= 0 ? 'BUYERS' : 'SELLERS'}`,
             `Anchor: ${fmtP(a.levelP)} (${a.anchorSrc || 'real VWAP'})  ·  ${_scFmtTs(a.ts, SC.tf)}`,
             `Buy: ${_fmtUsdCompact(a.buyQv)} (${_fmtVolShort(a.buyV)} ${unitLbl}, ${buyPct}%)  ·  Sell: ${_fmtUsdCompact(a.sellQv)} (${_fmtVolShort(a.sellV)} ${unitLbl})`,
-            `Net Δ: ${a.deltaQv >= 0 ? '+' : '-'}${_fmtUsdCompact(Math.abs(a.deltaQv))} (${a.delta >= 0 ? '+' : '-'}${_fmtVolShort(Math.abs(a.delta))} ${unitLbl})`,
+            `Net Δ: ${effD >= 0 ? '+' : '-'}${_fmtUsdCompact(Math.abs(effD))} (${a.delta >= 0 ? '+' : '-'}${_fmtVolShort(Math.abs(a.delta))} ${unitLbl})`,
             (a.realAbsQv > 0 ? `Peak Abs (2×min(B,S)): ${_fmtUsdCompact(a.realAbsQv)}  ·  ` : '') + `Total: ${_fmtUsdCompact(a.qv)}${a.tr ? ` (${a.tr.toLocaleString()} trades)` : ''}`,
             `Source: Binance Vision ${SC.sym}USDT · Real Executed Orders`,
           ];
@@ -10303,7 +10509,7 @@ function renderSuperChart(d) {
           const vLbl = a.ofSym || _ofVenueSym(SC.sym);
           const srcDesc = a.aggrKind === 'quote_rule'
             ? `${vLbl} · Real Vol, Quote-Rule B/S (no executed CME tape)`
-            : `${vLbl} · Real Vol, OHLC Tick-Path B/S Est (no tape)`;
+            : (a.aggrKind === 'live_tick' ? `${vLbl} · Live Quote Ticks (awaiting exchange vol)` : `${vLbl} · Real Vol, OHLC Tick-Path B/S Est (no tape)`);
           lines = [
             `${ttl} · ${a.delta >= 0 ? 'BUYERS' : 'SELLERS'}`,
             `Anchor: ${fmtP(a.levelP)} (${a.anchorSrc || vLbl})  ·  ${_scFmtTs(a.ts, SC.tf)}`,
@@ -10317,20 +10523,23 @@ function renderSuperChart(d) {
         ttl = isAbsOrbT
           ? (a.trapped === 'buyers' ? 'HEAVY ABSORPTION · TRAPPED BUYERS (GREEN · BEARISH)' : 'HEAVY ABSORPTION · TRAPPED SELLERS (RED · BULLISH)')
           : (a.kind === 'both' ? 'HEAVY ABS + BIG TRADE' : (a.kind === 'abs' ? 'HEAVY ABSORPTION' : 'BIG TRADE'));
+        const ratioTxt = (a.isLive && a.effVolRatio > a.volRatio + 0.05) ? `${a.volRatio.toFixed(2)}× (proj ${a.effVolRatio.toFixed(2)}×)` : `${a.volRatio.toFixed(2)}× avg`;
         if (a.qv > 0 && _isCryptoSym(SC.sym)) {
           const unitLbl = a.ofUnit || _ofUnitLabel(SC.sym);
           const vLbl = a.ofSym || _ofVenueSym(SC.sym);
+          const netDq = a.buyQv - a.sellQv;
           lines = [
             `${ttl} · ${a.status}`,
             `Anchor: ${fmtP(a.p)} (${a.anchorSrc || 'real VWAP'})  ·  ${_scFmtTs(a.ts, SC.tf)}`,
-            `Trade Vol: ${_fmtUsdCompact(a.qv)} (${_fmtVolShort(a.v)} ${unitLbl}${a.tr ? ` · ${a.tr.toLocaleString()} trades` : ''})`,
-            `Buy: ${_fmtUsdCompact(a.buyQv)}  ·  Sell: ${_fmtUsdCompact(a.sellQv)}  (${(a.effVolRatio || a.volRatio).toFixed(2)}× avg)`,
-            `${a.binAbsQv > 0 ? `Bar Abs (2×min(B,S) real): ${_fmtUsdCompact(a.absQv)} · Peak Bin: ${_fmtUsdCompact(a.binAbsQv)}` : `Absorbed (2×min(B,S) real): ${_fmtUsdCompact(a.absQv)}`} (${_fmtVolShort(a.absVol)} ${unitLbl})`,
+            `Trade Vol: ${_fmtUsdCompact(a.qv)} (${_fmtVolShort(a.v)} ${unitLbl}${a.tr ? ` · ${a.tr.toLocaleString()} trades` : ''}) · ${ratioTxt}`,
+            `Buy: ${_fmtUsdCompact(a.buyQv)}  ·  Sell: ${_fmtUsdCompact(a.sellQv)}  ·  Net Δ: ${netDq >= 0 ? '+' : '-'}${_fmtUsdCompact(Math.abs(netDq))}`,
+            `${a.trapped ? `Trapped: ${_fmtUsdCompact(a.trappedQv)} · ` : ''}${a.binAbsQv > 0 ? `Abs (2×min): ${_fmtUsdCompact(a.absQv)} · Peak Bin: ${_fmtUsdCompact(a.binAbsQv)}` : `Abs (2×min): ${_fmtUsdCompact(a.absQv)}`} (${_fmtVolShort(a.absVol)} ${unitLbl})`,
             `Source: Binance Vision ${vLbl} · Real Executed Orders${a.isLive ? ' · LIVE' : ''}`,
           ];
         } else {
           const unitLbl = a.ofUnit || _ofUnitLabel(SC.sym);
           const vLbl = a.ofSym || _ofVenueSym(SC.sym);
+          const netDv = a.buyV - a.sellV;
           const srcDescA = a.aggrKind === 'quote_rule'
             ? `${vLbl} · Real Vol, Quote-Rule B/S (no executed CME tape)`
             : `${vLbl} · Real Vol, OHLC Tick-Path B/S Est (no tape)`;
@@ -10338,7 +10547,7 @@ function renderSuperChart(d) {
             `${ttl} · ${a.status}`,
             `Anchor: ${fmtP(a.p)} (${a.anchorSrc || vLbl})  ·  ${_scFmtTs(a.ts, SC.tf)}`,
             `Trapped: ${Math.round(a.trappedVol || a.absVol).toLocaleString()} ${unitLbl} · Absorbed (2×min): ${Math.round(a.absVol).toLocaleString()} (${a.wickPct}% wick)`,
-            `Buy: ${Math.round(a.buyV).toLocaleString()} · Sell: ${Math.round(a.sellV).toLocaleString()} · Ratio ${(a.effVolRatio || a.volRatio).toFixed(2)}× avg`,
+            `Buy: ${Math.round(a.buyV).toLocaleString()} · Sell: ${Math.round(a.sellV).toLocaleString()} · Net Δ: ${netDv >= 0 ? '+' : '-'}${Math.round(Math.abs(netDv)).toLocaleString()} · ${ratioTxt}`,
             `Source: ${srcDescA}${a.isLive ? ' · LIVE' : ''}`,
           ];
         }
@@ -10742,21 +10951,25 @@ function renderSuperChart(d) {
 
   // 3-Layer Orderflow Bias Mini-HUD (GEX Regime + CVD Candles Trend + Delta BT 5-bar net)
   let _biasBoxH = 0;
+  const _btLastUnit = _recentDeltaItems.length ? (_recentDeltaItems[_recentDeltaItems.length - 1].ofUnit || _ofUnitLabel(SC.sym)) : _ofUnitLabel(SC.sym);
+  const _btUseUsd = _isCryptoSym(SC.sym) && _recentDeltaItems.some((x) => x.hasRealQv);
+  const _btFiltered = _btUseUsd ? _recentDeltaItems.filter((x) => x.hasRealQv) : _recentDeltaItems.filter((x) => (x.ofUnit || _btLastUnit) === _btLastUnit);
+  const _btSumAll = _btFiltered.reduce((acc, x) => acc + (_btUseUsd ? x.deltaQv : x.delta), 0);
   if (SC.showBias && ph >= 180) {
     const gexBull = hasState && d.flip > 0 ? (dispLastC >= d.flip ? 1 : -1) : 0;
-    const btSum = _recentDeltaItems.reduce((acc, x) => acc + x.delta, 0);
-    const btSign = _recentDeltaItems.length ? (btSum > 0 ? 1 : (btSum < 0 ? -1 : 0)) : 0;
+    const btSum = _btSumAll;
+    const btSign = _btFiltered.length ? (btSum > 0 ? 1 : (btSum < 0 ? -1 : 0)) : 0;
     const votes = [gexBull, _cvdTrendSign, btSign];
     const bCnt = votes.filter((v) => v > 0).length;
     const sCnt = votes.filter((v) => v < 0).length;
     const titleTxt = bCnt === 3 ? 'ALIGNED BULL 3/3' : (sCnt === 3 ? 'ALIGNED BEAR 3/3' : (bCnt >= 2 ? `LEAN BULL ${bCnt}/3` : (sCnt >= 2 ? `LEAN BEAR ${sCnt}/3` : 'MIXED')));
     const tCol = bCnt === 3 ? '#059669' : (sCnt === 3 ? '#dc2626' : (bCnt >= 2 ? '#047857' : (sCnt >= 2 ? '#b91c1c' : '#b45309')));
-    const isRealOf = true;
+    const btDispVal = _btUseUsd ? _fmtUsdCompact(Math.abs(btSum)) : _fmtVolShort(Math.abs(btSum));
     const bLines = [
       { l: `OF BIAS · ${titleTxt}`, c: tCol, b: true },
       { l: `GEX${isReplay ? '(s)' : ''}: ${gexBull > 0 ? '+ABOVE ZG' : (gexBull < 0 ? '-BELOW ZG' : 'N/A')}`, c: gexBull > 0 ? '#047857' : (gexBull < 0 ? '#b91c1c' : '#64748b') },
       { l: `CVD(6): ${_cvdTrendSign > 0 ? '▲ BUY' : (_cvdTrendSign < 0 ? '▼ SELL' : 'FLAT')}${_cvdDivTxt ? ' · ' + _cvdDivTxt : ''}`, c: _cvdTrendSign > 0 ? '#047857' : (_cvdTrendSign < 0 ? '#b91c1c' : '#64748b') },
-      { l: `ΔBT(5): ${btSum >= 0 ? '+' : '-'}${_fmtVolShort(Math.abs(btSum))} (${_isCryptoSym(SC.sym) ? 'real tape' : _ofUnitLabel(SC.sym)})`, c: btSign > 0 ? '#1d4ed8' : (btSign < 0 ? '#b91c1c' : '#64748b') },
+      { l: `ΔBT(${_btFiltered.length}): ${btSum >= 0 ? '+' : '-'}${btDispVal} (${_btUseUsd ? 'real USD' : _btLastUnit})`, c: btSign > 0 ? '#1d4ed8' : (btSign < 0 ? '#b91c1c' : '#64748b') },
     ];
     ctx.save();
     ctx.font = '700 8.5px JetBrains Mono, monospace';
@@ -10790,8 +11003,8 @@ function renderSuperChart(d) {
     const c2 = hasSweepRecent || hasAbsRecent || rejWick;
     const bestRv = Math.max(_curRvolObj ? _curRvolObj.rvol : 0, _prevRvolObj ? _prevRvolObj.rvol : 0);
     const c3 = bestRv >= 1.5;
-    const btSum = _recentDeltaItems.reduce((a, x) => a + x.delta, 0);
-    const btSign = _recentDeltaItems.length ? (btSum > 0 ? 1 : (btSum < 0 ? -1 : 0)) : 0;
+    const btSum = _btSumAll;
+    const btSign = _btFiltered.length ? (btSum > 0 ? 1 : (btSum < 0 ? -1 : 0)) : 0;
     const c4 = (_cvdTrendSign !== 0 && _cvdTrendSign === btSign);
     let c5 = null;
     if (SC.corrData && SC.corrData.items) {
@@ -10952,7 +11165,10 @@ function renderSuperChart(d) {
     (vwapTxt ? `<span>${vwapTxt}</span>` : '') +
     (_showAnyBubble ? `<span>ABS <b>${_absVisCnt}</b> · BT <b>${_bigVisCnt}</b></span>` : '') +
     (SC.showHvn && (SC.showHvnRes || SC.showHvnSup) ? `<span>HVN>34% <b style="color:${SC.showHvnRes ? _ct.hvnResCol : '#94a3b8'};">R:${SC.showHvnRes ? (_hvnNearRes ? fmtP(_hvnNearRes.midP) + ' (' + _hvnNearRes.srcLabel + ' ' + (_hvnNearRes.untested ? '~' : '') + _hvnNearRes.dispPct + '%)' : '—') : 'OFF'}</b> <b style="color:${SC.showHvnSup ? _ct.hvnSupCol : '#94a3b8'};">S:${SC.showHvnSup ? (_hvnNearSup ? fmtP(_hvnNearSup.midP) + ' (' + _hvnNearSup.srcLabel + ' ' + (_hvnNearSup.untested ? '~' : '') + _hvnNearSup.dispPct + '%)' : '—') : 'OFF'}</b> [${_hvnResCnt}R/${_hvnSupCnt}S]</span>` : '') +
-    (_liveDeltaInfo ? `<span style="color:${_liveDeltaInfo.delta >= 0 ? (_ct.isDark ? '#60a5fa' : '#1d4ed8') : (_ct.isDark ? '#fb7185' : '#be123c')};font-weight:700;">LIVE Δ ${_liveDeltaInfo.delta >= 0 ? '+' : '-'}${_liveDeltaInfo.hasRealQv ? _fmtUsdCompact(Math.abs(_liveDeltaInfo.deltaQv)) : _fmtVolShort(Math.abs(_liveDeltaInfo.delta))}</span>` : '');
+    (_liveDeltaInfo ? (() => {
+      const _ldVal = _liveDeltaInfo.hasRealQv ? _liveDeltaInfo.deltaQv : _liveDeltaInfo.delta;
+      return `<span style="color:${_ldVal >= 0 ? (_ct.isDark ? '#60a5fa' : '#1d4ed8') : (_ct.isDark ? '#fb7185' : '#be123c')};font-weight:700;">LIVE Δ ${_ldVal >= 0 ? '+' : '-'}${_liveDeltaInfo.hasRealQv ? _fmtUsdCompact(Math.abs(_ldVal)) : _fmtVolShort(Math.abs(_ldVal))}</span>`;
+    })() : '');
   if (!SC.loading && hudHtml !== _SC_DOM_LAST.scHud) { _SC_DOM_LAST.scHud = hudHtml; $('scHud').innerHTML = hudHtml; }
   const stripEl = $('scAbsStrip');
   if (stripEl) {
@@ -10963,7 +11179,8 @@ function renderSuperChart(d) {
       const fInfoS = _getFeedInfo(SC.sym);
       const vSrcTag = fInfoS.isCrypto ? `Binance Vision ${fInfoS.code} · Real Executed Orders (2×min(B,S))` : `${fInfoS.label} · Real Vol + Quote-Rule/OHLC Est Δ (no CME tape)`;
       const chips = _absStripItems.map((a) => {
-        const cHex = a.side === 'bull' ? '#047857' : '#be123c';
+        // Match chart Heavy Abs orb colors: Trapped Buyers = GREEN, Trapped Sellers = RED; Big Trade = bull GREEN / bear RED
+        const cHex = a.trapped === 'buyers' ? '#047857' : (a.trapped === 'sellers' ? '#be123c' : (a.side === 'bull' ? '#047857' : '#be123c'));
         const stCol = a.status === 'HOLD' ? cHex : '#475569';
         const valStr = a.qv > 0 ? `A:${_fmtUsdCompact(a.absQv)} / T:${_fmtUsdCompact(a.qv)}` : `A:${_fmtVolShort(a.absVol)} / T:${_fmtVolShort(a.v)}`;
         return `<span style="padding:2px 6px;border-radius:6px;background:#ffffff;border:1px solid rgba(15,23,42,0.10);white-space:nowrap;">` +
@@ -13425,9 +13642,12 @@ connectStream(initialSym, '0dte');
   };
 
   const _applyLiveTapeToFormingBar = (tapeObj) => {
-    // Only accumulate TRUE live streaming ticks (never replay closed-market historical 1m seed rows onto Friday candles!)
+    // Only accumulate TRUE live streaming trades (NEVER double-count on top of direct Binance @kline_ WS, and NEVER inject synthetic 1.0 quote ticks!)
     if (PAUSED || SC.replay.active || !SC.bars.length || !tapeObj || !tapeObj.ws_live || !Array.isArray(tapeObj.tape) || !tapeObj.tape.length) return;
     if (tapeObj.symbol && tapeObj.symbol !== SC.sym) return;
+    const isCry = _isCryptoSym(SC.sym);
+    // Direct Binance @kline_ WS already writes exact cumulative v/tbv/qv/tbqv/tr -> skip SSE accumulation to eliminate 2x double-counting!
+    if (isCry && window._DIRECT_CRY_WS_OK) return;
     const rows = tapeObj.tape;
     const maxIdInBatch = rows.reduce((m, t) => Math.max(m, Number(t.id) || 0), 0);
     if (!SC._liveTapeInit) {
@@ -13440,8 +13660,6 @@ connectStream(initialSym, '0dte');
     SC._liveMaxTradeId = Math.max(SC._liveMaxTradeId, maxIdInBatch);
     const bSec = SC.tf === 'd1' ? 86400 : Math.max(60, SC.tfSec || 300);
     const lastB = SC.bars[SC.bars.length - 1];
-    const isCry = _isCryptoSym(SC.sym);
-    const fInfo = _getFeedInfo(SC.sym);
     let dirty = false;
     for (const tr of newTrades) {
       const trBk = Math.floor(((Number(tr.ts_ms) || 0) / 1000) / bSec) * bSec;
@@ -13449,25 +13667,26 @@ connectStream(initialSym, '0dte');
       const usd = Math.max(0, Number(tr.usd) || 0);
       const qty = Math.max(0, Number(tr.qty) || 0);
       const isBuy = tr.side === 'BUY';
-      if (lastB.is_tape) delete lastB.is_tape;
       if (isCry) {
+        if (lastB.is_tape) delete lastB.is_tape;
         lastB.qv = (Number(lastB.qv) || 0) + usd;
         lastB.tbqv = Math.min(lastB.qv, (Number(lastB.tbqv) || 0) + (isBuy ? usd : 0));
         lastB.tr = (Number(lastB.tr) || 0) + 1;
         lastB.v = (Number(lastB.v) || 0) + qty;
         lastB.tbv = Math.min(lastB.v, (Number(lastB.tbv) || 0) + (isBuy ? qty : 0));
-      } else if (Number(lastB.of_v) > 0 && Number(lastB.of_v) >= (Number(lastB.v) || 0) * 0.8) {
-        // Only append live non-crypto ticks when forming bar is already enriched on matching scale
-        lastB.of_sym = fInfo.code;
-        lastB.of_unit = fInfo.unit;
+        dirty = true;
+      } else if (tr.real_vol !== false && qty > 0 && Number(lastB.of_v) > 0 && Number(lastB.of_v) >= (Number(lastB.v) || 0) * 0.8) {
+        // Only append genuine exchange volume increments (never synthetic q=1.0 quote ticks, never overwrite of_unit/of_sym!)
+        if (lastB.is_tape) delete lastB.is_tape;
         lastB.of_v = (Number(lastB.of_v) || 0) + qty;
         lastB.of_tbv = Math.min(lastB.of_v, (Number(lastB.of_tbv) || 0) + (isBuy ? qty : 0));
         lastB.v = Math.max(Number(lastB.v) || 0, lastB.of_v);
+        dirty = true;
       }
-      dirty = true;
     }
     if (dirty) {
       SC.barsVer++;
+      SC.dataVer = (SC.dataVer || 0) + 1;
       if (!IS_SCROLLING && (SC.full || VISIBLE_PANELS.has('superchart') || VISIBLE_PANELS.size === 0)) {
         scheduleSuperChart();
       }

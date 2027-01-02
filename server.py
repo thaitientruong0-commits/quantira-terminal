@@ -657,16 +657,19 @@ def _resolve_authoritative_spot(sym_u: str, allow_network: bool = True) -> float
     return 0.0
 
 
-def _lookup_broker_bar_close(sym_u: str, tf_l: str, target_ts: float, max_skew: float = 600.0) -> float:
+def _lookup_broker_bar_close(sym_u: str, tf_l: str, target_ts: float, max_skew: float = 600.0, allow_fetch: bool = False) -> float:
     """Return active broker candle close strictly matching target_ts within max_skew seconds (0.0 if missing)."""
+    # SPX/SPXW tracks cash ^SPX directly, NEVER raw US500 CFD!
+    if sym_u in IDX_SPX_SYMS:
+        return 0.0
     arr: list[dict] = []
-    cap_key = "US500" if sym_u in IDX_SPX_SYMS else sym_u
     with LOCK:
-        ep = CAPITAL_EPIC_MAP.get(cap_key)
+        ep = CAPITAL_EPIC_MAP.get(sym_u)
         if ep and FEEDS.get("capital_api_key"):
-            arr = list(CAPITAL_BARS.get((ep, tf_l)) or CAPITAL_BARS.get((ep, "m5")) or [])
+            # Never fall back from d1 to m5 against a 00:00 UTC daily timestamp!
+            arr = list(CAPITAL_BARS.get((ep, tf_l)) or [])
         if not arr:
-            bq_s = "US500" if sym_u in IDX_SPX_SYMS else BIQUOTE_MAP.get(sym_u)
+            bq_s = BIQUOTE_MAP.get(sym_u)
             if bq_s:
                 iv_b = "5m" if tf_l == "m5" else ("1m" if tf_l == "m1" else "1d")
                 hit_b = _BQ_BARS_CACHE.get((bq_s, iv_b))
@@ -678,11 +681,24 @@ def _lookup_broker_bar_close(sym_u: str, tf_l: str, target_ts: float, max_skew: 
                 fid = str(ch[1].get("feed_id") or "")
                 if fid.startswith(("capital:", "ctrader:", "biquote:", "oanda:")):
                     arr = list(ch[1]["bars"])
-    if not arr:
-        return 0.0
-    best = min(arr, key=lambda b: abs(float(b.get("ts") or 0.0) - target_ts))
-    if abs(float(best.get("ts") or 0.0) - target_ts) <= max_skew and float(best.get("c") or 0.0) > 0:
-        return float(best["c"])
+    if arr:
+        best = min(arr, key=lambda b: abs(float(b.get("ts") or 0.0) - target_ts))
+        if abs(float(best.get("ts") or 0.0) - target_ts) <= max_skew and float(best.get("c") or 0.0) > 0:
+            return float(best["c"])
+    if allow_fetch:
+        fetched: list[dict] = []
+        try:
+            if sym_u in CAPITAL_EPIC_MAP and FEEDS.get("capital_api_key") and FEEDS.get("capital_identifier") and FEEDS.get("capital_password"):
+                fetched = fetch_capital_candles(sym_u, tf_l, count=120) or []
+            if not fetched and sym_u in BIQUOTE_MAP:
+                iv_b = "5m" if tf_l == "m5" else ("1m" if tf_l == "m1" else "1d")
+                fetched = fetch_biquote_bars(BIQUOTE_MAP[sym_u], iv=iv_b, limit=120) or []
+        except Exception:
+            fetched = []
+        if fetched:
+            best = min(fetched, key=lambda b: abs(float(b.get("ts") or 0.0) - target_ts))
+            if abs(float(best.get("ts") or 0.0) - target_ts) <= max_skew and float(best.get("c") or 0.0) > 0:
+                return float(best["c"])
     return 0.0
 
 
@@ -2146,6 +2162,9 @@ def _aggregate_duka_ticks(
     prev_bv = 0.0
     prev_av = 0.0
     last_sign = 1.0
+    # Precompute median positive quote depth so zero-side fractional-lot ticks (e.g. XAU-USD) never spike to 1.0!
+    _pos_qs = sorted(x for _, _, _, _bv, _av in ticks for x in (_bv, _av) if x > 0)
+    med_q_pos = _pos_qs[len(_pos_qs) // 2] if _pos_qs else 1.0
     for ts_ms, bid, ask, bv, av in ticks:
         mid = (bid + ask) * 0.5
         if prev_mid > 0.0:
@@ -2168,9 +2187,13 @@ def _aggregate_duka_ticks(
             # Equal-weight Lee-Ready tick rule (zero bias from constant asymmetric broker quote lots)
             q = 1.0
         else:
-            # Quote-liquidity tick volume (av consumed on lift, bv hit on sell, min 1.0 floor)
+            # Quote-liquidity tick volume (av consumed on lift, bv hit on sell; NEVER inject 1.0 spike on fractional lots!)
             q_raw = max(av if is_buy else bv, 0.0)
-            q = q_raw if q_raw > 0 else max((bv + av) * 0.5, 1.0)
+            if q_raw > 0:
+                q = q_raw
+            else:
+                half_ba = (bv + av) * 0.5
+                q = half_ba if half_ba > 0 else med_q_pos
         signed_q = q if is_buy else -q
         bk = ((ts_ms // 1000) // b_sec) * b_sec
         sl = aggs.get(bk)
@@ -2234,7 +2257,8 @@ def _aggregate_duka_ticks(
         f_abs = max(0.0, min(1.0, (abs_px - lo_p) / span)) if (hi_p - lo_p) > 1e-9 else 0.5
         f_vol = max(0.0, min(1.0, (vol_px - lo_p) / span)) if (hi_p - lo_p) > 1e-9 else 0.5
         # mode=6: Dukascopy Jetta real millisecond ECN Bid/Ask tick microstructure!
-        fp_out[bk] = [round(f_abs, 4), round(max(abs_max, 0.0), 2), round(f_vol, 4), round(max(vol_max, 0.0), 2), round(sl["buy"], 2), round(sl["sell"], 2), 6]
+        _rd = lambda val: round(val, 4 if abs(val) < 1.0 else 2)
+        fp_out[bk] = [round(f_abs, 4), _rd(max(abs_max, 0.0)), round(f_vol, 4), _rd(max(vol_max, 0.0)), _rd(sl["buy"]), _rd(sl["sell"]), 6]
     return aggs, fp_out
 
 
@@ -3448,16 +3472,28 @@ def _calc_vp_summary_py(bars_slice: list[dict], n_bins: int = 800, va_frac: floa
         else:
             lo_b -= 1
             acc += bins[lo_b]
+    # 9-bin smoothed LVN valley detection (matches frontend _calcVpSummary, eliminates raw single-bin 800-row noise!)
     lvns: list[float] = []
-    if hi_b - lo_b >= 6 and max_bv > 0:
-        for k in range(max(1, lo_b + 1), min(n_bins - 1, hi_b)):
-            if bins[k] > 0 and bins[k] <= bins[k - 1] and bins[k] <= bins[k + 1] and bins[k] < max_bv * 0.45:
-                lvns.append((bins[k], round(lo + (k + 0.5) * step, 2)))
-        lvns_sorted = [p for _, p in sorted(lvns, key=lambda x: x[0])]
+    sm_lvn = [0.0] * n_bins
+    for k in range(n_bins):
+        j0 = max(0, k - 4)
+        j1 = min(n_bins - 1, k + 4)
+        sm_lvn[k] = sum(bins[j0:j1 + 1]) / (j1 - j0 + 1)
+    k_s10 = int(n_bins * 0.10)
+    k_e90 = min(n_bins - 1, int(n_bins * 0.90))
+    nz_lvn = sorted(sm_lvn[k] for k in range(k_s10, k_e90 + 1) if sm_lvn[k] > 0)
+    med_lvn = nz_lvn[len(nz_lvn) // 2] if nz_lvn else 0.0
+    if med_lvn > 0:
+        cands_lvn: list[tuple[float, float]] = []
+        k_s12 = max(1, int(n_bins * 0.12))
+        k_e88 = min(n_bins - 2, int(n_bins * 0.88))
+        for k in range(k_s12, k_e88 + 1):
+            if 0 < sm_lvn[k] < med_lvn * 0.38 and sm_lvn[k] <= sm_lvn[k - 1] and sm_lvn[k] <= sm_lvn[k + 1]:
+                cands_lvn.append((sm_lvn[k], round(lo + (k + 0.5) * step, 2)))
+        cands_lvn.sort(key=lambda x: x[0])
         picked_lvns: list[float] = []
-        min_gap = max((hi - lo) * 0.04, 1e-6)
-        for pv in lvns_sorted:
-            if all(abs(pv - qv) >= min_gap for qv in picked_lvns):
+        for _, pv in cands_lvn:
+            if all(abs(pv - qv) / max(pv, 1.0) > 0.0018 for qv in picked_lvns):
                 picked_lvns.append(pv)
             if len(picked_lvns) >= 3:
                 break
@@ -3476,8 +3512,8 @@ def _calc_vp_summary_py(bars_slice: list[dict], n_bins: int = 800, va_frac: floa
     }
 
 
-def _score_hist_hvns(nodes: list[dict], d_bars: list[dict]) -> list[dict]:
-    """Score multi-year (2023-present) daily HVN bands on real daily OHLCV using rolling 20-day ATR."""
+def _score_hist_hvns(nodes: list[dict], d_bars: list[dict], require_tested: bool = True) -> list[dict]:
+    """Score HVN bands on real OHLCV using rolling 20-bar ATR (strict post-exit tests + close-confirmed entry rejection)."""
     n = len(d_bars)
     if not nodes or n < 10:
         return []
@@ -3522,9 +3558,11 @@ def _score_hist_hvns(nodes: list[dict], d_bars: list[dict]) -> list[dict]:
             bl = float(bj["l"])
             bh = float(bj["h"])
             touches = (bl <= p_hi and bh >= p_lo)
-            if not exited and not touches and j >= o_idx + 2:
-                exited = True
-            if not mitigated and exited and touches:
+            if not exited:
+                if not touches and j >= o_idx + 2:
+                    exited = True
+                continue
+            if not mitigated and touches:
                 mitigated = True
                 mitigate_ts = ts_arr[j]
             if j - last_touch < 3:
@@ -3544,21 +3582,30 @@ def _score_hist_hvns(nodes: list[dict], d_bars: list[dict]) -> list[dict]:
                         if bc_f < p_lo - 0.15 * atr_j:
                             held = False
                             break
-                        if float(bf["h"]) >= p_hi + 0.45 * atr_j or (f > j and bc_f >= mid_p + 0.25 * atr_j):
-                            rejected = True
+                        if f == j:
+                            # Touch bar must CLOSE back above zone (entry bar's opening high is NOT a bounce!)
+                            if bc_f >= p_hi + 0.25 * atr_j:
+                                rejected = True
+                        else:
+                            if float(bf["h"]) >= p_hi + 0.45 * atr_j or bc_f >= mid_p + 0.25 * atr_j:
+                                rejected = True
                     else:
                         if bc_f > p_hi + 0.15 * atr_j:
                             held = False
                             break
-                        if float(bf["l"]) <= p_lo - 0.45 * atr_j or (f > j and bc_f <= mid_p - 0.25 * atr_j):
-                            rejected = True
+                        if f == j:
+                            if bc_f <= p_lo - 0.25 * atr_j:
+                                rejected = True
+                        else:
+                            if float(bf["l"]) <= p_lo - 0.45 * atr_j or bc_f <= mid_p - 0.25 * atr_j:
+                                rejected = True
                 if held and rejected:
                     reversals += 1
         abs_eff_pct = round(((2.0 * min(buy_v, sell_v)) / max(vol, 1e-9)) * 100.0)
         rev_pct = round((reversals / tests) * 100.0) if tests > 0 else None
         untested = (tests == 0)
         disp_pct = abs_eff_pct if untested else int(rev_pct)  # type: ignore[arg-type]
-        pass34 = disp_pct > 34
+        pass34 = (tests >= 1 and rev_pct is not None and int(rev_pct) > 34) if require_tested else (disp_pct > 34)
         scored.append({
             "p_lo": p_lo,
             "p_hi": p_hi,
@@ -3583,7 +3630,7 @@ def _score_hist_hvns(nodes: list[dict], d_bars: list[dict]) -> list[dict]:
     return scored
 
 
-def _fetch_hist_hvns_2023(sym_u: str, live_spot: float = 0.0) -> tuple[list[dict], dict]:
+def _fetch_hist_hvns_2023(sym_u: str, live_spot: float = 0.0, precomputed_basis: float | None = None) -> tuple[list[dict], dict]:
     """Fetch 2023-01-01 to present daily OHLCV, extract composite + yearly HVNs, score on 4Y daily reactions, keep strictly >34%."""
     now_t = time.time()
     ttl = 21600.0  # 6h cache (4Y daily HVNs barely move intraday)
@@ -3595,6 +3642,8 @@ def _fetch_hist_hvns_2023(sym_u: str, live_spot: float = 0.0) -> tuple[list[dict
         p1_ms = p1_sec * 1000
         d_bars: list[dict] = []
         src_lbl = ""
+        last_rth_ts = 0.0
+        last_rth_px = 0.0
         is_cry = sym_u in ("BTC", "ETH")
         if is_cry:
             by_ts: dict[float, dict] = {}
@@ -3640,6 +3689,8 @@ def _fetch_hist_hvns_2023(sym_u: str, live_spot: float = 0.0) -> tuple[list[dict
                 yh_sym = "ES=F"
             elif sym_u in ("XAUUSD", "XAU", "GOLD", "GC"):
                 yh_sym = "GC=F"
+            elif sym_u in ("XAGUSD", "XAG"):
+                yh_sym = "SI=F"
             else:
                 yh_sym, _ = ALIASES.get(sym_u, (sym_u, None))
             try:
@@ -3648,6 +3699,9 @@ def _fetch_hist_hvns_2023(sym_u: str, live_spot: float = 0.0) -> tuple[list[dict
                 url_y = f"https://query2.finance.yahoo.com/v8/finance/chart/{enc}?interval=1d&period1={p1_sec}&period2={int(now_t) + 86400}"
                 data_y = _yahoo_get_json(url_y, cookie_hdr, timeout=10)
                 res_y = data_y["chart"]["result"][0]
+                meta_y = res_y.get("meta") or {}
+                last_rth_ts = float(meta_y.get("regularMarketTime") or 0.0)
+                last_rth_px = float(meta_y.get("regularMarketPrice") or 0.0)
                 ts_l = res_y.get("timestamp") or []
                 q0 = (res_y.get("indicators") or {}).get("quote", [{}])[0]
                 ops, his, los, cls, vls = q0.get("open") or [], q0.get("high") or [], q0.get("low") or [], q0.get("close") or [], q0.get("volume") or []
@@ -3695,7 +3749,7 @@ def _fetch_hist_hvns_2023(sym_u: str, live_spot: float = 0.0) -> tuple[list[dict
                 y_sep = max((y_hi - y_lo) * 0.025, ((y_lo + y_hi) * 0.5) * 0.004)
                 for nd in _extract_hvns_from_bars(y_bars, y_lo, y_hi, n_bins=120, max_nodes=7, min_sep_override=y_sep, min_mult=1.15, p_quant=0.58):
                     raw_nodes.append({**nd, "src": f"Y{yr % 100:02d}"})
-            scored_all = _score_hist_hvns(raw_nodes, d_bars)
+            scored_all = _score_hist_hvns(raw_nodes, d_bars, require_tested=True)
             scored_all.sort(key=lambda x: (-int(x["pass34"]), -int(x["disp_pct"]), -float(x["vol"])))
             merged_h: list[dict] = []
             for cand in scored_all:
@@ -3714,6 +3768,8 @@ def _fetch_hist_hvns_2023(sym_u: str, live_spot: float = 0.0) -> tuple[list[dict
                 "nodes": pass_nodes[:60],
                 "last_c": float(d_bars[-1]["c"]),
                 "last_ts": float(d_bars[-1]["ts"]),
+                "last_rth_ts": last_rth_ts,
+                "last_rth_px": last_rth_px,
                 "meta": {"from": d0, "to": d1, "bars": len(d_bars), "source": src_lbl, "count": len(pass_nodes[:60])},
             }
             with LOCK:
@@ -3723,19 +3779,24 @@ def _fetch_hist_hvns_2023(sym_u: str, live_spot: float = 0.0) -> tuple[list[dict
                     for ok_h in sorted(HIST_HVN_CACHE, key=lambda k: HIST_HVN_CACHE[k][0])[:-cap_hh]:
                         HIST_HVN_CACHE.pop(ok_h, None)
 
-    need_basis = sym_u in ("USTEC", "NAS100", "US500", "SP500", "SPX", "SPXW", "XAUUSD", "XAU")
+    # SPX/SPXW already uses ^GSPC (exact cash ^SPX) -> basis MUST be 0.0!
+    need_basis = sym_u in ("USTEC", "NAS100", "US500", "SP500", "XAUUSD", "XAU", "XAGUSD", "XAG")
     last_c = float(raw_entry.get("last_c") or 0.0)
-    last_ts = float(raw_entry.get("last_ts") or 0.0)
+    last_rth_ts = float(raw_entry.get("last_rth_ts") or 0.0)
+    last_rth_px = float(raw_entry.get("last_rth_px") or 0.0)
     basis = 0.0
     if need_basis and last_c > 0:
-        # Timestamp-matched daily basis so 2023-2027 HVNs NEVER float intraday!
-        matched_c = _lookup_broker_bar_close(sym_u, "d1", last_ts, max_skew=172800.0) if last_ts > 0 else 0.0
-        if matched_c <= 0 and not _is_market_open_now(sym_u, now_t)[0]:
-            matched_c = live_spot
-        if matched_c > 0 and abs(matched_c - last_c) / last_c < 0.04:
-            basis = matched_c - last_c
-        elif live_spot > 0 and not _is_market_open_now(sym_u, now_t)[0] and abs(live_spot - last_c) / last_c < 0.04:
-            basis = live_spot - last_c
+        if sym_u in ("XAUUSD", "XAU", "XAGUSD", "XAG") and precomputed_basis is not None and abs(precomputed_basis) / last_c < 0.04:
+            # Exact timestamp-matched GC=F/SI=F -> Spot CFD basis from fetch_vp_refs (works BOTH live & weekend!)
+            basis = float(precomputed_basis)
+        else:
+            # Match broker m5 bar at exact ^NDX / ^GSPC regularMarketTime (16:00 NY RTH close or live), NEVER 00:00 UTC!
+            ref_px = last_rth_px if (last_rth_px > 0 and abs(last_rth_px - last_c) / last_c < 0.005) else last_c
+            matched_c = _lookup_broker_bar_close(sym_u, "m5", last_rth_ts, max_skew=900.0, allow_fetch=True) if last_rth_ts > 0 else 0.0
+            if matched_c <= 0 and not _is_market_open_now(sym_u, now_t)[0] and live_spot > 0:
+                matched_c = live_spot
+            if matched_c > 0 and abs(matched_c - ref_px) / ref_px < 0.04:
+                basis = matched_c - ref_px
     out_nodes: list[dict] = []
     for nd in raw_entry.get("nodes") or []:
         if basis != 0.0:
@@ -3758,12 +3819,15 @@ def fetch_vp_refs(symbol: str) -> dict:
     sym_u = symbol.upper().replace("/", "").strip()
     now_t = time.time()
     is_cry = sym_u in ("BTC", "ETH")
-    is_globex_vp = sym_u in ("USTEC", "NQ", "NAS100", "US500", "SP500", "ES", "XAUUSD", "XAU", "GOLD", "GC", "XAGUSD", "XAG")
-    mkt_open_vp = _is_market_open_now(sym_u, now_t)[0]
+    # SPX/SPXW uses ES=F 24h Globex bars for multi-week 5m VP -> MUST partition on 18:00 NY Globex day!
+    is_globex_vp = sym_u in ("USTEC", "NQ", "NAS100", "US500", "SP500", "ES", "SPX", "SPXW", "XAUUSD", "XAU", "GOLD", "GC", "XAGUSD", "XAG")
+    mkt_open_vp = _is_market_open_now("ES" if sym_u in ("SPX", "SPXW") else sym_u, now_t)[0]
+    on_start_hm = 1080 if is_globex_vp else 960  # Globex OVN starts 18:00 NY; Equities ext-hours starts 16:00 NY
     if is_cry:
         now_utc_dt = dt.datetime.fromtimestamp(now_t, dt.timezone.utc)
         now_sess_d = now_utc_dt.date()
         now_in_on = (now_utc_dt.hour >= 21 or now_utc_dt.hour < 7)
+        cur_on_tag = (now_utc_dt + dt.timedelta(days=1) if now_utc_dt.hour >= 21 else now_utc_dt).strftime("%Y-%m-%d")
         now_dk = now_sess_d.strftime("%Y-%m-%d")
         now_wk = f"W-{(now_sess_d - dt.timedelta(days=now_sess_d.weekday())).strftime('%Y-%m-%d')}"
         roll_key = f"{now_dk}|{now_wk}|{'ON' if now_in_on else 'DAY'}"
@@ -3771,7 +3835,8 @@ def fetch_vp_refs(symbol: str) -> dict:
         ny_now_s = _ny_dt(now_t)
         now_sess_d = ((ny_now_s + dt.timedelta(days=1)).date() if ny_now_s.hour >= 18 else ny_now_s.date()) if is_globex_vp else ny_now_s.date()
         now_hm_s = ny_now_s.hour * 60 + ny_now_s.minute
-        now_in_on = (now_hm_s >= 960 or now_hm_s < 570)
+        now_in_on = (now_hm_s >= on_start_hm or now_hm_s < 570)
+        cur_on_tag = (ny_now_s + dt.timedelta(days=1) if now_hm_s >= on_start_hm else ny_now_s).strftime("%Y-%m-%d")
         now_dk = now_sess_d.strftime("%Y-%m-%d")
         now_wk = f"W-{(now_sess_d - dt.timedelta(days=now_sess_d.weekday())).strftime('%Y-%m-%d')}"
         roll_key = f"{now_dk}|{now_wk}|{'ON' if now_in_on else 'RTH'}|{1 if mkt_open_vp else 0}"
@@ -3783,6 +3848,8 @@ def fetch_vp_refs(symbol: str) -> dict:
 
     bars: list[dict] = []
     source_lbl = ""
+    basis = 0.0
+    basis_ok = False
     try:
         if sym_u in ("BTC", "ETH"):
             # 5 parallel pages x 1000 5m klines = 17.4 full days -> ALWAYS covers full PW (Mon-Sun), PD & pON!
@@ -3806,13 +3873,16 @@ def fetch_vp_refs(symbol: str) -> dict:
                         if cl > 0:
                             ts = float(r[0]) / 1000.0
                             op_f = float(r[1]) if float(r[1]) > 0 else cl
+                            v_f = max(0.0, float(r[5] or 0.0))
+                            tbv_f = max(0.0, min(v_f, float(r[9] or 0.0))) if len(r) > 9 else None
                             by_ts[ts] = {
                                 "ts": ts,
                                 "o": op_f,
                                 "h": max(float(r[2]), op_f, cl),
                                 "l": min(float(r[3]), op_f, cl),
                                 "c": cl,
-                                "v": max(0.0, float(r[5] or 0.0)),
+                                "v": v_f,
+                                **({"tbv": tbv_f} if tbv_f is not None else {}),
                             }
             bars = [by_ts[k] for k in sorted(by_ts)]
             source_lbl = f"Binance Vision {sym_u}USDT (5m · 800 rows · 70% VA)"
@@ -3823,6 +3893,8 @@ def fetch_vp_refs(symbol: str) -> dict:
                 yh_sym = "ES=F"
             elif sym_u in ("XAUUSD", "XAU", "GOLD", "GC"):
                 yh_sym = "GC=F"
+            elif sym_u in ("XAGUSD", "XAG"):
+                yh_sym = "SI=F"
             else:
                 yh_sym, _ = ALIASES.get(sym_u, (sym_u, None))
             cookie_hdr = get_yahoo_cookie_optional()
@@ -3851,23 +3923,31 @@ def fetch_vp_refs(symbol: str) -> dict:
                 vf = float(vols[idx]) if idx < len(vols) and vols[idx] is not None and float(vols[idx]) > 0 else 0.0
                 tmp_b.append({"ts": float(t), "o": of, "h": hf, "l": lf, "c": cf, "v": vf})
             # Additive basis alignment to live cash/CFD spot (matches fetch_superchart_candles!)
-            basis = 0.0
-            basis_ok = False
             basis_tag = ""
-            need_basis = sym_u in ("USTEC", "NAS100", "US500", "SP500", "SPX", "SPXW", "XAUUSD", "XAU")
-            if tmp_b and need_basis:
-                last_fut_ts = float(tmp_b[-1]["ts"])
-                last_fut_c = float(tmp_b[-1]["c"])
-                # Timestamp-matched broker basis at exact 5m bar timestamp (prevents 10m futures delay skew!)
-                matched_b_c = _lookup_broker_bar_close(sym_u, "m5", last_fut_ts, max_skew=600.0)
-                if matched_b_c > 0 and last_fut_c > 0 and abs(matched_b_c - last_fut_c) / last_fut_c < 0.04:
-                    basis = matched_b_c - last_fut_c
+            need_basis = sym_u in ("USTEC", "NAS100", "US500", "SP500", "SPX", "SPXW", "XAUUSD", "XAU", "XAGUSD", "XAG")
+            if tmp_b and sym_u in ("SPX", "SPXW"):
+                # Align ES=F directly to ^SPX at matched RTH close timestamp (NEVER US500 CFD!)
+                b_sx, tag_sx = _spx_matched_basis(tmp_b, now_t)
+                if tag_sx:
+                    basis = b_sx
                     basis_ok = True
                     basis_tag = f" basis->{sym_u}"
-                else:
+            elif tmp_b and need_basis:
+                # Try last completed bar (-2) then final bar (-1) with active broker tail fetch on cache miss (zero 10-15m delay skew!)
+                for cand_bar in ([tmp_b[-2], tmp_b[-1]] if len(tmp_b) >= 2 else [tmp_b[-1]]):
+                    ref_ts = float(cand_bar["ts"])
+                    ref_c = float(cand_bar["c"])
+                    matched_b_c = _lookup_broker_bar_close(sym_u, "m5", ref_ts, max_skew=600.0, allow_fetch=True)
+                    if matched_b_c > 0 and ref_c > 0 and abs(matched_b_c - ref_c) / ref_c < 0.04:
+                        basis = matched_b_c - ref_c
+                        basis_ok = True
+                        basis_tag = f" basis->{sym_u}"
+                        break
+                if not basis_ok:
+                    last_fut_c = float(tmp_b[-1]["c"])
                     live_spot = _resolve_authoritative_spot(sym_u, allow_network=True)
                     if live_spot <= 0:
-                        ref_q = {"USTEC": "^NDX", "NAS100": "^NDX", "US500": "^GSPC", "SP500": "^GSPC", "SPX": "^SPX", "SPXW": "^SPX"}.get(sym_u)
+                        ref_q = {"USTEC": "^NDX", "NAS100": "^NDX", "US500": "^GSPC", "SP500": "^GSPC"}.get(sym_u)
                         if ref_q:
                             try:
                                 q_v8 = _fetch_yahoo_v8_quote(ref_q)
@@ -3885,6 +3965,13 @@ def fetch_vp_refs(symbol: str) -> dict:
                         basis = live_spot - last_fut_c
                         basis_ok = True
                         basis_tag = f" basis->{sym_u}"
+            elif tmp_b and sym_u in CAPITAL_EPIC_MAP and FEEDS.get("capital_api_key") and FEEDS.get("capital_identifier") and FEEDS.get("capital_password"):
+                # Optional timestamp-matched alignment for Capital.com US Equity CFDs (ex-div/AH spread)
+                ref_b = tmp_b[-2] if len(tmp_b) >= 2 else tmp_b[-1]
+                mc_eq = _lookup_broker_bar_close(sym_u, "m5", float(ref_b["ts"]), max_skew=600.0, allow_fetch=False)
+                if mc_eq > 0 and ref_b["c"] > 0 and abs(mc_eq - ref_b["c"]) / ref_b["c"] < 0.02 and abs(mc_eq - ref_b["c"]) >= 0.01:
+                    basis = mc_eq - ref_b["c"]
+                    basis_tag = f" basis->{sym_u}"
             if need_basis and not basis_ok:
                 if hit and hit[1]:
                     return {**hit[1], "stale": True}
@@ -3903,6 +3990,10 @@ def fetch_vp_refs(symbol: str) -> dict:
         if hit and hit[1]:
             return {**hit[1], "stale": True}
         return {"symbol": sym_u, "source": source_lbl, "pd": None, "pw": None, "pon": None}
+
+    def _is_non_trading_next_day(d_ny_obj: dt.datetime) -> bool:
+        nxt_d = d_ny_obj.date() + dt.timedelta(days=1)
+        return nxt_d.weekday() >= 5 or bool(_us_market_holiday_name(nxt_d))
 
     day_map: dict[str, list[dict]] = {}
     wk_map: dict[str, list[dict]] = {}
@@ -3923,13 +4014,13 @@ def fetch_vp_refs(symbol: str) -> dict:
             hm = d_ny.hour * 60 + d_ny.minute
             # Globex futures/metals roll trading day at 18:00 NY; US equities/ETFs stay on NY calendar date (04:00–20:00 NY)
             d_obj = ((d_ny + dt.timedelta(days=1)).date() if d_ny.hour >= 18 else d_ny.date()) if is_globex_vp else d_ny.date()
-            # Skip Friday post-close 16:00–20:00 NY stub so weekends/Sunday night never pick a 1h Friday stub as pON
-            if d_ny.weekday() == 4 and hm >= 960:
+            # Skip post-close stub before ANY weekend or US market holiday (e.g. Fri or Thu New Year's Eve!)
+            if hm >= on_start_hm and _is_non_trading_next_day(d_ny):
                 in_on = False
                 b_tag = ""
             else:
-                in_on = (hm >= 960 or hm < 570)
-                s_ny = d_ny + dt.timedelta(days=1) if hm >= 960 else d_ny
+                in_on = (hm >= on_start_hm or hm < 570)
+                s_ny = d_ny + dt.timedelta(days=1) if hm >= on_start_hm else d_ny
                 b_tag = s_ny.strftime("%Y-%m-%d")
         dk = d_obj.strftime("%Y-%m-%d")
         day_map.setdefault(dk, []).append(b)
@@ -3948,7 +4039,8 @@ def fetch_vp_refs(symbol: str) -> dict:
 
     pd_res = None
     if d_keys:
-        vol_d_keys = [k for k in d_keys if sum(1 for x in day_map[k] if x["v"] > 0) >= 2]
+        vol_d_keys_full = [k for k in d_keys if sum(1 for x in day_map[k] if x["v"] > 0) >= 12]
+        vol_d_keys = vol_d_keys_full or [k for k in d_keys if sum(1 for x in day_map[k] if x["v"] > 0) >= 2]
         cand_dk = vol_d_keys or d_keys
         is_last_live = (cand_dk[-1] == now_dk) if is_cry else (mkt_open_vp and (cand_dk[-1] == now_dk or day_map[cand_dk[-1]][-1]["ts"] >= now_t - 900.0))
         if len(cand_dk) >= 2 and is_last_live:
@@ -3968,12 +4060,14 @@ def fetch_vp_refs(symbol: str) -> dict:
             pw_pick = w_keys[-1]
         pw_res = _calc_vp_summary_py(wk_map[pw_pick], 800, 0.70, pw_pick)
     pon_res = None
-    full_on_blocks = [(tg, bl) for tg, bl in on_blocks if len(bl) >= 6]
-    use_on_blocks = full_on_blocks or on_blocks
-    if use_on_blocks:
-        last_tag, last_blk = use_on_blocks[-1]
-        still_open = now_in_on and (last_blk[-1]["ts"] >= now_t - 900.0)
-        pick_tag, pick_blk = use_on_blocks[-2] if (still_open and len(use_on_blocks) >= 2) else (last_tag, last_blk)
+    min_on_vol_bars = 18 if is_globex_vp else 6
+    full_on_blocks = [(tg, bl) for tg, bl in on_blocks if sum(1 for x in bl if x["v"] > 0) >= min_on_vol_bars]
+    if not full_on_blocks:
+        full_on_blocks = [(tg, bl) for tg, bl in on_blocks if sum(1 for x in bl if x["v"] > 0) >= 6]
+    if full_on_blocks:
+        last_tag, last_blk = full_on_blocks[-1]
+        still_open = now_in_on and (last_tag == cur_on_tag)
+        pick_tag, pick_blk = full_on_blocks[-2] if (still_open and len(full_on_blocks) >= 2) else (last_tag, last_blk)
         if len(pick_blk) >= 3:
             pon_res = _calc_vp_summary_py(pick_blk, 800, 0.70, pick_tag)
 
@@ -3991,13 +4085,16 @@ def fetch_vp_refs(symbol: str) -> dict:
                         continue
                     d_ny = _ny_dt(ts_t)
                     hm = d_ny.hour * 60 + d_ny.minute
-                    if hm >= 960 or hm < 570:
-                        s_ny = d_ny + dt.timedelta(days=1) if hm >= 960 else d_ny
+                    if hm >= on_start_hm and _is_non_trading_next_day(d_ny):
+                        continue
+                    if hm >= on_start_hm or hm < 570:
+                        s_ny = d_ny + dt.timedelta(days=1) if hm >= on_start_hm else d_ny
                         tag = s_ny.strftime("%Y-%m-%d")
                         tv_on.setdefault(tag, []).append({"ts": float(ts_t), "o": op_t, "h": hi_t, "l": lo_t, "c": cl_t, "v": v_t})
                 if tv_on:
-                    t_tags = sorted(tv_on)
-                    pick_tv = t_tags[-2] if (len(t_tags) >= 2 and tv_on[t_tags[-1]][-1]["ts"] >= now_t - 900.0) else t_tags[-1]
+                    t_tags = [tg for tg in sorted(tv_on) if len(tv_on[tg]) >= 6] or sorted(tv_on)
+                    still_open_tv = now_in_on and (t_tags[-1] == cur_on_tag)
+                    pick_tv = t_tags[-2] if (len(t_tags) >= 2 and still_open_tv) else t_tags[-1]
                     if len(tv_on[pick_tv]) >= 3:
                         pon_res = _calc_vp_summary_py(tv_on[pick_tv], 800, 0.70, pick_tv)
                         if pon_res:
@@ -4024,16 +4121,19 @@ def fetch_vp_refs(symbol: str) -> dict:
                     continue
                 d_ny = _ny_dt(ts_b)
                 hm = d_ny.hour * 60 + d_ny.minute
-                if hm >= 960 or hm < 570:
-                    s_ny = d_ny + dt.timedelta(days=1) if hm >= 960 else d_ny
+                if hm >= on_start_hm and _is_non_trading_next_day(d_ny):
+                    continue
+                if hm >= on_start_hm or hm < 570:
+                    s_ny = d_ny + dt.timedelta(days=1) if hm >= on_start_hm else d_ny
                     tag = s_ny.strftime("%Y-%m-%d")
                     op_b = float(rw.get("open") or cl_b)
                     hi_b = max(float(rw.get("high") or cl_b), op_b, cl_b)
                     lo_b = min(float(rw.get("low") or cl_b), op_b, cl_b)
                     bq_on.setdefault(tag, []).append({"ts": ts_b, "h": hi_b, "l": lo_b, "c": cl_b, "v": tv_b})
             if bq_on and bq_last_ts >= (bars[-1]["ts"] - 4 * 86400.0):
-                b_tags = sorted(bq_on)
-                pick_t = b_tags[-2] if (len(b_tags) >= 2 and bq_on[b_tags[-1]][-1]["ts"] >= now_t - 900.0) else b_tags[-1]
+                b_tags = [tg for tg in sorted(bq_on) if len(bq_on[tg]) >= 6] or sorted(bq_on)
+                still_open_bq = now_in_on and (b_tags[-1] == cur_on_tag)
+                pick_t = b_tags[-2] if (len(b_tags) >= 2 and still_open_bq) else b_tags[-1]
                 if len(bq_on[pick_t]) >= 3:
                     pon_res = _calc_vp_summary_py(bq_on[pick_t], 800, 0.70, pick_t)
                     if pon_res:
@@ -4041,6 +4141,12 @@ def fetch_vp_refs(symbol: str) -> dict:
                         source_lbl = f"{source_lbl} · pON: Biquote tickVolume"
         except Exception:
             pass
+
+    # Pre-score PW / PD / pON HVNs on full 30-day 5m bars so reversal % is 100% timeframe-independent across M1/M5/H1!
+    for vp_tag_k, vp_obj in (("PW", pw_res), ("PD", pd_res), ("OVN", pon_res)):
+        if vp_obj and vp_obj.get("hvns"):
+            tagged_nds = [{**nd, "src": vp_tag_k} for nd in vp_obj["hvns"]]
+            vp_obj["hvns"] = _score_hist_hvns(tagged_nds, bars, require_tested=True)
 
     # Authoritative multi-week Structural Reference Levels (guarantees exact PWH/PWL/PDH/PDL/PDC/D-O/W-O even on M1/M3 & Stage-1!)
     struct_refs: dict[str, object] = {}
@@ -4068,8 +4174,8 @@ def fetch_vp_refs(symbol: str) -> dict:
             struct_refs["w_open"] = round(float(cur_w_list[0].get("o", cur_w_list[0]["c"])), 4)
             struct_refs["w_key"] = w_keys[-1]
 
-    # Real HVNs from up to 12 earlier completed sessions (beyond PD/PW/pON, zero extra API calls!)
-    prev_hvns: list[dict] = []
+    # Real HVNs from up to 12 earlier completed sessions (pre-scored on full 30-day 5m bars!)
+    prev_hvns_raw: list[dict] = []
     if d_keys:
         pd_k_ex = pd_pick if "pd_pick" in locals() else ""
         prior_dks = [k for k in d_keys if k != pd_k_ex and k != now_dk][-12:]
@@ -4080,11 +4186,13 @@ def fetch_vp_refs(symbol: str) -> dict:
             p_lo_d = min(x["l"] for x in p_bars)
             p_hi_d = max(x["h"] for x in p_bars)
             for nd in _extract_hvns_from_bars(p_bars, p_lo_d, p_hi_d, n_bins=120, max_nodes=4):
-                prev_hvns.append({**nd, "src": p_dk[5:]})
+                prev_hvns_raw.append({**nd, "src": p_dk[5:]})
+    prev_hvns = [z for z in _score_hist_hvns(prev_hvns_raw, bars, require_tested=True) if z["pass34"]] if prev_hvns_raw else []
 
     # Real 2023-present multi-year daily HVNs (composite + yearly Y23/Y24/Y25/Y26/Y27), strictly >34% reversal rate!
     hist_spot = float(bars[-1]["c"]) if bars else 0.0
-    hist_hvns, hist_meta = _fetch_hist_hvns_2023(sym_u, hist_spot)
+    _pre_b = basis if (basis_ok and sym_u in ("XAUUSD", "XAU", "XAGUSD", "XAG")) else None
+    hist_hvns, hist_meta = _fetch_hist_hvns_2023(sym_u, hist_spot, precomputed_basis=_pre_b)
 
     out = {
         "symbol": sym_u,
@@ -4101,7 +4209,7 @@ def fetch_vp_refs(symbol: str) -> dict:
         "updated": dt.datetime.now(dt.timezone.utc).strftime("%H:%M:%S UTC"),
         "_roll_key": roll_key,
     }
-    cache_ok = bool(pd_res or pw_res or pon_res) and (sym_u not in ("USTEC", "NAS100", "US500", "SP500", "SPX", "SPXW", "XAUUSD", "XAU") or "basis->" in source_lbl)
+    cache_ok = bool(pd_res or pw_res or pon_res) and (sym_u not in ("USTEC", "NAS100", "US500", "SP500", "SPX", "SPXW", "XAUUSD", "XAU", "XAGUSD", "XAG") or "basis->" in source_lbl)
     if cache_ok:
         with LOCK:
             VP_REFS_CACHE[sym_u] = (now_t, out)
@@ -4250,6 +4358,7 @@ def _build_tradfi_desk_from_units(sym_u: str, items: list[dict], source_lbl: str
             "usd": 0,
             "side": side,
             "big": (big_q > 0 and q >= big_q),
+            "real_vol": bool(x.get("real_vol", True)),
         })
     t_first = int(items[0]["ts_ms"]) / 1000.0 if items else 0.0
     t_last = int(items[-1]["ts_ms"]) / 1000.0 if items else 0.0
@@ -4404,6 +4513,7 @@ def fetch_orderflow_desk(symbol: str) -> dict:
                 "side": "SELL" if is_sell else "BUY",
                 "buy_v": 0.0 if is_sell else q,
                 "sell_v": q if is_sell else 0.0,
+                "real_vol": bool(tr.get("real_vol", False)),
             })
         out = _build_tradfi_desk_from_units(sym_u, items, f"{src_lbl} · Live Lee-Ready Stream ({len(live_rows)} ticks)", unit_lbl, ws_live=True)
         with LOCK:
@@ -4486,6 +4596,8 @@ def fetch_orderflow_desk(symbol: str) -> dict:
                     tk_sz_dk = FUT_TICK_SIZE.get(sym_u)
                     dk_basis = (round(raw_b / tk_sz_dk) * tk_sz_dk) if tk_sz_dk else raw_b
                     dk_aligned = abs(dk_basis) >= 0.01
+            _pos_dk = sorted(x for _, _, _, _bv, _av in tail_tk for x in (_bv, _av) if x > 0)
+            _med_dk = _pos_dk[len(_pos_dk) // 2] if _pos_dk else 1.0
             for ix, (ts_ms, b_p, a_p, bv, av) in enumerate(tail_tk):
                 mid = (b_p + a_p) * 0.5 + dk_basis
                 if sym_u in FUT_TICK_SIZE:
@@ -4496,7 +4608,8 @@ def fetch_orderflow_desk(symbol: str) -> dict:
                     elif mid < prev_m - 1e-9:
                         last_buy = False
                 prev_m = mid
-                q = max(av if last_buy else bv, 1.0)
+                q_raw = max(av if last_buy else bv, 0.0)
+                q = q_raw if q_raw > 0 else (((bv + av) * 0.5) if (bv + av) > 0 else _med_dk)
                 items.append({
                     "id": ts_ms + ix,
                     "ts_ms": int(ts_ms),
@@ -4505,6 +4618,7 @@ def fetch_orderflow_desk(symbol: str) -> dict:
                     "side": "BUY" if last_buy else "SELL",
                     "buy_v": q if last_buy else 0.0,
                     "sell_v": 0.0 if last_buy else q,
+                    "real_vol": False,
                 })
             st_sfx = " · Market Closed" if not mkt_open else ""
             al_sfx = " · aligned" if dk_aligned else ""
@@ -5005,6 +5119,7 @@ def _sanitize_bars(bars: list[dict], tf_sec: int, tf_l: str, tail_limit: int = 0
             of_sym_s: str | None = str(b.get("of_sym")) if (not is_tape and b.get("of_sym")) else None
             of_unit_s: str | None = str(b.get("of_unit")) if (not is_tape and b.get("of_unit")) else None
             of_ticks_i: int | None = int(b.get("of_ticks")) if (not is_tape and b.get("of_ticks")) else None
+            of_aggr_s: str | None = str(b.get("of_aggr")) if (not is_tape and b.get("of_aggr")) else None
         except Exception:
             continue
         bk = int(ts_raw // b_sec) * b_sec
@@ -5027,6 +5142,7 @@ def _sanitize_bars(bars: list[dict], tf_sec: int, tf_l: str, tail_limit: int = 0
                 "of_sym": of_sym_s,
                 "of_unit": of_unit_s,
                 "of_ticks": of_ticks_i,
+                "of_aggr": of_aggr_s,
                 "is_tape": is_tape,
                 "_src_ts": ts_raw,
             }
@@ -5048,6 +5164,7 @@ def _sanitize_bars(bars: list[dict], tf_sec: int, tf_l: str, tail_limit: int = 0
                 cur["of_sym"] = of_sym_s
                 cur["of_unit"] = of_unit_s
                 cur["of_ticks"] = of_ticks_i
+                cur["of_aggr"] = of_aggr_s
                 cur["is_tape"] = False
                 cur["_src_ts"] = ts_raw
             elif not is_tape or cur["is_tape"]:
@@ -5076,6 +5193,8 @@ def _sanitize_bars(bars: list[dict], tf_sec: int, tf_l: str, tail_limit: int = 0
                         cur["of_unit"] = of_unit_s
                     if of_ticks_i:
                         cur["of_ticks"] = of_ticks_i
+                    if of_aggr_s:
+                        cur["of_aggr"] = of_aggr_s
                 elif of_v_f is not None and (cur.get("of_v") is None or of_v_f >= cur["of_v"]):
                     cur["of_v"] = round(of_v_f, 4)
                     if of_tbv_f is not None:
@@ -5088,6 +5207,8 @@ def _sanitize_bars(bars: list[dict], tf_sec: int, tf_l: str, tail_limit: int = 0
                         cur["of_unit"] = of_unit_s
                     if of_ticks_i:
                         cur["of_ticks"] = of_ticks_i
+                    if of_aggr_s:
+                        cur["of_aggr"] = of_aggr_s
                 cur["v"] = round(max(cur["v"], vl), 4 if max(cur["v"], vl) < 100 else 2)
                 cur["is_tape"] = bool(cur["is_tape"] and is_tape)
     out = []
@@ -5114,6 +5235,8 @@ def _sanitize_bars(bars: list[dict], tf_sec: int, tf_l: str, tail_limit: int = 0
             row["of_unit"] = r["of_unit"]
         if (not r["is_tape"]) and r.get("of_ticks"):
             row["of_ticks"] = r["of_ticks"]
+        if (not r["is_tape"]) and r.get("of_aggr"):
+            row["of_aggr"] = r["of_aggr"]
         if r["is_tape"]:
             row["is_tape"] = True
         out.append(row)
@@ -11636,6 +11759,10 @@ def _enrich_bars_with_tradfi_subbars(sym_u: str, tf_l: str, tf_sec: int, bars: l
                 ys = _extract_yh_sub_bars(_yh_fetch_sub(yh_vol_sym, q_sub, cookie_hdr, 8.0 if tail_only else 35.0, 7.0))
                 if tf_l == "m1":
                     ym = ys
+                elif tf_l == "m5":
+                    # Also fetch authoritative 5m exchange volume (CME NQ=F / ES=F / ^SPX / SIP) so CFD bars match exact CME contracts even when Yahoo 1m misses trailing bars!
+                    q_m5 = "interval=5m&range=5d&includePrePost=true" if tail_only else "interval=5m&range=30d&includePrePost=true"
+                    ym = _extract_yh_sub_bars(_yh_fetch_sub(yh_vol_sym, q_m5, cookie_hdr, 12.0 if tail_only else 90.0, 7.0))
             elif tf_l in ("m15", "m30", "h1"):
                 q_sub = "interval=5m&range=5d&includePrePost=true" if tail_only else "interval=1m&range=5d&includePrePost=true"
                 ys = _extract_yh_sub_bars(_yh_fetch_sub(yh_vol_sym, q_sub, cookie_hdr, 20.0 if tail_only else 45.0, 7.0))
@@ -11688,25 +11815,39 @@ def _enrich_bars_with_tradfi_subbars(sym_u: str, tf_l: str, tf_sec: int, bars: l
     tv_1m_by_bk = _bucket_rows(tv_1m)
     yh_sub_by_bk = _bucket_rows(yh_sub)
 
-    # Scale OANDA bridge ticks to real CME contracts on overlapping buckets for NQ=F / ES=F / GC=F
+    # Scale OANDA bridge ticks to real CME contracts on overlapping buckets for NQ=F / ES=F / GC=F (require >=3 overlaps + clamp!)
     bridge_scale = 1.0
-    if sym_u in ("USTEC", "NAS100", "NQ", "US500", "SP500", "ES", "GOLD", "GC"):
+    bridge_valid = False
+    _is_cme_fut_alias = sym_u in ("USTEC", "NAS100", "NQ", "US500", "SP500", "ES", "GOLD", "GC")
+    if _is_cme_fut_alias:
         ov_pairs: list[tuple[float, float]] = []
-        all_bks = sorted(set(yh_sub_by_bk) & set(tv_main_bk))[-30:]
-        for bk in all_bks:
-            yv = sum(x[5] for x in yh_sub_by_bk[bk])
+        yh_ref_v: dict[int, float] = {}
+        for bk, r in yh_main_bk.items():
+            if r[5] > 0:
+                yh_ref_v[bk] = r[5]
+        for bk, slist in yh_sub_by_bk.items():
+            sv_y = sum(x[5] for x in slist)
+            if sv_y > 0:
+                yh_ref_v[bk] = sv_y
+        for bk in sorted(set(yh_ref_v) & set(tv_main_bk))[-30:]:
+            yv = yh_ref_v[bk]
             ov = tv_main_bk[bk][5]
             if yv > 0 and ov > 0:
                 ov_pairs.append((yv, ov))
-        if not ov_pairs:
-            for bk in sorted(set(yh_sub_by_bk) & set(tv_1m_by_bk))[-30:]:
-                yv = sum(x[5] for x in yh_sub_by_bk[bk])
+        if len(ov_pairs) < 3:
+            for bk in sorted(set(yh_ref_v) & set(tv_1m_by_bk))[-30:]:
+                yv = yh_ref_v[bk]
                 ov = sum(x[5] for x in tv_1m_by_bk[bk])
                 if yv > 0 and ov > 0:
                     ov_pairs.append((yv, ov))
-        if ov_pairs:
-            bridge_scale = _median_ratio(ov_pairs)
+        if len(ov_pairs) >= 3:
+            bridge_scale = max(0.05, min(500.0, _median_ratio(ov_pairs)))
+            bridge_valid = True
 
+    _is_cfd_tick_feed = (
+        sym_u in ("USTEC", "NAS100", "US500", "SP500", "SPX", "SPXW", "XAUUSD", "XAU", "XAGUSD", "XAG")
+        or (sym_u in CAPITAL_EPIC_MAP and bool(FEEDS.get("capital_api_key")))
+    )
     prev_c = 0.0
     enriched = 0
     for b in bars:
@@ -11721,29 +11862,32 @@ def _enrich_bars_with_tradfi_subbars(sym_u: str, tf_l: str, tf_sec: int, bars: l
         sub_list = yh_sub_by_bk.get(bk)
         sub_scale = 1.0
         used_tv_sub = False
+        yh_main_row = yh_main_bk.get(bk)
         if not sub_list and tv_1m_by_bk.get(bk):
             sub_list = tv_1m_by_bk[bk]
-            sub_scale = bridge_scale if sym_u in ("USTEC", "NAS100", "NQ", "US500", "SP500", "ES", "GOLD", "GC") else 1.0
+            sub_scale = bridge_scale if (_is_cme_fut_alias and bridge_valid) else 1.0
             used_tv_sub = True
 
         # Ensure candle volume b["v"] is real non-zero whenever CME / OANDA / Cboe BZX has real volume
         cur_v = 0.0 if b.get("is_tape") else max(0.0, float(b.get("v") or 0.0))
         if cur_v <= 0:
-            if sub_list:
+            if yh_main_row and yh_main_row[5] > 0:
+                cur_v = yh_main_row[5]
+            elif sub_list:
                 cur_v = sum(x[5] for x in sub_list) * sub_scale
             elif bk in tv_main_bk:
-                tv_sc = bridge_scale if sym_u in ("USTEC", "NAS100", "NQ", "US500", "SP500", "ES", "GOLD", "GC") else 1.0
+                tv_sc = bridge_scale if (_is_cme_fut_alias and bridge_valid) else 1.0
                 cur_v = tv_main_bk[bk][5] * tv_sc
-            elif bk in yh_main_bk:
-                cur_v = yh_main_bk[bk][5]
             if cur_v > 0:
                 b.pop("is_tape", None)
                 b["v"] = round(cur_v, 2)
-        elif sym_u in ("USTEC", "NAS100", "NQ", "US500", "SP500", "ES", "GOLD", "GC") and sub_list and not used_tv_sub:
+        elif _is_cme_fut_alias and sub_list and not used_tv_sub:
             # Prefer real CME traded contract count over broker tickVolume for index/gold futures display
             cme_v = sum(x[5] for x in sub_list)
             if cme_v > 0:
                 cur_v = cme_v
+        elif yh_main_row and yh_main_row[5] > 0 and sym_u not in ("SPX", "SPXW", "XAUUSD", "XAU", "XAGUSD", "XAG"):
+            cur_v = yh_main_row[5]
 
         if sub_list:
             tot_v = 0.0
@@ -11768,47 +11912,85 @@ def _enrich_bars_with_tradfi_subbars(sym_u: str, tf_l: str, tf_sec: int, bars: l
                     vw_px = bl + frac * b_rng
                 else:
                     vw_px = (bh + bl + bc) / 3.0
+                # If tv_1m provided the buy/sell split & VWAP while Yahoo 5m has exact CME/SIP volume for this exact bucket, anchor volume to Yahoo 5m!
+                buy_ratio = max(0.0, min(1.0, buy_v / tot_v))
+                anchored_yh = False
+                if used_tv_sub and yh_main_row and yh_main_row[5] > 0:
+                    tot_v = float(yh_main_row[5])
+                    buy_v = tot_v * buy_ratio
+                    anchored_yh = True
+                eff_unit = unit_lbl
+                eff_sym = of_sym_lbl if (not used_tv_sub or anchored_yh) else tv_sym
+                if used_tv_sub and (not anchored_yh) and _is_cme_fut_alias and (not bridge_valid):
+                    eff_unit = "ticks"
+                elif sym_u in ("SPX", "SPXW") and tot_v < 100000:
+                    eff_unit = "ticks"
                 b["of_v"] = round(tot_v, 2)
                 b["of_tbv"] = round(min(tot_v, max(0.0, buy_v)), 2)
                 b["of_vwap"] = round(max(bl, min(bh, vw_px)), 4)
-                b["of_sym"] = tv_sym if used_tv_sub else of_sym_lbl
-                b["of_unit"] = unit_lbl
+                b["of_sym"] = eff_sym
+                b["of_unit"] = eff_unit
                 b["of_aggr"] = "ohlc_est"
-                # Keep canonical candle volume b["v"] aligned with real exchange volume (eliminates Yahoo->Biquote 5x-14000x cliff in HUD/SVP/Histogram!)
-                if (not used_tv_sub) and sym_u not in ("SPX", "SPXW", "XAUUSD", "XAU", "XAGUSD", "XAG"):
+                # Keep canonical candle volume b["v"] aligned with real exchange volume (eliminates Yahoo->Biquote/Capital cliffs in Histogram/RVOL!)
+                if (not used_tv_sub or anchored_yh or (_is_cme_fut_alias and bridge_valid)) and sym_u not in ("SPX", "SPXW", "XAUUSD", "XAU", "XAGUSD", "XAG"):
                     b["v"] = round(tot_v, 2)
                     b.pop("is_tape", None)
                 enriched += 1
                 prev_c = bc
                 continue
 
-        # Priority 2: TV main bar (OANDA:XAUUSD, Cboe BZX extended hours, SP:SPX) or bar's own real volume
+        # Priority 1.5: Exact Yahoo 5m/15m exchange volume (CME contracts / ^SPX shares / SIP shares) when sub-bars missed this bucket!
+        if yh_main_row and yh_main_row[5] > 0:
+            _, so, sh, sl, sc, sv = yh_main_row
+            bf = _ohlc_tick_path_buy_frac(so, sh, sl, sc, prev_c)
+            vw_px = (bh + bl + bc) / 3.0
+            b["of_v"] = round(sv, 2)
+            b["of_tbv"] = round(min(sv, max(0.0, sv * bf)), 2)
+            b["of_vwap"] = round(max(bl, min(bh, vw_px)), 4)
+            b["of_sym"] = of_sym_lbl
+            b["of_unit"] = "ticks" if (sym_u in ("SPX", "SPXW") and sv < 100000) else unit_lbl
+            b["of_aggr"] = "ohlc_est"
+            if sym_u not in ("SPX", "SPXW", "XAUUSD", "XAU", "XAGUSD", "XAG"):
+                b["v"] = round(sv, 2)
+                b.pop("is_tape", None)
+            enriched += 1
+            prev_c = bc
+            continue
+
+        # Priority 2: TV main bar (OANDA:XAUUSD, Cboe BZX extended hours, SP:SPX) or bar's own volume (honestly labeled!)
         eff_v = cur_v
         src_row = tv_main_bk.get(bk) if (eff_v <= 0 or sym_u in ("XAUUSD", "XAU", "XAGUSD", "XAG")) else None
         if src_row and src_row[5] > 0:
             _, so, sh, sl, sc, sv = src_row
-            tv_sc = bridge_scale if sym_u in ("USTEC", "NAS100", "NQ", "US500", "SP500", "ES", "GOLD", "GC") else 1.0
+            tv_sc = bridge_scale if (_is_cme_fut_alias and bridge_valid) else 1.0
             eff_v = sv * tv_sc
             bf = _ohlc_tick_path_buy_frac(so, sh, sl, sc, prev_c)
             if b.get("is_tape"):
                 b.pop("is_tape", None)
                 b["v"] = round(eff_v, 2)
             vw_px = ((bh + bl + bc) / 3.0)
+            eff_unit_tv = unit_lbl
+            if _is_cme_fut_alias and not bridge_valid:
+                eff_unit_tv = "ticks"
+            elif sym_u in ("SPX", "SPXW") and eff_v < 100000:
+                eff_unit_tv = "ticks"
             b["of_v"] = round(eff_v, 2)
             b["of_tbv"] = round(min(eff_v, max(0.0, eff_v * bf)), 2)
             b["of_vwap"] = round(max(bl, min(bh, vw_px)), 4)
             b["of_sym"] = tv_sym
-            b["of_unit"] = unit_lbl
+            b["of_unit"] = eff_unit_tv
             b["of_aggr"] = "ohlc_est"
             enriched += 1
         elif eff_v > 0:
             bf = _ohlc_tick_path_buy_frac(bo, bh, bl, bc, prev_c)
             vw_px = (bh + bl + bc) / 3.0
+            # Never mislabel raw broker CFD tickVolume (e.g. 73 SPX AH ticks or 55 Capital NVDA ticks) as exchange shares/contracts!
+            is_raw_cfd = _is_cfd_tick_feed and (sym_u not in ("NQ", "ES", "GOLD", "GC"))
             b["of_v"] = round(eff_v, 2)
             b["of_tbv"] = round(min(eff_v, max(0.0, eff_v * bf)), 2)
             b["of_vwap"] = round(max(bl, min(bh, vw_px)), 4)
-            b["of_sym"] = of_sym_lbl
-            b["of_unit"] = unit_lbl
+            b["of_sym"] = "CFD:ticks" if is_raw_cfd else of_sym_lbl
+            b["of_unit"] = "ticks" if (is_raw_cfd or (sym_u in ("SPX", "SPXW") and eff_v < 100000)) else unit_lbl
             b["of_aggr"] = "ohlc_est"
             enriched += 1
         prev_c = bc
@@ -11828,11 +12010,16 @@ def _enrich_bars_with_tradfi_subbars(sym_u: str, tf_l: str, tf_sec: int, bars: l
                 b_rng = bh - bl
                 buy_frac = max(0.02, min(0.98, sl["buy"] / max(sl["tot"], 1e-9)))
                 # Keep real exchange volume (CME contracts / SIP shares / broker ticks) while replacing buy/sell ratio & VWAP with TRUE ECN ticks!
+                prev_of_unit = str(b.get("of_unit") or "")
+                used_raw_ticks = False
                 base_v = float(b.get("of_v") or 0.0)
                 if base_v <= 0:
                     base_v = 0.0 if b.get("is_tape") else float(b.get("v") or 0.0)
+                    if base_v > 0 and _is_cfd_tick_feed and sym_u not in ("NQ", "ES", "GOLD", "GC"):
+                        used_raw_ticks = True
                 if base_v <= 0:
                     base_v = float(sl["ticks"])
+                    used_raw_ticks = True
                     b.pop("is_tape", None)
                     b["v"] = round(base_v, 2)
                 s_lo = sl["lo"]
@@ -11847,8 +12034,8 @@ def _enrich_bars_with_tradfi_subbars(sym_u: str, tf_l: str, tf_sec: int, bars: l
                 b["of_tbv"] = round(min(base_v, max(0.0, base_v * buy_frac)), 2)
                 b["of_vwap"] = round(max(bl, min(bh, vw_px)), 4)
                 b["of_sym"] = f"ECN:{duka_sym_used}"
-                # SPX after-hours bars hold Biquote CFD ticks (~100-700), NOT composite ^SPX millions of shares — label honestly!
-                b["of_unit"] = "ticks" if (sym_u in ("SPX", "SPXW") and base_v < 100000) else unit_lbl
+                # Never upgrade raw tick volumes back into "contracts" or "shares"!
+                b["of_unit"] = "ticks" if (used_raw_ticks or prev_of_unit == "ticks" or (sym_u in ("SPX", "SPXW") and base_v < 100000)) else unit_lbl
                 b["of_ticks"] = int(sl["ticks"])
                 b["of_aggr"] = "quote_rule"
                 tick_ov += 1
@@ -11913,7 +12100,7 @@ def _spx_matched_basis(ref_bars: list[dict], now_t: float, fallback_spot: float 
     sx_t = float(q_sx.get("regularMarketTime") or 0.0)
     if sx_px <= 0:
         return 0.0, ""
-    if (not rth_open) and es_open and sx_t > 0:
+    if (not rth_open) and sx_t > 0:
         best = min(ref_bars, key=lambda b: abs(float(b["ts"]) - sx_t))
         if abs(float(best["ts"]) - sx_t) <= 600.0 and float(best["c"]) > 0 and abs(sx_px - float(best["c"])) / float(best["c"]) < 0.04:
             return sx_px - float(best["c"]), " (basis->^SPX@RTH)"
@@ -12219,8 +12406,18 @@ def fetch_superchart_candles(symbol: str, tf: str = "m5", tail_only: bool = Fals
                             r_cand = bq_norm[0]["c"] / ov["c"]
                             if 0.96 <= r_cand <= 1.04:
                                 h_rat = r_cand
+                        v_rat = 1.0
+                        ov_vpairs = [
+                            (bq_b["v"], yh_b["v"])
+                            for bq_b in bq_norm[:40]
+                            if bq_b.get("v", 0) > 0
+                            for yh_b in (min(hist_bars, key=lambda x: abs(x["ts"] - bq_b["ts"])),)
+                            if abs(yh_b["ts"] - bq_b["ts"]) <= max(tf_sec, 300) and yh_b.get("v", 0) > 0
+                        ]
+                        if len(ov_vpairs) >= 3:
+                            v_rat = max(0.00001, min(1000.0, _median_ratio(ov_vpairs)))
                         prefix = [
-                            {"ts": b["ts"], "o": b["o"] * h_rat, "h": b["h"] * h_rat, "l": b["l"] * h_rat, "c": b["c"] * h_rat, "v": b["v"]}
+                            {"ts": b["ts"], "o": b["o"] * h_rat, "h": b["h"] * h_rat, "l": b["l"] * h_rat, "c": b["c"] * h_rat, "v": round(b["v"] * v_rat, 2)}
                             for b in older
                         ]
                 combined = prefix + bq_norm
@@ -12936,8 +13133,8 @@ def fetch_cvd_series(symbol: str, tf: str = "m5") -> dict:
 
             yh_layers_map: dict[str, list[tuple[str, str, float, float]]] = {
                 "m1":  [("1m", "interval=1m&range=5d&includePrePost=true", 15.0, 10.0)],
-                "m3":  [("1m", "interval=1m&range=5d&includePrePost=true", 20.0, 10.0)],
-                "m5":  [("1m", "interval=1m&range=5d&includePrePost=true", 20.0, 10.0)],
+                "m3":  [("5m", "interval=5m&range=14d&includePrePost=true", 90.0, 10.0), ("1m", "interval=1m&range=5d&includePrePost=true", 20.0, 10.0)],
+                "m5":  [("5m", "interval=5m&range=30d&includePrePost=true", 120.0, 12.0), ("1m", "interval=1m&range=5d&includePrePost=true", 20.0, 10.0)],
                 "m15": [("5m", "interval=5m&range=60d&includePrePost=true", 300.0, 12.0), ("1m", "interval=1m&range=5d&includePrePost=true", 20.0, 10.0)],
                 "m30": [("5m", "interval=5m&range=60d&includePrePost=true", 300.0, 12.0), ("1m", "interval=1m&range=5d&includePrePost=true", 20.0, 10.0)],
                 "h1":  [("15m", "interval=15m&range=60d&includePrePost=true", 300.0, 12.0), ("1m", "interval=1m&range=5d&includePrePost=true", 20.0, 10.0)],
@@ -13077,8 +13274,8 @@ def fetch_cvd_series(symbol: str, tf: str = "m5") -> dict:
                         k = (r[0] // b_sec) * b_sec
                         tv_b[k] = tv_b.get(k, 0.0) + r[5]
                 pairs = [(yh_b[k], tv_b[k]) for k in sorted(set(yh_b) & set(tv_b))[-30:]]
-                if pairs:
-                    bridge_sc = _median_ratio(pairs)
+                if len(pairs) >= 3:
+                    bridge_sc = max(0.05, min(500.0, _median_ratio(pairs)))
 
             is_tv_primary = sym_u in ("XAUUSD", "XAU", "XAGUSD", "XAG")
             yh_1m_bks = {(r[0] // b_sec) * b_sec for r in yh_1m_rows} if (yh_1m_rows and not is_tv_primary) else set()
@@ -13106,29 +13303,43 @@ def fetch_cvd_series(symbol: str, tf: str = "m5") -> dict:
                 duka_sym_cvd, duka_ticks_c = _fetch_duka_jetta_recent_ticks(sym_u, ref_end_ts=(ref_ts_c or None), n_hours=n_hr_cvd, max_probe_back=(6 if IS_CLOUD else 12))
                 if duka_ticks_c:
                     d_aggs_c, d_fp_c = _aggregate_duka_ticks(duka_ticks_c, b_sec)
+                    _is_tick_native_c = sym_u in ("XAUUSD", "XAU", "XAGUSD", "XAG")
                     for bk_i, sl in d_aggs_c.items():
                         if sl["ticks"] < 2:
                             continue
                         bks = str(bk_i)
-                        # Scale tick delta to real candle volume ratio if CME/SIP bucket exists, else keep tick volume
-                        scale_c = 1.0
-                        if bks in fp_map and sl["tot"] > 0:
-                            orig_tot = float(fp_map[bks][4] or 0.0) + float(fp_map[bks][5] or 0.0)
-                            if orig_tot > 0:
-                                scale_c = orig_tot / sl["tot"]
-                        d_v = sl["d_run"] * scale_c
-                        d_hi = max(sl["d_hi"] * scale_c, 0.0, d_v)
-                        d_lo = min(sl["d_lo"] * scale_c, 0.0, d_v)
-                        deltas[bks] = round(d_v, 2)
-                        ohlc_off[bks] = [round(d_v, 2), round(d_hi, 2), round(d_lo, 2)]
-                        if bk_i in d_fp_c:
+                        has_orig_fp = bks in fp_map and sl["tot"] > 0
+                        orig_tot = (float(fp_map[bks][4] or 0.0) + float(fp_map[bks][5] or 0.0)) if has_orig_fp else 0.0
+                        if orig_tot > 0:
+                            scale_c = orig_tot / sl["tot"]
+                            d_v = sl["d_run"] * scale_c
+                            d_hi = max(sl["d_hi"] * scale_c, 0.0, d_v)
+                            d_lo = min(sl["d_lo"] * scale_c, 0.0, d_v)
+                            deltas[bks] = round(d_v, 2)
+                            ohlc_off[bks] = [round(d_v, 2), round(d_hi, 2), round(d_lo, 2)]
+                            if bk_i in d_fp_c:
+                                f_r = list(d_fp_c[bk_i])
+                                f_r[1] = round(f_r[1] * scale_c, 2)
+                                f_r[3] = round(f_r[3] * scale_c, 2)
+                                f_r[4] = round(sl["buy"] * scale_c, 2)
+                                f_r[5] = round(sl["sell"] * scale_c, 2)
+                                fp_map[bks] = f_r
+                            duka_tick_bks += 1
+                        elif _is_tick_native_c:
+                            d_v = sl["d_run"]
+                            d_hi = max(sl["d_hi"], 0.0, d_v)
+                            d_lo = min(sl["d_lo"], 0.0, d_v)
+                            deltas[bks] = round(d_v, 2)
+                            ohlc_off[bks] = [round(d_v, 2), round(d_hi, 2), round(d_lo, 2)]
+                            if bk_i in d_fp_c:
+                                fp_map[bks] = list(d_fp_c[bk_i])
+                            duka_tick_bks += 1
+                        elif bk_i in d_fp_c:
+                            # mode=7: Ratio-only ECN quote-rule (NEVER leaks unscaled raw quote-depth into contracts/shares volume or SPX deltas!)
+                            bf_c = max(0.02, min(0.98, sl["buy"] / max(sl["tot"], 1e-9)))
                             f_r = list(d_fp_c[bk_i])
-                            f_r[1] = round(f_r[1] * scale_c, 2)
-                            f_r[3] = round(f_r[3] * scale_c, 2)
-                            f_r[4] = round(sl["buy"] * scale_c, 2)
-                            f_r[5] = round(sl["sell"] * scale_c, 2)
-                            fp_map[bks] = f_r
-                        duka_tick_bks += 1
+                            fp_map[bks] = [f_r[0], 0.0, f_r[2], 0.0, round(bf_c, 4), round(1.0 - bf_c, 4), 7]
+                            duka_tick_bks += 1
                     if duka_tick_bks > 0:
                         res_tags.append(f"ECN-tick({duka_tick_bks})")
 

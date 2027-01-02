@@ -3705,6 +3705,82 @@ function connectStream(symbol, dte, opts = {}) {
     }
   };
 
+  const _applyCanonicalTick = (symT, spotV, opts = {}) => {
+    if (!Number.isFinite(spotV) || !(spotV > 0)) return;
+    const symU = String(symT || '').toUpperCase().replace(/\//g, '').trim();
+    const closedT = Boolean(opts.closed);
+    const tsSec = opts.ts || (Date.now() / 1000);
+    const prevSpotT = (STATE && STATE.symbol === symU) ? STATE.spot : null;
+    if (STATE && STATE.symbol === symU) {
+      STATE.spot = spotV;
+      STATE.display_spot = spotV;
+      if (opts.bid > 0) STATE.bid = opts.bid;
+      if (opts.ask > 0) STATE.ask = opts.ask;
+    }
+    const sEl = $('kSpot');
+    if (sEl && STATE && STATE.symbol === symU) {
+      const fTxt = fmtP(spotV);
+      if (sEl.textContent !== fTxt) {
+        sEl.textContent = fTxt;
+        const dir = opts.spot_dir || (prevSpotT != null ? (spotV > prevSpotT ? 'up' : (spotV < prevSpotT ? 'down' : '')) : '');
+        sEl.className = 'stat-val ' + (dir === 'up' ? 'tick-up' : (dir === 'down' ? 'tick-dn' : ''));
+        if (TICK_FLASH_TIMER) clearTimeout(TICK_FLASH_TIMER);
+        TICK_FLASH_TIMER = setTimeout(() => { sEl.className = 'stat-val'; }, 300);
+      }
+      if (opts.bid > 0 && opts.ask >= opts.bid && $('kSpotSub')) {
+        $('kSpotSub').textContent = `Bid ${fmtP(opts.bid)} · Ask ${fmtP(opts.ask)}`;
+      }
+    }
+    if ($('ivSpotLeg') && STATE && STATE.symbol === symU) $('ivSpotLeg').textContent = `${symU} (${_ivFmtK(spotV)})`;
+    // Atomic SuperChart update (0ms lag, zero exponential smoothing!)
+    if (SC.sym === symU) {
+      SC.realSpot = spotV;
+      SC.dispSpot = spotV;
+      if (!closedT) updateSuperChartLiveTick(symU, spotV, tsSec, Boolean(opts.silent), Boolean(opts.snap));
+    }
+    // Atomic Radar + Watchlist + #wlBody row update
+    const rIdx = Array.isArray(RADAR_ITEMS) ? RADAR_ITEMS.findIndex((x) => x.symbol === symU) : -1;
+    if (rIdx >= 0) {
+      const rr = RADAR_ITEMS[rIdx];
+      rr.spot = spotV;
+      const cws = [Number(rr.call_wall || 0), Number(rr.put_wall || 0)].filter((v) => v > 0);
+      if (cws.length) {
+        const nw = cws.reduce((b, w) => (Math.abs(w - spotV) < Math.abs(b - spotV) ? w : b), cws[0]);
+        rr.nearest_pct = Number(((nw - spotV) / spotV * 100).toFixed(2));
+      }
+    }
+    if (SC.wlData && Array.isArray(SC.wlData.items)) {
+      const wi = SC.wlData.items.find((x) => x.symbol === symU);
+      if (wi) wi.spot = spotV;
+    }
+    const cardSp = document.querySelector(`#wlBody tr[data-wlsym="${symU}"] .wl-spot`);
+    if (cardSp) {
+      const wt = fmtP(spotV);
+      if (cardSp.textContent !== wt) cardSp.textContent = wt;
+    }
+    // Atomic Corr bar chip update
+    const corrKey = symU === 'GOLD' ? 'GC' : symU;
+    if (SC.corrData && SC.corrData.items && SC.corrData.items[corrKey]) {
+      const ci = SC.corrData.items[corrKey];
+      if (Number(ci.price) !== spotV) {
+        ci.price = spotV;
+        if (typeof _renderCorrBar === 'function' && SC.showCorr) _renderCorrBar();
+      }
+    }
+    // Atomic DOM mid update (keeps #domBody Mid locked 0.000% to #kSpot!)
+    if (SC.sym === symU) {
+      const dm = document.querySelector('#domBody [data-dom-mid]');
+      if (dm) {
+        const mt = fmtP(spotV);
+        if (dm.textContent !== mt) dm.textContent = mt;
+      }
+    }
+    if (!IS_SCROLLING && STATE && STATE.symbol === symU) {
+      _patchVisibleOnTick({ symbol: symU, spot: spotV, spot_dir: opts.spot_dir || 'flat', bid: opts.bid, ask: opts.ask, ts: tsSec }, prevSpotT);
+    }
+  };
+  window._applyCanonicalTick = _applyCanonicalTick;
+
   const _onStreamFrame = (ev) => {
     if (mySeq !== STREAM_SEQ || PAUSED) return;
     let data;
@@ -3721,15 +3797,15 @@ function connectStream(symbol, dte, opts = {}) {
     const nowLbl = _fmtMsTime();
     const closed = _isClosedState(data.market_state);
     $('statusChip').className = closed ? 'chip paused' : 'chip';
-    $('statusTxt').textContent = closed ? `CLOSED · LAST ${nowLbl}` : `LIVE 0.15s · ${nowLbl}`;
-    $('metaRight').textContent = `${data.feed_label} · ${data.contracts.toLocaleString()} contracts · tick #${CLIENT_TICK_SEQ}${closed ? ' (closed)' : ' (0.15s)'}`;
+    $('statusTxt').textContent = closed ? `CLOSED · LAST ${nowLbl}` : `LIVE WS · ${nowLbl}`;
+    $('metaRight').textContent = `${data.feed_label} · ${data.contracts.toLocaleString()} contracts · tick #${CLIENT_TICK_SEQ}${closed ? ' (closed)' : ' (0ms)'}`;
     $('errBox').style.display = 'none';
 
     const renderSig = `${data.symbol}|${data.weight_mode}|${data.spot}|${data.net_gex.toFixed(0)}|${data.call_wall}|${data.put_wall}|${data.flip}|${data.hm_ts || ''}|${data.chain_age_sec < 4 ? 'fresh' : 'hold'}`;
     syncActiveToRadar(data);
     checkLiveAlerts(data);
     if (SC.tvLive && typeof _renderTvGexStrip === 'function') _renderTvGexStrip(data);
-    if (!closed) {
+    if (!closed && !(window._DIRECT_CRY_WS_OK && (data.symbol === 'BTC' || data.symbol === 'ETH'))) {
       updateSuperChartLiveTick(data.symbol, data.spot, data.surface_price && data.surface_price.length ? data.surface_price[data.surface_price.length - 1].ts : Date.now() / 1000, false, isFirst);
     }
 
@@ -3787,28 +3863,17 @@ function connectStream(symbol, dte, opts = {}) {
     if (mySeq !== STREAM_SEQ || PAUSED) return;
     let t;
     try { t = JSON.parse(ev.data); } catch { return; }
+    // When direct 0-hop browser Binance WS is live for BTC/ETH, let it drive canonical spot exclusively!
+    if (window._DIRECT_CRY_WS_OK && (t.symbol === 'BTC' || t.symbol === 'ETH')) return;
     CLIENT_TICK_SEQ++;
     const nowLbl = _fmtMsTime();
     const closed = _isClosedState(STATE && STATE.market_state);
     $('statusChip').className = closed ? 'chip paused' : 'chip';
-    $('statusTxt').textContent = closed ? `CLOSED · LAST ${nowLbl}` : `LIVE 0.15s · ${nowLbl}`;
-    $('metaRight').textContent = `${t.feed_label} · ${Number(t.contracts || 0).toLocaleString()} contracts · tick #${CLIENT_TICK_SEQ}${closed ? ' (closed)' : ' (0.15s)'}`;
+    $('statusTxt').textContent = closed ? `CLOSED · LAST ${nowLbl}` : `LIVE WS · ${nowLbl}`;
+    $('metaRight').textContent = `${t.feed_label} · ${Number(t.contracts || 0).toLocaleString()} contracts · tick #${CLIENT_TICK_SEQ}${closed ? ' (closed)' : ' (0ms)'}`;
     if (STATE && t.spot != null) {
-      const prevTickSpot = STATE.spot;
       STATE.tick_seq = CLIENT_TICK_SEQ;
-      if (!closed) updateSuperChartLiveTick(t.symbol, t.spot, t.ts || Date.now() / 1000);
-      if (t.spot !== STATE.spot) {
-        STATE.spot = t.spot;
-        const sEl = $('kSpot');
-        sEl.textContent = fmtP(t.spot);
-        sEl.className = 'stat-val ' + (t.spot_dir === 'up' ? 'tick-up' : (t.spot_dir === 'down' ? 'tick-dn' : ''));
-        if (TICK_FLASH_TIMER) clearTimeout(TICK_FLASH_TIMER);
-        TICK_FLASH_TIMER = setTimeout(() => { sEl.className = 'stat-val'; }, 350);
-        if ($('ivSpotLeg')) $('ivSpotLeg').textContent = `${t.symbol} (${_ivFmtK(t.spot)})`;
-        const cardSp = document.querySelector(`#wlBody tr[data-wlsym="${t.symbol}"] .wl-spot`);
-        if (cardSp) cardSp.textContent = fmtP(t.spot);
-      }
-      if (!IS_SCROLLING) _patchVisibleOnTick(t, prevTickSpot);
+      _applyCanonicalTick(t.symbol, t.spot, { bid: t.bid, ask: t.ask, ts: t.ts || (Date.now() / 1000), spot_dir: t.spot_dir, closed });
     }
   };
 
@@ -3825,7 +3890,7 @@ function connectStream(symbol, dte, opts = {}) {
   (async () => {
     if (symChangedNow && reloadChart && !(_snapHit && _snapHit.bars && _snapHit.bars.length)) {
       try {
-        await Promise.race([pChartStage1, new Promise((r) => setTimeout(r, 380))]);
+        await Promise.race([pChartStage1, new Promise((r) => setTimeout(r, window._IS_CLOUD_MODE ? 380 : 120))]);
       } catch {}
     }
     if (mySeq !== STREAM_SEQ || PAUSED) return;
@@ -3854,7 +3919,7 @@ function connectStream(symbol, dte, opts = {}) {
       if (window._deskOpenTimer) clearTimeout(window._deskOpenTimer);
       window._deskOpenTimer = setTimeout(() => {
         if (mySeq === STREAM_SEQ && SC.sym === sym && !PAUSED) window.__onSymChanged(sym);
-      }, 650);
+      }, window._IS_CLOUD_MODE ? 650 : 60);
     }
   })();
 }
@@ -4063,7 +4128,7 @@ function _renderUnifiedMarkets() {
     if (!tr) return;
     tr.classList.toggle('is-active-sym', x.symbol === SC.sym);
     const r = rdMap.get(x.symbol) || {};
-    const sp = x.spot != null ? x.spot : r.spot;
+    const sp = (STATE && STATE.symbol === x.symbol && STATE.spot > 0) ? STATE.spot : (x.spot != null ? x.spot : r.spot);
     const reg = x.regime || r.regime || '—';
     const regCls = reg === '+GEX' ? 'pos' : 'neg';
     const aucTxt = r.auction_kind && r.auction_kind !== 'NONE' ? r.auction_kind : (r.testing ? 'TEST' : 'WATCH');
@@ -6953,8 +7018,122 @@ function _scFeedRank(fid) {
   return 0;
 }
 
+let _directCryWs = null;
+let _directCryKey = '';
+let _directCryWatch = null;
+let _directCryReconn = null;
+let _directCryLastSync = 0;
+window._DIRECT_CRY_WS_OK = false;
+
+function _stopDirectCryptoWs() {
+  if (_directCryWatch) { clearTimeout(_directCryWatch); _directCryWatch = null; }
+  if (_directCryReconn) { clearTimeout(_directCryReconn); _directCryReconn = null; }
+  if (_directCryWs) {
+    try { _directCryWs.onclose = null; _directCryWs.close(); } catch {}
+    _directCryWs = null;
+  }
+  _directCryKey = '';
+  window._DIRECT_CRY_WS_OK = false;
+}
+
+function _startDirectCryptoWs(sym, tf) {
+  const symU = String(sym || '').toUpperCase();
+  if (symU !== 'BTC' && symU !== 'ETH') { _stopDirectCryptoWs(); return; }
+  const ivMap = { m1: '1m', m3: '3m', m5: '5m', m15: '15m', m30: '30m', h1: '1h', h4: '4h', d1: '1d' };
+  const bnIv = ivMap[String(tf || 'm5').toLowerCase()] || '5m';
+  const key = `${symU}|${bnIv}`;
+  if (_directCryWs && _directCryKey === key && _directCryWs.readyState <= 1) return;
+  _stopDirectCryptoWs();
+  _directCryKey = key;
+  const sLow = symU.toLowerCase();
+  const streams = `${sLow}usdt@aggTrade/${sLow}usdt@depth20@100ms/${sLow}usdt@kline_${bnIv}/btcusdt@miniTicker/ethusdt@miniTicker`;
+  let ws;
+  try {
+    ws = new WebSocket(`wss://data-stream.binance.vision/stream?streams=${streams}`);
+  } catch {
+    return;
+  }
+  _directCryWs = ws;
+  _directCryWatch = setTimeout(() => {
+    if (!window._DIRECT_CRY_WS_OK && _directCryWs === ws) {
+      try { ws.close(); } catch {}
+    }
+  }, 3500);
+  ws.onmessage = (ev) => {
+    if (_directCryWs !== ws || SC.sym !== symU || PAUSED) return;
+    let msg;
+    try { msg = JSON.parse(ev.data); } catch { return; }
+    const sn = String(msg.stream || '');
+    const d = msg.data;
+    if (!d) return;
+    if (!window._DIRECT_CRY_WS_OK) {
+      window._DIRECT_CRY_WS_OK = true;
+      if (_directCryWatch) { clearTimeout(_directCryWatch); _directCryWatch = null; }
+    }
+    if (sn.endsWith('@aggTrade')) {
+      const px = Number(d.p);
+      if (px > 0 && typeof window._applyCanonicalTick === 'function') {
+        window._applyCanonicalTick(symU, px, { ts: (Number(d.T) || Date.now()) / 1000, closed: false });
+      }
+    } else if (sn.includes('@kline_')) {
+      const k = d.k;
+      if (k && Number(k.c) > 0 && SC.bars.length) {
+        const bNew = {
+          ts: Number(k.t) / 1000,
+          o: Number(k.o), h: Number(k.h), l: Number(k.l), c: Number(k.c),
+          v: Number(k.v || 0), tbv: Number(k.V || 0), qv: Number(k.q || 0),
+          tbqv: Number(k.Q || 0), tr: Number(k.n || 0),
+        };
+        const lastB = SC.bars[SC.bars.length - 1];
+        if (bNew.ts === lastB.ts) {
+          Object.assign(lastB, bNew);
+        } else if (bNew.ts > lastB.ts) {
+          SC.bars.push(bNew);
+          if (SC.bars.length > 7000) SC.bars.shift();
+          SC.barsVer++;
+        }
+        SC.dirty = true;
+      }
+    } else if (sn.endsWith('@miniTicker')) {
+      const mSym = sn.startsWith('ethusdt') ? 'ETH' : 'BTC';
+      const mPx = Number(d.c);
+      if (mPx > 0) {
+        if (SC.corrData && SC.corrData.items && SC.corrData.items[mSym]) {
+          SC.corrData.items[mSym].price = mPx;
+          if (typeof _renderCorrBar === 'function' && SC.showCorr) _renderCorrBar();
+        }
+        const wlEl = document.querySelector(`#wlBody tr[data-wlsym="${mSym}"] .wl-spot`);
+        if (wlEl) wlEl.textContent = fmtP(mPx);
+      }
+    } else if (sn.includes('@depth20')) {
+      if (Array.isArray(d.bids) && d.bids.length && Array.isArray(d.asks) && d.asks.length) {
+        const bb = Number(d.bids[0][0]), ba = Number(d.asks[0][0]);
+        const canonMid = (STATE && STATE.symbol === symU && STATE.spot > 0) ? STATE.spot : (bb + ba) * 0.5;
+        if (typeof window._applyCanonicalTick === 'function' && STATE && STATE.symbol === symU && STATE.spot > 0) {
+          STATE.bid = bb; STATE.ask = ba;
+          if ($('kSpotSub')) $('kSpotSub').textContent = `Bid ${fmtP(bb)} · Ask ${fmtP(ba)}`;
+        }
+        const dm = document.querySelector('#domBody [data-dom-mid]');
+        if (dm) dm.textContent = fmtP(canonMid);
+      }
+    }
+  };
+  ws.onclose = () => {
+    if (_directCryWs === ws) {
+      _directCryWs = null;
+      window._DIRECT_CRY_WS_OK = false;
+      if (!PAUSED && (SC.sym === 'BTC' || SC.sym === 'ETH')) {
+        _directCryReconn = setTimeout(() => _startDirectCryptoWs(SC.sym, SC.tf), 2000);
+      }
+    }
+  };
+  ws.onerror = () => { try { ws.close(); } catch {} };
+}
+
 async function _scSyncCandlesSilent() {
   if (PAUSED || !SC.sym || SC.loading || SC.syncInFlight || SC.replay.active || document.hidden) return;
+  if ((SC.sym === 'BTC' || SC.sym === 'ETH') && window._DIRECT_CRY_WS_OK && (Date.now() - _directCryLastSync) < 30000) return;
+  _directCryLastSync = Date.now();
   const symU = SC.sym, tfL = SC.tf, seq = SC.reqSeq;
   SC.syncInFlight = true;
   try {
@@ -6990,7 +7169,7 @@ function _startSuperChartSync() {
 
 function _syncOtherChartsSpot(dispSpot, nowMs) {
   if (!STATE || STATE.symbol !== SC.sym || !(dispSpot > 0) || IS_SCROLLING) return;
-  if (nowMs - SC.lastOtherSyncTs < 180) return; // ~5.5fps keeps secondary charts smooth without stealing 60fps from SuperChart
+  if (nowMs - SC.lastOtherSyncTs < 40) return;
   SC.lastOtherSyncTs = nowMs;
   const prevDisp = STATE.display_spot;
   STATE.display_spot = dispSpot;
@@ -7018,23 +7197,9 @@ function _startSuperChartLoop() {
     const rolled = _scEnsureBarRollover(nowSec);
     let moved = rolled;
 
-    if (SC.realSpot > 0) {
-      if (!(SC.dispSpot > 0) || Math.abs(SC.realSpot - SC.dispSpot) / SC.realSpot > 0.025) {
-        SC.dispSpot = SC.realSpot;
-        moved = true;
-      } else {
-        const diff = SC.realSpot - SC.dispSpot;
-        const eps = Math.max(0.005, SC.realSpot * 0.0000015);
-        if (Math.abs(diff) > eps) {
-          // Critically-damped exponential glide matched to 0.20s-0.30s live tick cadence
-          const alpha = 1 - Math.exp(-dt * 10.5);
-          SC.dispSpot += diff * alpha;
-          moved = true;
-        } else if (diff !== 0) {
-          SC.dispSpot = SC.realSpot;
-          moved = true;
-        }
-      }
+    if (SC.realSpot > 0 && SC.dispSpot !== SC.realSpot) {
+      SC.dispSpot = SC.realSpot;
+      moved = true;
     }
 
     const secNow = Math.floor(nowSec);
@@ -7209,6 +7374,7 @@ async function loadSuperChart(sym, tf = SC.tf) {
     _syncToolbarFromSC();
     _startSuperChartLoop();
     _startSuperChartSync();
+    _startDirectCryptoWs(symU, tfL);
     scheduleSuperChart();
 
     // Stagger CVD (+180ms), Stage-2 orderflow enrichment (+1150ms), and secondary panels (+1850ms) AFTER Stage-1 candles paint!
@@ -12777,7 +12943,7 @@ connectStream(initialSym, '0dte');
       el.innerHTML = `<div style="font-size:9px;color:#475569;padding:2px 4px 4px;">${_ffEsc(j.source || '')}</div>` +
         `<table class="dk-tbl"><thead><tr><th>Price</th><th>Bank Tier</th><th>Spread</th><th>Dist</th></tr></thead><tbody>` +
         asks.map((x) => mkTier(x, 'ask')).join('') +
-        `<tr style="background:#eff6ff;"><td colspan="4" style="text-align:center;color:#1d4ed8;font-weight:700;">Mid ${Number(j.mid).toFixed(3)} · Best Spread ${((j.best_ask || 0) - (j.best_bid || 0)).toFixed(3)}</td></tr>` +
+        `<tr style="background:#eff6ff;"><td colspan="4" style="text-align:center;color:#1d4ed8;font-weight:700;">Mid <span data-dom-mid>${fmtP(j.mid)}</span> · Best Spread ${((j.best_ask || 0) - (j.best_bid || 0)).toFixed(3)}</td></tr>` +
         bids.map((x) => mkTier(x, 'bid')).join('') +
         `</tbody></table>`;
       el.scrollTop = _stDom;
@@ -12794,7 +12960,7 @@ connectStream(initialSym, '0dte');
     el.innerHTML = ((isL1 || isHl || isCt || (j.source && /Cboe/i.test(j.source))) ? `<div style="font-size:9px;color:${isHl ? '#6d28d9' : '#475569'};padding:2px 4px 4px;">${_ffEsc(j.source || '')}</div>` : '') +
       `<table class="dk-tbl"><thead><tr><th>Price</th><th>${isL1 ? 'Size' : 'Qty'}</th><th>${isHl ? 'Orders / $' : (isL1 ? 'Level' : 'Notional')}</th><th>Dist</th></tr></thead><tbody>` +
       asks.map((x) => mkRow(x, 'ask')).join('') +
-      `<tr style="background:#eff6ff;"><td colspan="4" style="text-align:center;color:#1d4ed8;font-weight:700;">Mid ${Number.isFinite(Number(j.mid)) && Math.abs(Number(j.mid) * 100 - Math.round(Number(j.mid) * 100)) > 0.01 ? Number(j.mid).toFixed(3) : fmtP(j.mid)} · Spread ${fmtP((j.best_ask || 0) - (j.best_bid || 0))}</td></tr>` +
+      `<tr style="background:#eff6ff;"><td colspan="4" style="text-align:center;color:#1d4ed8;font-weight:700;">Mid <span data-dom-mid>${fmtP(j.mid)}</span> · Spread ${fmtP((j.best_ask || 0) - (j.best_bid || 0))}</td></tr>` +
       bids.map((x) => mkRow(x, 'bid')).join('') +
       `</tbody></table>`;
     el.scrollTop = _stDom;

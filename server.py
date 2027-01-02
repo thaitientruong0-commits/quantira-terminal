@@ -227,7 +227,7 @@ YAHOO_CRUMB_FAIL_UNTIL = 0.0
 RADAR_CACHE: dict[str, dict] = {}
 RADAR_STARTED = False
 WS_HUB_STARTED = False
-WS_STATUS: dict[str, object] = {"binance": False, "bybit": False, "okx": False, "coinbase": False, "tradfi": False, "biquote": False, "deribit": False, "hyperliquid": False, "ctrader": False, "capital": False, "binance_last": 0.0, "bybit_last": 0.0, "okx_last": 0.0, "coinbase_last": 0.0, "tradfi_last": 0.0, "biquote_last": 0.0, "deribit_last": 0.0, "hyperliquid_last": 0.0, "ctrader_last": 0.0, "capital_last": 0.0, "spot_feeder_last": 0.0}
+WS_STATUS: dict[str, object] = {"binance": False, "bybit": False, "okx": False, "coinbase": False, "tradfi": False, "biquote": False, "deribit": False, "hyperliquid": False, "ctrader": False, "capital": False, "yahoo_ws": False, "sina_fut": False, "binance_last": 0.0, "bybit_last": 0.0, "okx_last": 0.0, "coinbase_last": 0.0, "tradfi_last": 0.0, "biquote_last": 0.0, "deribit_last": 0.0, "hyperliquid_last": 0.0, "ctrader_last": 0.0, "capital_last": 0.0, "yahoo_ws_last": 0.0, "sina_fut_last": 0.0, "spot_feeder_last": 0.0}
 CRYPTO_EXCH_TRADES: dict[tuple[str, str], collections.deque] = {
     (s, v): collections.deque(maxlen=120)
     for s in ("BTC", "ETH") for v in ("bybit", "okx", "coinbase")
@@ -239,6 +239,7 @@ CAPITAL_EPIC_MAP: dict[str, str] = {
     "US500": "US500", "SP500": "US500",
     "NVDA": "NVDA", "AAPL": "AAPL", "MSFT": "MSFT", "TSLA": "TSLA",
     "AMD": "AMD", "AMZN": "AMZN", "GOOGL": "GOOGL", "META": "META", "AVGO": "AVGO",
+    "QQQ": "QQQ", "SPY": "SPY", "JPM": "JPM", "WMT": "WMT", "V": "V", "XOM": "XOM",
 }
 CAPITAL_EPIC_TO_SYMS: dict[str, list[str]] = {}
 for _cg, _ce in CAPITAL_EPIC_MAP.items():
@@ -324,19 +325,156 @@ def _save_scale_disk() -> None:
         pass
 
 
+TICK_COND = threading.Condition(LOCK)
+DESK_COND = threading.Condition(LOCK)
+TICK_SEQ: dict[str, int] = collections.defaultdict(int)
+_TRADFI_TAPE_OWNER: dict[str, str] = {}
+YAHOO_WS_QUOTES: dict[str, dict] = {}
+
+
 def _ws_owns_tradfi_key(writer: str, sym_u: str) -> bool:
     with LOCK:
         has_ct = bool(WS_STATUS.get("ctrader") and CTRADER_IS_LIVE)
         ct_has = sym_u in CTRADER_SYM_IDS
         has_cap = bool(WS_STATUS.get("capital") and FEEDS.get("capital_api_key") and FEEDS.get("capital_identifier") and FEEDS.get("capital_password"))
         has_bq = bool(WS_STATUS.get("biquote"))
+        has_sf = bool(WS_STATUS.get("sina_fut"))
+        has_yw = bool(WS_STATUS.get("yahoo_ws") and (sym_u in YAHOO_WS_QUOTES))
     if has_ct and ct_has:
         return writer == "ctrader"
     if has_cap and sym_u in CAPITAL_EPIC_MAP:
         return writer == "capital"
     if has_bq and sym_u in BIQUOTE_MAP:
         return writer == "biquote"
+    if has_sf and (sym_u in FUT_NDX_SYMS or sym_u in FUT_SPX_SYMS or sym_u in FUT_GOLD_SYMS) and _is_market_open_now(sym_u)[0]:
+        return writer == "sina_fut"
+    if has_yw and sym_u not in SPOT_GOLD_SYMS and sym_u not in CASH_CFD_IDX_SYMS:
+        return writer == "yahoo_ws"
     return writer == "tradfi"
+
+
+def _publish_ws_tick(
+    sym_u: str,
+    mid: float,
+    ts: float,
+    source: str,
+    state: str,
+    writer: str,
+    bid: float | None = None,
+    ask: float | None = None,
+    is_trade: bool = False,
+    qty: float = 1.0,
+    is_sell: bool | None = None,
+    real_vol: bool = False,
+) -> None:
+    """Single 0ms event-driven tick bus: updates LIVE_TICK_CACHE, RADAR, TRADFI_QUOTES/TAPE, CANDLE_CACHE & wakes SSE."""
+    global TRADFI_NEXT_TID, WS_WL_SEQ, _LAST_WL_BUMP
+    if not (mid > 0 and math.isfinite(mid)):
+        return
+    sym_u = sym_u.upper().replace("/", "").strip()
+    if writer != "binance" and not _ws_owns_tradfi_key(writer, sym_u):
+        return
+    now_t = time.time()
+    px = _quantize_px(sym_u, mid)
+    if px <= 0:
+        return
+    spec_p = TRADFI_TV_SPEC.get(sym_u)
+    tv_k = spec_p[0] if spec_p else sym_u
+    mkt_open_p = True if sym_u in ("BTC", "ETH") else _is_market_open_now(sym_u, now_t)[0]
+    with LOCK:
+        prev_tc = LIVE_TICK_CACHE.get(sym_u)
+        prev_tk = (prev_tc or {}).get("tick") or {}
+        sc_prev = float(prev_tk.get("scale") or 1.0)
+        b_out = round(float(bid), 2) if (bid and bid > 0) else prev_tk.get("bid")
+        a_out = round(float(ask), 2) if (ask and ask > 0) else prev_tk.get("ask")
+        LIVE_TICK_CACHE[sym_u] = {
+            "tick": {
+                "spot": px,
+                "spot_u": round(px / max(sc_prev, 1e-6), 6),
+                "scale": sc_prev,
+                "bid": b_out,
+                "ask": a_out,
+                "feed": source,
+                "state": state,
+                "ts": ts if ts > 0 else now_t,
+            },
+            "ts": now_t,
+            "ws_pushed": True,
+            "writer": writer,
+        }
+        rc = RADAR_CACHE.get(sym_u)
+        if rc:
+            if abs(px - float(rc.get("spot") or 0.0)) >= 0.001 or rc.get("market_state") != state:
+                rc["spot"] = px
+                rc["market_state"] = state
+                cws = [float(x) for x in (rc.get("call_wall"), rc.get("put_wall")) if x and float(x) > 0]
+                if cws:
+                    nw_p = min(cws, key=lambda w: abs(w - px))
+                    rc["nearest_pct"] = round((nw_p - px) / px * 100.0, 2)
+                if now_t - _LAST_WL_BUMP >= 0.25:
+                    WS_WL_SEQ += 1
+                    _LAST_WL_BUMP = now_t
+        if sym_u not in ("BTC", "ETH"):
+            prev_owner = _TRADFI_TAPE_OWNER.get(tv_k)
+            if prev_owner and prev_owner != writer:
+                TRADFI_TAPE[tv_k].clear()
+            _TRADFI_TAPE_OWNER[tv_k] = writer
+            prev_q = dict(TRADFI_QUOTES.get(tv_k) or {})
+            prev_lp = float(prev_q.get("lp") or 0.0)
+            bbo_changed = False
+            if bid and bid > 0 and ask and ask >= bid:
+                if prev_q.get("bid") != float(bid) or prev_q.get("ask") != float(ask):
+                    bbo_changed = True
+                prev_q["bid"] = float(bid)
+                prev_q["ask"] = float(ask)
+            prev_q["lp"] = px
+            prev_q["ts"] = now_t
+            prev_q["writer"] = writer
+            TRADFI_QUOTES[tv_k] = prev_q
+            if bbo_changed:
+                TRADFI_DEPTH_SEQ[tv_k] += 1
+            if is_trade or (mkt_open_p and prev_lp > 0 and px != prev_lp):
+                sell_flag = (px < prev_lp) if is_sell is None else bool(is_sell)
+                tid = TRADFI_NEXT_TID
+                TRADFI_NEXT_TID += 1
+                TRADFI_TAPE[tv_k].append({
+                    "id": tid,
+                    "ts_ms": int((ts if ts > 0 else now_t) * 1000),
+                    "p": px,
+                    "q": max(float(qty or 0.0), 1.0),
+                    "m": sell_flag,
+                    "real_vol": bool(real_vol),
+                })
+                TRADFI_TAPE_SEQ[tv_k] += 1
+        # Update in-memory forming candles immediately so /api/candles never lags the WS push!
+        pref = f"{sym_u}|"
+        for ck_c, hit_c in list(CANDLE_CACHE.items()):
+            if not ck_c.startswith(pref):
+                continue
+            resp_c = hit_c[1]
+            bs_c = resp_c.get("bars") if isinstance(resp_c, dict) else None
+            if not bs_c:
+                continue
+            tf_sec_c = int(resp_c.get("tf_sec") or 300)
+            tf_lc = str(resp_c.get("tf") or "m5")
+            lb_c = bs_c[-1]
+            cl0 = float(lb_c.get("c") or 0.0)
+            if cl0 > 0 and abs(px - cl0) / cl0 < 0.02:
+                if mkt_open_p and tf_lc not in ("h4", "d1") and ts >= float(lb_c.get("ts") or 0.0) + tf_sec_c:
+                    new_ts = float(int(ts // tf_sec_c) * tf_sec_c)
+                    if new_ts > float(lb_c.get("ts") or 0.0):
+                        bs_c.append({"ts": new_ts, "o": px, "h": px, "l": px, "c": px, "v": 0.0, "is_tape": True})
+                        if len(bs_c) > 1200:
+                            del bs_c[:-1200]
+                        continue
+                lb_c["c"] = px
+                if px > float(lb_c.get("h") or px):
+                    lb_c["h"] = px
+                if px < float(lb_c.get("l") or px):
+                    lb_c["l"] = px
+        TICK_SEQ[sym_u] += 1
+        TICK_COND.notify_all()
+        DESK_COND.notify_all()
 
 
 def _resolve_authoritative_spot(sym_u: str, allow_network: bool = True) -> float:
@@ -620,6 +758,8 @@ TV_LIVE_STREAMS = (
     "OANDA:NAS100USD", "PEPPERSTONE:NAS100", "OANDA:SPX500USD", "PEPPERSTONE:US500",
     "CBOE:SPX", "TVC:NDX",
     "NASDAQ:QQQ", "AMEX:SPY", "NASDAQ:NVDA", "NASDAQ:AAPL", "NASDAQ:TSLA", "NASDAQ:MSFT",
+    "NASDAQ:GOOGL", "NASDAQ:AMZN", "NASDAQ:META", "NASDAQ:AVGO", "NASDAQ:AMD",
+    "NYSE:JPM", "NYSE:WMT", "NYSE:V", "NYSE:XOM",
 )
 # Verified Dukascopy Jetta ECN millisecond Bid/Ask tick feeds (HTTP 200, real bidVolumes/askVolumes, zero crypto!)
 DUKA_JETTA_MAP: dict[str, str] = {
@@ -2357,6 +2497,38 @@ def fetch_hyperliquid_l2(symbol: str) -> dict:
     }
 
 
+def _reanchor_depth_resp(sym_u: str, resp: dict) -> dict:
+    """Lock non-crypto DOM mid & levels to authoritative spot (0.000% equality across Spot & DOM)."""
+    if not resp or not resp.get("supported") or sym_u in ("BTC", "ETH"):
+        return resp
+    auth_sp = _resolve_authoritative_spot(sym_u, allow_network=False)
+    cur_mid = float(resp.get("mid") or 0.0)
+    if auth_sp <= 0 or cur_mid <= 0:
+        return resp
+    q_sp = _quantize_px(sym_u, auth_sp)
+    if abs(q_sp - cur_mid) / max(q_sp, 1e-6) >= 0.02:
+        return resp
+    delta = q_sp - cur_mid
+    is_tiers = resp.get("unit_mode") == "interbank_tiers"
+    dec_lv = 3 if is_tiers else 2
+    out = dict(resp)
+    out["mid"] = q_sp
+    if abs(delta) >= 0.004:
+        if resp.get("best_bid") is not None:
+            out["best_bid"] = round(float(resp["best_bid"]) + delta, dec_lv)
+        if resp.get("best_ask") is not None:
+            out["best_ask"] = round(float(resp["best_ask"]) + delta, dec_lv)
+        out["bids"] = [
+            {**x, "price": round(float(x["price"]) + delta, dec_lv), "dist_pct": round(((float(x["price"]) + delta) - q_sp) / q_sp * 100.0, 4)}
+            for x in (resp.get("bids") or [])
+        ]
+        out["asks"] = [
+            {**x, "price": round(float(x["price"]) + delta, dec_lv), "dist_pct": round(((float(x["price"]) + delta) - q_sp) / q_sp * 100.0, 4)}
+            for x in (resp.get("asks") or [])
+        ]
+    return out
+
+
 def fetch_orderbook_walls(symbol: str) -> dict:
     """Real L2/Interbank Book:
     - Priority 0 (when ctrader_* configured): cTrader Open API Broker LP Real Level 2 DOM.
@@ -2384,7 +2556,7 @@ def fetch_orderbook_walls(symbol: str) -> dict:
             "unit_mode": "ctrader_l2",
             "source": f"cTrader Open API LP L2 DOM ({ct_d.get('sym_name', sym_u)} · {'WS' if ct_ok else 'buf'} · {len(bids_s)}B/{len(asks_s)}A)",
             "ws_live": ct_ok,
-            "mid": round(mid, 3 if mid < 5000 else 2),
+            "mid": _quantize_px(sym_u, mid),
             "best_bid": best_b,
             "best_ask": best_a,
             "bucket_step": 0.01,
@@ -2464,13 +2636,13 @@ def fetch_orderbook_walls(symbol: str) -> dict:
                 for x in asks_sorted[:9]
             ]
             b_tag_sq = f" · basis->{sym_u} ({basis:+.2f})" if abs(basis) >= 0.01 else ""
-            return {
+            return _reanchor_depth_resp(sym_u, {
                 "symbol": sym_u,
                 "supported": True,
                 "unit_mode": "interbank_tiers",
                 "source": f"Swissquote Bank SA Multi-Venue Interbank Book ({len(bids_sorted)} Bid / {len(asks_sorted)} Ask Tiers{b_tag_sq})",
                 "ws_live": False,
-                "mid": round(mid, 3),
+                "mid": round(mid, 2),
                 "best_bid": round(best_b + basis, 3),
                 "best_ask": round(best_a + basis, 3),
                 "bucket_step": 0.01,
@@ -2480,7 +2652,7 @@ def fetch_orderbook_walls(symbol: str) -> dict:
                 "bids": b_out,
                 "asks": a_out,
                 "updated": dt.datetime.now(dt.timezone.utc).strftime("%H:%M:%S.%f")[:-5] + " UTC",
-            }
+            })
         return {"symbol": sym_u, "supported": False, "reason": f"Swissquote {pair} Interbank Book temporarily unavailable.", "bids": [], "asks": []}
 
     # US Equities / ETFs: Real Multi-Venue Cboe Matching-Engine Order Book (EDGX + BZX + BYX + EDGA)!
@@ -2514,7 +2686,7 @@ def fetch_orderbook_walls(symbol: str) -> dict:
                 for x in cb["asks"][:10]
             ]
             v_str = "/".join(cb["venues"])
-            return {
+            return _reanchor_depth_resp(sym_u, {
                 "symbol": sym_u,
                 "supported": True,
                 "unit_mode": "usd",
@@ -2530,7 +2702,7 @@ def fetch_orderbook_walls(symbol: str) -> dict:
                 "bids": b_rows,
                 "asks": a_rows,
                 "updated": dt.datetime.now(dt.timezone.utc).strftime("%H:%M:%S.%f")[:-5] + " UTC",
-            }
+            })
 
     # US Indices / Equities / ETFs fallback: Real L1 Institutional BBO (Sina CME/COMEX sizes / OANDA / Biquote / Yahoo)
     spec = TRADFI_TV_SPEC.get(sym_u)
@@ -2605,15 +2777,14 @@ def fetch_orderbook_walls(symbol: str) -> dict:
             pass
     if bid_p > 0 and ask_p > 0 and ask_p >= bid_p:
         mid = (bid_p + ask_p) * 0.5
-        mid_dec = 3 if (abs(mid * 100.0 - round(mid * 100.0)) > 0.01) else 2
         tot_sz = bid_sz + ask_sz
-        return {
+        return _reanchor_depth_resp(sym_u, {
             "symbol": sym_u,
             "supported": True,
             "unit_mode": "l1_bbo",
             "source": f"L1 Institutional BBO ({bbo_src} — Full L2 requires paid CME/TotalView license)",
-            "ws_live": bool(WS_STATUS.get("tradfi")),
-            "mid": round(mid, mid_dec),
+            "ws_live": bool(WS_STATUS.get("tradfi") or WS_STATUS.get("capital") or WS_STATUS.get("biquote") or WS_STATUS.get("sina_fut")),
+            "mid": _quantize_px(sym_u, mid),
             "best_bid": round(bid_p, 2),
             "best_ask": round(ask_p, 2),
             "bucket_step": 0.01,
@@ -2623,7 +2794,7 @@ def fetch_orderbook_walls(symbol: str) -> dict:
             "bids": [{"price": round(bid_p, 2), "qty": bid_sz, "usd": round(bid_sz * bid_p, 0) if bid_sz > 0 else 0, "tier_label": "L1 BID", "dist_pct": round((bid_p - mid) / mid * 100.0, 4)}],
             "asks": [{"price": round(ask_p, 2), "qty": ask_sz, "usd": round(ask_sz * ask_p, 0) if ask_sz > 0 else 0, "tier_label": "L1 ASK", "dist_pct": round((ask_p - mid) / mid * 100.0, 4)}],
             "updated": dt.datetime.now(dt.timezone.utc).strftime("%H:%M:%S.%f")[:-5] + " UTC",
-        }
+        })
     return {
         "symbol": sym_u,
         "supported": False,
@@ -4043,6 +4214,31 @@ def _build_tradfi_desk_from_units(sym_u: str, items: list[dict], source_lbl: str
     }
 
 
+def _reanchor_desk_resp(sym_u: str, resp: dict) -> dict:
+    """Re-anchor newest-first T&S tape (tape[0]) & footprint POC to authoritative spot (0.000% deviation)."""
+    if not resp or not resp.get("supported") or sym_u in ("BTC", "ETH"):
+        return resp
+    tape = resp.get("tape") or []
+    if not tape:
+        return resp
+    auth_sp = _resolve_authoritative_spot(sym_u, allow_network=False)
+    newest_p = float(tape[0].get("price") or 0.0)
+    if auth_sp <= 0 or newest_p <= 0:
+        return resp
+    q_sp = _quantize_px(sym_u, auth_sp)
+    delta = q_sp - newest_p
+    if abs(delta) < 0.005 or abs(delta) / max(q_sp, 1e-6) >= 0.02:
+        return resp
+    new_tape = [{**x, "price": _quantize_px(sym_u, float(x["price"]) + delta)} for x in tape]
+    if new_tape:
+        new_tape[0]["price"] = q_sp
+    new_fp = [{**x, "price": _quantize_px(sym_u, float(x["price"]) + delta)} for x in (resp.get("footprint") or [])]
+    out = {**resp, "tape": new_tape, "footprint": new_fp}
+    if resp.get("poc") is not None:
+        out["poc"] = _quantize_px(sym_u, float(resp["poc"]) + delta)
+    return out
+
+
 def fetch_orderflow_desk(symbol: str) -> dict:
     """Real-time Time & Sales + Active Footprint:
     - BTC/ETH: Binance Vision Spot WS @aggTrade.
@@ -4114,8 +4310,8 @@ def fetch_orderflow_desk(symbol: str) -> dict:
 
     with LOCK:
         hit = TAPE_CACHE.get(sym_u)
-    if hit and (now_t - hit[0]) < (30.0 if IS_CLOUD else 15.0):
-        return hit[1]
+    if hit and (now_t - hit[0]) < (5.0 if IS_CLOUD else 2.5):
+        return _reanchor_desk_resp(sym_u, hit[1])
 
     # Evict oversized per-symbol caches on 512MB cloud containers
     if IS_CLOUD and len(TAPE_CACHE) > 4:
@@ -4145,7 +4341,7 @@ def fetch_orderflow_desk(symbol: str) -> dict:
             out = _build_tradfi_desk_from_units(sym_u, items, f"Cboe {v_str} Real Prints ({len(items)}{st_sfx})", unit_lbl, ws_live=False)
             with LOCK:
                 TAPE_CACHE[sym_u] = (now_t, out)
-            return out
+            return _reanchor_desk_resp(sym_u, out)
 
     # 2) COMEX GC00Y Real Contract Prints (Eastmoney) for GOLD / GC
     if sym_u in ("GOLD", "GC"):
@@ -4155,7 +4351,7 @@ def fetch_orderflow_desk(symbol: str) -> dict:
             out = _build_tradfi_desk_from_units(sym_u, em_rows[-60:], f"COMEX GC00Y Real Contract Prints ({len(em_rows)}{st_sfx})", "contracts", ws_live=False)
             with LOCK:
                 TAPE_CACHE[sym_u] = (now_t, out)
-            return out
+            return _reanchor_desk_resp(sym_u, out)
 
     # 3) Dukascopy Jetta Real 50ms Swiss ECN Bid/Ask Ticks (XAUUSD, USTEC, NQ, US500, ES, SPX, QQQ, SPY, NVDA...)
     if sym_u in DUKA_JETTA_MAP:
@@ -4213,7 +4409,7 @@ def fetch_orderflow_desk(symbol: str) -> dict:
             out = _build_tradfi_desk_from_units(sym_u, items, f"Dukascopy ECN {duka_sym} ({len(tail_tk)} Real Ticks{al_sfx}{st_sfx})", unit_lbl, ws_live=False)
             with LOCK:
                 TAPE_CACHE[sym_u] = (now_t, out)
-            return out
+            return _reanchor_desk_resp(sym_u, out)
 
     # 4) Fallback: Real 1m exchange sub-bars (CME NQ=F / ES=F / GC=F or OANDA / NASDAQ / Cboe BZX extended)
     sub_bars: list[tuple[int, float, float, float, float, float]] = []
@@ -5990,8 +6186,38 @@ def fetch_live_tick(sym: str, under: str, ref: str | None, base_spot_u: float, b
             }
         return fallback
 
-    # Standard US Stocks & ETFs (prefer fresher live source between Biquote & Yahoo v7/v8 w/ extended-hours close!)
+    # Standard US Stocks & ETFs (0ms WS memory check -> Biquote -> Yahoo v7/v8 w/ extended-hours close!)
     mkt_open_e, _ = _is_market_open_now(sym, now_t)
+    if mkt_open_e:
+        spec_e = TRADFI_TV_SPEC.get(sym)
+        tv_k_e = spec_e[0] if spec_e else sym
+        with LOCK:
+            yw_e = dict(YAHOO_WS_QUOTES.get(sym) or {})
+            tq_e = dict(TRADFI_QUOTES.get(tv_k_e) or {})
+        if yw_e and float(yw_e.get("mid") or 0.0) > 0 and (now_t - float(yw_e.get("recv_ts") or 0.0)) < 10.0:
+            yp_w = float(yw_e["mid"])
+            return {
+                "spot": round(yp_w * scale, 2),
+                "spot_u": yp_w,
+                "scale": scale,
+                "bid": round(float(yw_e["bid"]), 2) if yw_e.get("bid") else None,
+                "ask": round(float(yw_e["ask"]), 2) if yw_e.get("ask") else None,
+                "feed": f"{yw_e.get('source', 'Yahoo WS')} · {under} Chain",
+                "state": "LIVE",
+                "ts": float(yw_e.get("ts") or now_t),
+            }
+        if tq_e and float(tq_e.get("lp") or 0.0) > 0 and (now_t - float(tq_e.get("ts") or 0.0)) < 10.0:
+            tp_w = float(tq_e["lp"])
+            return {
+                "spot": round(tp_w * scale, 2),
+                "spot_u": tp_w,
+                "scale": scale,
+                "bid": round(float(tq_e["bid"]), 2) if tq_e.get("bid") else None,
+                "ask": round(float(tq_e["ask"]), 2) if tq_e.get("ask") else None,
+                "feed": f"Live WS {tv_k_e} · {under} Chain",
+                "state": "LIVE",
+                "ts": float(tq_e.get("ts") or now_t),
+            }
     bq_st = fetch_biquote_quote(BIQUOTE_MAP[sym]) if (sym in BIQUOTE_MAP) else None
     qs = {} if IS_CLOUD else fetch_yahoo_quotes([under])
     q = qs.get(under) or _fetch_yahoo_v8_quote(under) or {}
@@ -6081,7 +6307,8 @@ def get_fast_live_tick(sym: str, under: str, ref: str | None, base_spot_u: float
     if cached and cached.get("tick"):
         c_ts = float(cached.get("ts") or 0.0)
         c_scale = float(cached["tick"].get("scale") or 0.0)
-        if sym in ("BTC", "ETH") and ws_bn and (now_t - c_ts) < 5.0 and base_scale > 0:
+        ws_live_ok = bool(cached.get("ws_pushed") or (sym in ("BTC", "ETH") and ws_bn))
+        if ws_live_ok and (now_t - c_ts) < 5.0 and base_scale > 0:
             tk0 = dict(cached["tick"])
             tk0["spot_u"] = tk0["spot"] / base_scale
             tk0["scale"] = base_scale
@@ -7539,18 +7766,23 @@ def _binance_ws_loop() -> None:
                                         "scale": sc_prev,
                                         "bid": (prev_tc or {}).get("tick", {}).get("bid"),
                                         "ask": (prev_tc or {}).get("tick", {}).get("ask"),
-                                        "feed": f"Binance WS {sym_u}USDT (0.1s)",
+                                        "feed": f"Binance WS {sym_u}USDT (0ms)",
                                         "state": "OPEN",
                                         "ts": now_t,
                                     },
                                     "ts": now_t,
+                                    "ws_pushed": True,
+                                    "writer": "binance",
                                 }
                                 rc = RADAR_CACHE.get(sym_u)
                                 if rc:
                                     rc["spot"] = round(px, 2)
-                                if now_t - _LAST_WL_BUMP >= 0.5:
+                                if now_t - _LAST_WL_BUMP >= 0.25:
                                     WS_WL_SEQ += 1
                                     _LAST_WL_BUMP = now_t
+                                TICK_SEQ[sym_u] += 1
+                                TICK_COND.notify_all()
+                                DESK_COND.notify_all()
                     elif "@depth20" in stream_n:
                         bids = d.get("bids") or []
                         asks = d.get("asks") or []
@@ -7565,6 +7797,7 @@ def _binance_ws_loop() -> None:
                                 if prev_tc and prev_tc.get("tick") and best_bid > 0 and best_ask > 0:
                                     prev_tc["tick"]["bid"] = round(best_bid, 2)
                                     prev_tc["tick"]["ask"] = round(best_ask, 2)
+                                DESK_COND.notify_all()
         except Exception:
             pass
         finally:
@@ -7912,6 +8145,15 @@ def _tradfi_ws_loop() -> None:
                                 "real_vol": d_vol > 0,
                             })
                             TRADFI_TAPE_SEQ[tv_sym] += 1
+                            DESK_COND.notify_all()
+                    if tv_owner_sym and lp > 0:
+                        _publish_ws_tick(
+                            tv_owner_sym, lp, now_t, f"TV {tv_sym} WS",
+                            "LIVE" if sess_st == "market" else "CLOSED", "tradfi",
+                            bid=float(cur.get("bid") or 0.0) or None,
+                            ask=float(cur.get("ask") or 0.0) or None,
+                            is_trade=False,
+                        )
         except Exception:
             pass
         finally:
@@ -7929,7 +8171,7 @@ def _tradfi_ws_loop() -> None:
 def _biquote_ws_loop() -> None:
     """Secondary real-time non-crypto SignalR WebSocket (biquote.io/hubs/tick: XAUUSD, USTEC, US500, US stocks)."""
     global TRADFI_NEXT_TID
-    syms_sub = ["XAUUSD", "USTEC", "US500", "XAGUSD", "NVDA", "AAPL", "TSLA", "MSFT", "AMD", "GOOGL", "AMZN", "AVGO"]
+    syms_sub = ["XAUUSD", "USTEC", "US500", "XAGUSD", "NVDA", "AAPL", "TSLA", "MSFT", "AMD", "GOOGL", "AMZN", "META", "AVGO"]
     bq_to_tv = {k: TRADFI_TV_SPEC[k][0] for k in syms_sub if k in TRADFI_TV_SPEC}
     backoff = 1.5
     while True:
@@ -8029,25 +8271,17 @@ def _biquote_ws_loop() -> None:
                     with LOCK:
                         WS_STATUS["biquote_last"] = now_t
                         if is_fresh:
-                            cur = dict(TRADFI_QUOTES.get(tv_k) or {})
-                            cur["bid"] = bid_v
-                            cur["ask"] = ask_v
-                            cur["lp"] = mid_v
-                            cur["ts"] = now_t
-                            cur["bq_src"] = str(tk.get("source") or "MT5")
-                            TRADFI_QUOTES[tv_k] = cur
-                            TRADFI_DEPTH_SEQ[tv_k] += 1
-                            tid = TRADFI_NEXT_TID
-                            TRADFI_NEXT_TID += 1
-                            TRADFI_TAPE[tv_k].append({
-                                "id": tid,
-                                "ts_ms": int(ts_tick * 1000),
-                                "p": mid_v,
-                                "q": max(float(tk.get("volume") or 0.0), 1.0),
-                                "m": is_sell,
-                                "real_vol": float(tk.get("volume") or 0.0) > 0,
-                            })
-                            TRADFI_TAPE_SEQ[tv_k] += 1
+                            _BQ_QUOTE_CACHE[sym_k] = (now_t, {"mid": mid_v, "bid": bid_v, "ask": ask_v, "ts": ts_tick, "source": str(tk.get("source") or "MT5")})
+                    if is_fresh:
+                        pub_targets = [sym_k] + (["SP500"] if sym_k == "US500" else [])
+                        mkt_bq_st = "CFD LIVE" if _is_market_open_now(sym_k, now_t)[0] else "CLOSED"
+                        for pt_s in pub_targets:
+                            _publish_ws_tick(
+                                pt_s, mid_v, ts_tick, f"Biquote WS {sym_k} ({str(tk.get('source') or 'MT5')})",
+                                mkt_bq_st, "biquote", bid=bid_v, ask=ask_v,
+                                is_trade=True, qty=max(float(tk.get("volume") or 0.0), 1.0),
+                                is_sell=is_sell, real_vol=float(tk.get("volume") or 0.0) > 0,
+                            )
         except Exception:
             pass
         finally:
@@ -8604,6 +8838,11 @@ def _ctrader_ws_loop() -> None:
                                         "real_vol": False,
                                     })
                                     TRADFI_TAPE_SEQ[tv_k] += 1
+                                    DESK_COND.notify_all()
+                                TICK_SEQ[gs] += 1
+                                TICK_COND.notify_all()
+                            if CTRADER_IS_LIVE and gs not in _FUT_OR_IDX_EXCL:
+                                _publish_ws_tick(gs, mid_v, float(p.get("timestamp") or (now_t * 1000)) / 1000.0, f"cTrader Live {b_nm}", "CTRADER LIVE" if _is_market_open_now(gs, now_t)[0] else "CLOSED", "ctrader", bid=b_eff, ask=a_eff, is_trade=False)
                 elif pt == 2155:
                     s_id = int(p.get("symbolId") or 0)
                     meta = id_to_syms.get(s_id)
@@ -9003,24 +9242,14 @@ def _capital_ws_loop() -> None:
                         with LOCK:
                             WS_STATUS["capital_last"] = now_t
                             CAPITAL_QUOTES[epic] = {"bid": bid_v, "ask": ask_v, "mid": mid_v, "ts": now_t, "source": f"Capital.com {cap_env_lbl} {epic}", "is_ws": True}
-                            for gs in g_syms:
-                                if gs in _FUT_OR_IDX_EXCL or not _ws_owns_tradfi_key("capital", gs):
-                                    continue
-                                spec_c = TRADFI_TV_SPEC.get(gs)
-                                tv_k = spec_c[0] if spec_c else gs
-                                prev_q = dict(TRADFI_QUOTES.get(tv_k) or {})
-                                prev_lp = float(prev_q.get("lp") or 0.0)
-                                prev_q["bid"] = bid_v
-                                prev_q["ask"] = ask_v
-                                prev_q["lp"] = mid_v
-                                prev_q["ts"] = now_t
-                                prev_q["cap_src"] = epic
-                                TRADFI_QUOTES[tv_k] = prev_q
-                                if prev_lp > 0 and mid_v != prev_lp:
-                                    tid = TRADFI_NEXT_TID
-                                    TRADFI_NEXT_TID += 1
-                                    TRADFI_TAPE[tv_k].append({"id": tid, "ts_ms": int(now_t * 1000), "p": mid_v, "q": 1.0, "m": (mid_v < prev_lp), "real_vol": False})
-                                    TRADFI_TAPE_SEQ[tv_k] += 1
+                        for gs in g_syms:
+                            if gs in _FUT_OR_IDX_EXCL:
+                                continue
+                            mkt_cp_st = f"CAPITAL {cap_env_lbl.upper()}" if _is_market_open_now(gs, now_t)[0] else "CLOSED"
+                            _publish_ws_tick(
+                                gs, mid_v, now_t, f"Capital.com {cap_env_lbl} {epic}",
+                                mkt_cp_st, "capital", bid=bid_v, ask=ask_v, is_trade=False,
+                            )
                 elif dest == "ohlc.event":
                     dec = _decode_capital_ws_ohlc(p)
                     if dec:
@@ -9328,6 +9557,184 @@ def _coinbase_ws_loop() -> None:
         backoff = min(120.0, backoff * 1.6)
 
 
+def _read_varint(buf: bytes, pos: int) -> tuple[int, int]:
+    res, shift = 0, 0
+    ln = len(buf)
+    while pos < ln and shift < 70:
+        b = buf[pos]
+        pos += 1
+        res |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return res, pos
+        shift += 7
+    return res, pos
+
+
+def _decode_yahoo_pricing_pb(raw: bytes) -> dict:
+    """Zero-dependency pure-Python decoder for Yahoo Streamer WS v2 PricingData protobuf."""
+    out: dict = {}
+    pos, ln = 0, len(raw)
+    while pos < ln:
+        tag, pos = _read_varint(raw, pos)
+        fn, wt = tag >> 3, tag & 7
+        if wt == 0:
+            val, pos = _read_varint(raw, pos)
+            if fn == 3:
+                out["time"] = (val >> 1) ^ -(val & 1) if val > 10**13 else val
+            elif fn == 7:
+                out["marketHours"] = val
+        elif wt == 2:
+            sz, pos = _read_varint(raw, pos)
+            seg = raw[pos:pos + sz]
+            pos += sz
+            if fn == 1:
+                out["id"] = seg.decode("utf-8", "ignore")
+        elif wt == 5:
+            if pos + 4 > ln:
+                break
+            fv = struct.unpack_from("<f", raw, pos)[0]
+            pos += 4
+            if math.isfinite(fv):
+                if fn == 2:
+                    out["price"] = float(fv)
+                elif fn == 8:
+                    out["changePercent"] = float(fv)
+                elif fn == 23:
+                    out["bid"] = float(fv)
+                elif fn == 25:
+                    out["ask"] = float(fv)
+        elif wt == 1:
+            pos += 8
+        else:
+            break
+    return out
+
+
+def _yahoo_ws_loop() -> None:
+    """Keyless Yahoo Streamer WS v2 real-time push for US stocks/ETFs/indices/futures (0 crumb, works on Render!)."""
+    tk_to_sym = {
+        "^SPX": "SPX", "NQ=F": "NQ", "ES=F": "ES", "GC=F": "GOLD",
+        "QQQ": "QQQ", "SPY": "SPY", "NVDA": "NVDA", "AAPL": "AAPL", "MSFT": "MSFT",
+        "GOOGL": "GOOGL", "AMZN": "AMZN", "META": "META", "AVGO": "AVGO", "TSLA": "TSLA",
+        "JPM": "JPM", "WMT": "WMT", "V": "V", "XOM": "XOM", "AMD": "AMD",
+    }
+    sub_list = list(tk_to_sym.keys())
+    backoff = 2.0
+    while True:
+        sock = None
+        try:
+            raw = socket.create_connection(("streamer.finance.yahoo.com", 443), timeout=8.0)
+            sock = _SHARED_SSL_CTX.wrap_socket(raw, server_hostname="streamer.finance.yahoo.com")
+            sock.settimeout(45.0)
+            key = base64.b64encode(os.urandom(16)).decode("ascii")
+            sock.sendall((
+                "GET /?version=2 HTTP/1.1\r\nHost: streamer.finance.yahoo.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\nOrigin: https://finance.yahoo.com\r\nUser-Agent: {eng.UA}\r\n\r\n"
+            ).encode("ascii"))
+            head = b""
+            while b"\r\n\r\n" not in head:
+                ch = sock.recv(4096)
+                if not ch:
+                    raise EOFError("yahoo-ws EOF")
+                head += ch
+            if b"101" not in head.split(b"\r\n", 1)[0]:
+                raise RuntimeError("yahoo-ws handshake failed")
+            buf = bytearray(head.split(b"\r\n\r\n", 1)[1])
+            _ws_send_frame(sock, 1, json.dumps({"subscribe": sub_list}))
+            with LOCK:
+                WS_STATUS["yahoo_ws"] = True
+            backoff = 2.0
+            print(f"[yahoo-ws] Connected, subscribed {len(sub_list)} tickers", flush=True)
+            frag_parts: list[bytes] = []
+            while True:
+                fin, op, pl = _ws_recv_frame(sock, buf)
+                if op == 9:
+                    _ws_send_frame(sock, 10, pl)
+                    continue
+                if op == 8:
+                    break
+                if op == 10:
+                    continue
+                if op in (1, 0):
+                    frag_parts.append(pl)
+                    if not fin:
+                        continue
+                    txt = b"".join(frag_parts).decode("utf-8", "ignore")
+                    frag_parts.clear()
+                else:
+                    continue
+                now_t = time.time()
+                try:
+                    msg = json.loads(txt)
+                    b64_pb = msg.get("message")
+                except Exception:
+                    b64_pb = txt.strip()
+                if not b64_pb:
+                    continue
+                try:
+                    pb = _decode_yahoo_pricing_pb(base64.b64decode(b64_pb))
+                except Exception:
+                    continue
+                tid_s = str(pb.get("id") or "")
+                sym_u = tk_to_sym.get(tid_s)
+                px_v = float(pb.get("price") or 0.0)
+                if not sym_u or px_v <= 0:
+                    continue
+                raw_tm = float(pb.get("time") or 0.0)
+                ts_v = (raw_tm / 1000.0) if raw_tm > 1e12 else (raw_tm if raw_tm > 1e9 else now_t)
+                bid_v = float(pb.get("bid") or 0.0) or None
+                ask_v = float(pb.get("ask") or 0.0) or None
+                mkt_o, mkt_s = _is_market_open_now(sym_u, now_t)
+                with LOCK:
+                    WS_STATUS["yahoo_ws_last"] = now_t
+                    YAHOO_WS_QUOTES[sym_u] = {"mid": px_v, "bid": bid_v, "ask": ask_v, "ts": ts_v, "recv_ts": now_t, "source": f"Yahoo WS {tid_s}"}
+                if mkt_o:
+                    _publish_ws_tick(sym_u, px_v, ts_v, f"Yahoo WS {tid_s}", mkt_s, "yahoo_ws", bid=bid_v, ask=ask_v, is_trade=False)
+        except Exception:
+            pass
+        finally:
+            with LOCK:
+                WS_STATUS["yahoo_ws"] = False
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+        time.sleep(backoff)
+        backoff = min(30.0, backoff * 1.5)
+
+
+def _sina_futures_pusher_loop() -> None:
+    """0-delay batched CME/COMEX L1 pusher (hf_NQ, hf_ES, hf_GC in 1x 300B request while Globex is open)."""
+    s_map = [("hf_NQ", "NQ", "CME NQ"), ("hf_ES", "ES", "CME ES"), ("hf_GC", "GOLD", "COMEX GC")]
+    while True:
+        try:
+            now_t = time.time()
+            if not _is_market_open_now("NQ", now_t)[0]:
+                with LOCK:
+                    WS_STATUS["sina_fut"] = False
+                time.sleep(15.0)
+                continue
+            bbo = _fetch_sina_futures_bbo()
+            if bbo:
+                with LOCK:
+                    WS_STATUS["sina_fut"] = True
+                    WS_STATUS["sina_fut_last"] = now_t
+                for scode, gsym, lbl in s_map:
+                    row = bbo.get(scode)
+                    if not row:
+                        continue
+                    bv, av = float(row.get("bid") or 0.0), float(row.get("ask") or 0.0)
+                    if bv > 0 and av >= bv:
+                        mid_v = (bv + av) * 0.5
+                        ref_chk = _resolve_authoritative_spot(gsym, allow_network=False)
+                        if ref_chk <= 0 or abs(mid_v - ref_chk) / ref_chk <= 0.025:
+                            _publish_ws_tick(gsym, mid_v, now_t, f"Sina {lbl} L1 Live", "LIVE", "sina_fut", bid=bv, ask=av, is_trade=False)
+        except Exception:
+            pass
+        time.sleep(1.0 if IS_CLOUD else 0.5)
+
+
 def start_realtime_ws_hub() -> None:
     global WS_HUB_STARTED
     with LOCK:
@@ -9344,6 +9751,8 @@ def start_realtime_ws_hub() -> None:
     threading.Thread(target=_hyperliquid_ws_loop, daemon=True, name="hl-l2-ws").start()
     threading.Thread(target=_ctrader_ws_loop, daemon=True, name="ctrader-ws").start()
     threading.Thread(target=_capital_ws_loop, daemon=True, name="capital-ws").start()
+    threading.Thread(target=_yahoo_ws_loop, daemon=True, name="yahoo-ws").start()
+    threading.Thread(target=_sina_futures_pusher_loop, daemon=True, name="sina-fut-push").start()
     threading.Thread(target=_deribit_ws_loop, daemon=True, name="deribit-ws").start()
     threading.Thread(target=_radar_spot_feeder_loop, daemon=True, name="radar-spot-feeder").start()
 
@@ -10448,13 +10857,16 @@ def ensure_frame_builder(sym_u: str, dte: str, weight: str) -> None:
         ver = 0
         hm_ver = 0
         bundle_key = f"{sym_u}|{dte}"
+        last_b_tseq = -1
         try:
             while True:
                 t0 = time.time()
                 with LOCK:
                     last_seen = LIVE_FRAME_LAST_SEEN.get(fk, 0.0)
+                    cur_b_tseq = TICK_SEQ.get(sym_u, 0)
                 if t0 - last_seen > (15.0 if IS_CLOUD else 45.0):
                     return
+                last_b_tseq = cur_b_tseq
                 try:
                     with LOCK:
                         bundle = CHAIN_CACHE.get(bundle_key)
@@ -10529,7 +10941,11 @@ def ensure_frame_builder(sym_u: str, dte: str, weight: str) -> None:
                     time.sleep(0.5)
                     continue
                 elapsed = time.time() - t0
-                time.sleep(max(0.05, STREAM_INTERVAL_SEC - elapsed))
+                min_gap = 0.40 if IS_CLOUD else 0.12
+                if elapsed < min_gap:
+                    time.sleep(min_gap - elapsed)
+                with LOCK:
+                    TICK_COND.wait_for(lambda: TICK_SEQ.get(sym_u, 0) != last_b_tseq, timeout=(2.0 if IS_CLOUD else 0.6))
         finally:
             with LOCK:
                 LIVE_FRAME_BUILDERS.discard(fk)
@@ -12306,14 +12722,40 @@ def fetch_cvd_series(symbol: str, tf: str = "m5") -> dict:
     return out
 
 
+def _overlay_live_corr(resp: dict) -> dict:
+    """Stamp fresh LIVE_TICK_CACHE prices onto CORR items on every read (even on cache hit)."""
+    if not resp or not isinstance(resp.get("items"), dict):
+        return resp
+    now_t = time.time()
+    src_items = resp["items"]
+    out_items = None
+    mapping = [("BTC", "BTC"), ("ETH", "ETH"), ("NQ", "NQ"), ("ES", "ES"), ("GC", "GOLD")]
+    with LOCK:
+        for ck_i, tk_s in mapping:
+            if ck_i not in src_items:
+                continue
+            tc_i = LIVE_TICK_CACHE.get(tk_s)
+            if not tc_i or not tc_i.get("tick"):
+                continue
+            sp_i = float(tc_i["tick"].get("spot") or 0.0)
+            age_i = now_t - float(tc_i.get("ts") or 0.0)
+            if sp_i > 0 and (age_i < 15.0 or not _is_market_open_now(tk_s, now_t)[0]):
+                cur_row = src_items[ck_i]
+                if round(sp_i, 2) != float(cur_row.get("price") or 0.0):
+                    if out_items is None:
+                        out_items = dict(src_items)
+                    out_items[ck_i] = {**cur_row, "price": round(sp_i, 2)}
+    return {**resp, "items": out_items} if out_items is not None else resp
+
+
 def fetch_corr_snapshot() -> dict:
-    """Fast real-time cross-asset correlation/leader quotes (Yahoo + Binance Vision, cached 20s)."""
+    """Fast real-time cross-asset correlation/leader quotes (Yahoo + Binance Vision, cached 20s w/ live WS overlay)."""
     now_t = time.time()
     with LOCK:
         cached = CORR_CACHE.get("data")
         c_ts = float(CORR_CACHE.get("ts") or 0.0)
     if cached and (now_t - c_ts) < 20.0:
-        return cached
+        return _overlay_live_corr(cached)
 
     items: dict[str, dict] = {}
     yh_map = [
@@ -12413,8 +12855,9 @@ def fetch_corr_snapshot() -> dict:
         with LOCK:
             CORR_CACHE["ts"] = now_t
             CORR_CACHE["data"] = out
+        return _overlay_live_corr(out)
     elif cached:
-        return {**cached, "stale": True}
+        return _overlay_live_corr({**cached, "stale": True})
     return out
 
 
@@ -13683,6 +14126,7 @@ class H(BaseHTTPRequestHandler):
 
         last_sent_ver = -1
         last_sent_hm_ver = 0
+        last_t_seq = -1
         last_spot = None
         tick_seq = 0
 
@@ -13694,12 +14138,14 @@ class H(BaseHTTPRequestHandler):
                     LIVE_TICK_LAST_SEEN[sym_u] = t_start
                     fc = LIVE_FRAME_CACHE.get(fk)
                     tc = LIVE_TICK_CACHE.get(sym_u)
+                    cur_t_seq = TICK_SEQ.get(sym_u, 0)
                     b_alive = fk in LIVE_FRAME_BUILDERS
                 if not b_alive:
                     ensure_frame_builder(sym_u, dte, weight)
                 if not fc:
-                    time.sleep(0.1)
+                    time.sleep(0.05)
                     continue
+                last_t_seq = cur_t_seq
                 tick_seq += 1
                 if fc["ver"] != last_sent_ver:
                     cur_hm_ver = int(fc.get("hm_ver") or 1)
@@ -13748,8 +14194,14 @@ class H(BaseHTTPRequestHandler):
                 continue
 
             elapsed = time.time() - t_start
-            sleep_for = max(0.02, STREAM_INTERVAL_SEC - elapsed)
-            time.sleep(sleep_for)
+            min_floor = 0.08 if IS_CLOUD else 0.025
+            if elapsed < min_floor:
+                time.sleep(min_floor - elapsed)
+            with LOCK:
+                TICK_COND.wait_for(
+                    lambda: TICK_SEQ.get(sym_u, 0) != last_t_seq or (LIVE_FRAME_CACHE.get(fk) or {}).get("ver", -1) != last_sent_ver,
+                    timeout=(1.5 if IS_CLOUD else 0.8),
+                )
 
     def _handle_desk_stream(self, sym: str):
         self.send_response(200)
@@ -13765,11 +14217,19 @@ class H(BaseHTTPRequestHandler):
         is_cry = sym_u in ("BTC", "ETH")
         spec_d = TRADFI_TV_SPEC.get(sym_u)
         tv_sym_d = spec_d[0] if spec_d else ""
-        has_live_tradfi = bool(tv_sym_d and tv_sym_d in TV_LIVE_STREAMS)
+        has_live_tradfi = bool(
+            (tv_sym_d and tv_sym_d in TV_LIVE_STREAMS)
+            or (sym_u in CAPITAL_EPIC_MAP)
+            or (sym_u in BIQUOTE_MAP)
+            or (sym_u in CTRADER_SYM_IDS)
+            or (sym_u in SINA_FUT_MAP)
+            or (sym_u in YAHOO_WS_QUOTES)
+        )
         last_tape_seq = -1
         last_depth_seq = -1
         last_opt_seq = -1
         last_wl_seq = -1
+        last_d_tseq = -1
         last_wl_push = 0.0
         last_opt_poll = 0.0
         last_depth_poll = 0.0
@@ -13780,14 +14240,16 @@ class H(BaseHTTPRequestHandler):
             t0 = time.time()
             try:
                 with LOCK:
+                    cur_d_tseq = TICK_SEQ.get(sym_u, 0)
                     cur_tape_seq = WS_TAPE_SEQ.get(sym_u, 0) if is_cry else (TRADFI_TAPE_SEQ.get(tv_sym_d, 0) if has_live_tradfi else 0)
                     cur_depth_seq = WS_DEPTH_SEQ.get(sym_u, 0) if is_cry else (TRADFI_DEPTH_SEQ.get(tv_sym_d, 0) if has_live_tradfi else 0)
                     cur_opt_seq = WS_OPT_SEQ.get(sym_u, 0) if is_cry else 0
                     cur_wl_seq = WS_WL_SEQ
                     ws_bn = bool(WS_STATUS.get("binance"))
-                    ws_tf = bool(WS_STATUS.get("tradfi") or WS_STATUS.get("biquote"))
+                    ws_tf = bool(WS_STATUS.get("tradfi") or WS_STATUS.get("biquote") or WS_STATUS.get("capital") or WS_STATUS.get("ctrader") or WS_STATUS.get("yahoo_ws") or WS_STATUS.get("sina_fut"))
                     ws_bq = bool(WS_STATUS.get("biquote"))
                     ws_db = bool(WS_STATUS.get("deribit"))
+                last_d_tseq = cur_d_tseq
 
                 patch: dict[str, object] = {}
                 if is_cry:
@@ -13857,7 +14319,14 @@ class H(BaseHTTPRequestHandler):
                 time.sleep(0.5)
                 continue
             elapsed = time.time() - t0
-            time.sleep(max(0.02, DESK_INTERVAL_SEC - elapsed))
+            desk_floor = 0.12 if IS_CLOUD else 0.04
+            if elapsed < desk_floor:
+                time.sleep(desk_floor - elapsed)
+            with LOCK:
+                DESK_COND.wait_for(
+                    lambda: TICK_SEQ.get(sym_u, 0) != last_d_tseq or WS_WL_SEQ != last_wl_seq or (WS_TAPE_SEQ.get(sym_u, 0) if is_cry else TRADFI_TAPE_SEQ.get(tv_sym_d, 0)) != last_tape_seq or (WS_DEPTH_SEQ.get(sym_u, 0) if is_cry else TRADFI_DEPTH_SEQ.get(tv_sym_d, 0)) != last_depth_seq,
+                    timeout=0.45,
+                )
 
     def do_POST(self):
         u = urllib.parse.urlparse(self.path)

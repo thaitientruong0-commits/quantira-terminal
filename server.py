@@ -331,6 +331,7 @@ DESK_COND = threading.Condition(LOCK)
 TICK_SEQ: dict[str, int] = collections.defaultdict(int)
 _TRADFI_TAPE_OWNER: dict[str, str] = {}
 YAHOO_WS_QUOTES: dict[str, dict] = {}
+OSTIUM_QUOTES: dict[str, dict] = {}
 _WS_SUB_LOCK = threading.Lock()
 _WS_SUBS: dict[int, dict] = {}
 _WS_SUB_SEQ = 0
@@ -413,6 +414,7 @@ def _ws_owns_tradfi_key(writer: str, sym_u: str) -> bool:
         has_bq = bool(WS_STATUS.get("biquote"))
         has_sf = bool(WS_STATUS.get("sina_fut"))
         has_yw = bool(WS_STATUS.get("yahoo_ws") and (sym_u in YAHOO_WS_QUOTES))
+        has_tv = bool(WS_STATUS.get("tradfi"))
     if has_ct and ct_has:
         return writer == "ctrader"
     if has_cap and sym_u in CAPITAL_EPIC_MAP:
@@ -424,7 +426,9 @@ def _ws_owns_tradfi_key(writer: str, sym_u: str) -> bool:
         return writer == "sina_fut"
     if has_yw and sym_u not in SPOT_GOLD_SYMS and sym_u not in CASH_CFD_IDX_SYMS:
         return writer == "yahoo_ws"
-    return writer == "tradfi"
+    if has_tv:
+        return writer == "tradfi"
+    return writer in ("tradfi", "ostium")
 
 
 def _publish_ws_tick(
@@ -9671,12 +9675,12 @@ def _bybit_ws_loop() -> None:
 
 
 def _okx_ws_loop() -> None:
-    """OKX v5 Spot public trades WS (BTC-USDT, ETH-USDT, 0ms keyless)."""
+    """OKX v5 Spot public trades + 10ms bbo-tbt WS (port 443, Tokyo DC, 0ms keyless)."""
     backoff = 2.0
     while True:
         sock = None
         try:
-            raw = socket.create_connection(("ws.okx.com", 8443), timeout=10.0)
+            raw = socket.create_connection(("ws.okx.com", 443), timeout=10.0)
             try:
                 raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             except Exception:
@@ -9685,7 +9689,7 @@ def _okx_ws_loop() -> None:
             sock.settimeout(30.0)
             key = base64.b64encode(os.urandom(16)).decode("ascii")
             sock.sendall((
-                f"GET /ws/v5/public HTTP/1.1\r\nHost: ws.okx.com:8443\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                "GET /ws/v5/public HTTP/1.1\r\nHost: ws.okx.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
                 f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\nUser-Agent: {eng.UA}\r\n\r\n"
             ).encode("ascii"))
             head = b""
@@ -9697,7 +9701,12 @@ def _okx_ws_loop() -> None:
             if b"101" not in head.split(b"\r\n", 1)[0]:
                 raise RuntimeError(head.split(b"\r\n", 1)[0].decode("latin1", "ignore"))
             buf = bytearray(head.split(b"\r\n\r\n", 1)[1])
-            _ws_send_frame(sock, 1, json.dumps({"op": "subscribe", "args": [{"channel": "trades", "instId": "BTC-USDT"}, {"channel": "trades", "instId": "ETH-USDT"}]}))
+            _ws_send_frame(sock, 1, json.dumps({"op": "subscribe", "args": [
+                {"channel": "trades", "instId": "BTC-USDT"},
+                {"channel": "trades", "instId": "ETH-USDT"},
+                {"channel": "bbo-tbt", "instId": "BTC-USDT"},
+                {"channel": "bbo-tbt", "instId": "ETH-USDT"},
+            ]}))
             with LOCK:
                 WS_STATUS["okx"] = True
             backoff = 2.0
@@ -9950,34 +9959,232 @@ def _yahoo_ws_loop() -> None:
 
 
 def _sina_futures_pusher_loop() -> None:
-    """0-delay batched CME/COMEX L1 pusher (hf_NQ, hf_ES, hf_GC in 1x 300B request while Globex is open)."""
-    s_map = [("hf_NQ", "NQ", "CME NQ"), ("hf_ES", "ES", "CME ES"), ("hf_GC", "GOLD", "COMEX GC")]
+    """True keyless <50ms WebSocket push for CME NQ, CME ES, COMEX GC, London XAU (wss://hq.sinajs.cn/wskt)."""
+    s_map = {"hf_NQ": ("NQ", "CME NQ"), "hf_ES": ("ES", "CME ES"), "hf_GC": ("GOLD", "COMEX GC")}
+    backoff = 2.0
     while True:
+        sock = None
         try:
-            now_t = time.time()
-            if not _is_market_open_now("NQ", now_t)[0]:
-                with LOCK:
-                    WS_STATUS["sina_fut"] = False
-                time.sleep(15.0)
-                continue
-            bbo = _fetch_sina_futures_bbo()
-            if bbo:
-                with LOCK:
-                    WS_STATUS["sina_fut"] = True
-                    WS_STATUS["sina_fut_last"] = now_t
-                for scode, gsym, lbl in s_map:
-                    row = bbo.get(scode)
-                    if not row:
+            raw = socket.create_connection(("hq.sinajs.cn", 443), timeout=8.0)
+            try:
+                raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except Exception:
+                pass
+            sock = _SHARED_SSL_CTX.wrap_socket(raw, server_hostname="hq.sinajs.cn")
+            sock.settimeout(45.0)
+            key = base64.b64encode(os.urandom(16)).decode("ascii")
+            sock.sendall((
+                "GET /wskt?list=hf_NQ,hf_ES,hf_GC,hf_XAU HTTP/1.1\r\n"
+                "Host: hq.sinajs.cn\r\nOrigin: https://finance.sina.com.cn\r\n"
+                "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n"
+                f"User-Agent: {eng.UA}\r\n\r\n"
+            ).encode("ascii"))
+            head = b""
+            while b"\r\n\r\n" not in head:
+                ch = sock.recv(4096)
+                if not ch:
+                    raise EOFError("sina-ws EOF")
+                head += ch
+            if b"101" not in head.split(b"\r\n", 1)[0]:
+                raise RuntimeError("sina-ws handshake failed")
+            buf = bytearray(head.split(b"\r\n\r\n", 1)[1])
+            with LOCK:
+                WS_STATUS["sina_fut"] = True
+            backoff = 2.0
+            print("[sina-ws] Connected (wss://hq.sinajs.cn/wskt: hf_NQ, hf_ES, hf_GC, hf_XAU)", flush=True)
+            last_hb = time.time()
+            frag_parts: list[bytes] = []
+            while True:
+                if (time.time() - last_hb) >= 25.0:
+                    _ws_send_frame(sock, 1, "")
+                    last_hb = time.time()
+                fin, op, pl = _ws_recv_frame(sock, buf)
+                if op == 9:
+                    _ws_send_frame(sock, 10, pl)
+                    continue
+                if op == 8:
+                    break
+                if op == 10:
+                    continue
+                if op in (1, 0):
+                    frag_parts.append(pl)
+                    if not fin:
                         continue
-                    bv, av = float(row.get("bid") or 0.0), float(row.get("ask") or 0.0)
-                    if bv > 0 and av >= bv:
-                        mid_v = (bv + av) * 0.5
-                        ref_chk = _resolve_authoritative_spot(gsym, allow_network=False)
-                        if ref_chk <= 0 or abs(mid_v - ref_chk) / ref_chk <= 0.025:
-                            _publish_ws_tick(gsym, mid_v, now_t, f"Sina {lbl} L1 Live", "LIVE", "sina_fut", bid=bv, ask=av, is_trade=False)
+                    txt = b"".join(frag_parts).decode("utf-8", "ignore")
+                    frag_parts.clear()
+                else:
+                    continue
+                now_t = time.time()
+                globex_open = _is_market_open_now("NQ", now_t)[0]
+                parsed_updates: dict[str, dict] = {}
+                for ln in txt.splitlines():
+                    if "=" not in ln:
+                        continue
+                    code, body = ln.split("=", 1)
+                    code = code.strip()
+                    parts = body.strip().split(",")
+                    if len(parts) < 12:
+                        continue
+                    try:
+                        last_p = float(parts[0] or 0.0)
+                        bid_p = float(parts[2] or 0.0)
+                        ask_p = float(parts[3] or 0.0)
+                        hi_p = float(parts[4] or 0.0)
+                        lo_p = float(parts[5] or 0.0)
+                        bid_sz = float(parts[10] or 0.0)
+                        ask_sz = float(parts[11] or 0.0)
+                    except Exception:
+                        continue
+                    if bid_p > 0 and ask_p >= bid_p:
+                        parsed_updates[code] = {
+                            "last": last_p or (bid_p + ask_p) * 0.5,
+                            "bid": bid_p, "ask": ask_p,
+                            "bid_sz": max(bid_sz, 1.0), "ask_sz": max(ask_sz, 1.0),
+                            "high": hi_p, "low": lo_p,
+                        }
+                if parsed_updates:
+                    with LOCK:
+                        WS_STATUS["sina_fut"] = True
+                        WS_STATUS["sina_fut_last"] = now_t
+                        cur_bbo = dict((SINA_BBO_CACHE.get("_all") or (0.0, {}))[1])
+                        cur_bbo.update(parsed_updates)
+                        SINA_BBO_CACHE["_all"] = (now_t, cur_bbo)
+                    if globex_open:
+                        for scode, row in parsed_updates.items():
+                            meta = s_map.get(scode)
+                            if not meta:
+                                continue
+                            gsym, lbl = meta
+                            bv, av = row["bid"], row["ask"]
+                            mid_v = (bv + av) * 0.5
+                            ref_chk = _resolve_authoritative_spot(gsym, allow_network=False)
+                            if ref_chk <= 0 or abs(mid_v - ref_chk) / ref_chk <= 0.025:
+                                _publish_ws_tick(gsym, mid_v, now_t, f"Sina WS {lbl} L1", "LIVE", "sina_fut", bid=bv, ask=av, is_trade=False)
         except Exception:
             pass
-        time.sleep(0.6 if IS_CLOUD else 0.25)
+        finally:
+            with LOCK:
+                WS_STATUS["sina_fut"] = False
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+        time.sleep(backoff)
+        backoff = min(30.0, backoff * 1.5)
+
+
+def _ostium_ws_loop() -> None:
+    """Keyless Ostium Builder real-time TradFi WebSocket (bid/mid/ask + isMarketOpen across 11 pairs)."""
+    pair_to_syms = {
+        "XAU-USD": ["XAUUSD"],
+        "XAG-USD": ["XAGUSD"],
+        "US100-USD": ["USTEC"],
+        "US500-USD": ["US500", "SP500"],
+        "NVDA-USD": ["NVDA"],
+        "AAPL-USD": ["AAPL"],
+        "MSFT-USD": ["MSFT"],
+        "TSLA-USD": ["TSLA"],
+        "GOOG-USD": ["GOOGL"],
+        "AMZN-USD": ["AMZN"],
+        "META-USD": ["META"],
+    }
+    pairs_q = ",".join(pair_to_syms.keys())
+    backoff = 3.0
+    while True:
+        sock = None
+        try:
+            host = "builder.prod.bedrock.ostium.io"
+            raw = socket.create_connection((host, 443), timeout=8.0)
+            try:
+                raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except Exception:
+                pass
+            sock = _SHARED_SSL_CTX.wrap_socket(raw, server_hostname=host)
+            sock.settimeout(45.0)
+            key = base64.b64encode(os.urandom(16)).decode("ascii")
+            sock.sendall((
+                f"GET /v1/prices/stream?pairs={pairs_q} HTTP/1.1\r\nHost: {host}\r\n"
+                "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n"
+                "User-Agent: Quantira/2.0\r\n\r\n"
+            ).encode("ascii"))
+            head = b""
+            while b"\r\n\r\n" not in head:
+                ch = sock.recv(4096)
+                if not ch:
+                    raise EOFError("ostium-ws EOF")
+                head += ch
+            if b"101" not in head.split(b"\r\n", 1)[0]:
+                raise RuntimeError("ostium-ws handshake failed")
+            buf = bytearray(head.split(b"\r\n\r\n", 1)[1])
+            with LOCK:
+                WS_STATUS["ostium"] = True
+            backoff = 3.0
+            print(f"[ostium-ws] Connected (keyless, {len(pair_to_syms)} TradFi pairs)", flush=True)
+            frag_parts: list[bytes] = []
+            while True:
+                fin, op, pl = _ws_recv_frame(sock, buf)
+                if op == 9:
+                    _ws_send_frame(sock, 10, pl)
+                    continue
+                if op == 8:
+                    break
+                if op == 10:
+                    continue
+                if op in (1, 0):
+                    frag_parts.append(pl)
+                    if not fin:
+                        continue
+                    txt = b"".join(frag_parts).decode("utf-8", "ignore")
+                    frag_parts.clear()
+                else:
+                    continue
+                try:
+                    msg = json.loads(txt)
+                except Exception:
+                    continue
+                rows = msg.get("data")
+                if isinstance(rows, dict):
+                    rows = [rows]
+                if not isinstance(rows, list):
+                    continue
+                now_t = time.time()
+                for row in rows:
+                    if not isinstance(row, dict):
+                        continue
+                    pair = str(row.get("pair") or "")
+                    syms = pair_to_syms.get(pair)
+                    if not syms:
+                        continue
+                    mid_v = float(row.get("mid") or 0.0)
+                    bid_v = float(row.get("bid") or 0.0) or None
+                    ask_v = float(row.get("ask") or 0.0) or None
+                    is_open_o = bool(row.get("isMarketOpen"))
+                    ts_v = float(row.get("timestampSeconds") or now_t)
+                    if mid_v <= 0:
+                        continue
+                    with LOCK:
+                        WS_STATUS["ostium_last"] = now_t
+                        for gs in syms:
+                            OSTIUM_QUOTES[gs] = {"mid": mid_v, "bid": bid_v, "ask": ask_v, "open": is_open_o, "ts": ts_v, "recv_ts": now_t}
+                    if is_open_o:
+                        for gs in syms:
+                            if _is_market_open_now(gs, now_t)[0]:
+                                _publish_ws_tick(gs, mid_v, ts_v, f"Ostium WS {pair}", "LIVE", "ostium", bid=bid_v, ask=ask_v, is_trade=False)
+        except Exception:
+            pass
+        finally:
+            with LOCK:
+                WS_STATUS["ostium"] = False
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+        time.sleep(backoff)
+        backoff = min(60.0, backoff * 1.5)
 
 
 def start_realtime_ws_hub() -> None:
@@ -9997,7 +10204,8 @@ def start_realtime_ws_hub() -> None:
     threading.Thread(target=_ctrader_ws_loop, daemon=True, name="ctrader-ws").start()
     threading.Thread(target=_capital_ws_loop, daemon=True, name="capital-ws").start()
     threading.Thread(target=_yahoo_ws_loop, daemon=True, name="yahoo-ws").start()
-    threading.Thread(target=_sina_futures_pusher_loop, daemon=True, name="sina-fut-push").start()
+    threading.Thread(target=_sina_futures_pusher_loop, daemon=True, name="sina-fut-ws").start()
+    threading.Thread(target=_ostium_ws_loop, daemon=True, name="ostium-ws").start()
     threading.Thread(target=_deribit_ws_loop, daemon=True, name="deribit-ws").start()
     threading.Thread(target=_radar_spot_feeder_loop, daemon=True, name="radar-spot-feeder").start()
 

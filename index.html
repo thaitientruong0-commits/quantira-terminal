@@ -3468,9 +3468,8 @@ function fmtUsdSign(v) {
 }
 function fmtP(v) {
   if (v == null || isNaN(v)) return '—';
-  if (v >= 1000) return Number(v).toLocaleString('en-US', { minimumFractionDigits: 1, maximumFractionDigits: 1 });
-  if (v >= 100) return Number(v).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-  return Number(v).toFixed(2);
+  const n = Number(v);
+  return n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 }
 
 // Tooltip & Popover helpers
@@ -4224,6 +4223,7 @@ const _TRADFI_FEED_INFO = {
   NAS100: { code: 'CME:NQ=F',     isCrypto: false, unit: 'contracts', label: 'CME NQ=F + Dukascopy ECN USATECH' },
   NQ:     { code: 'CME:NQ=F',     isCrypto: false, unit: 'contracts', label: 'CME Globex NQ=F + Dukascopy ECN' },
   US500:  { code: 'CME:ES=F',     isCrypto: false, unit: 'contracts', label: 'CME ES=F + Dukascopy ECN USA500' },
+  SP500:  { code: 'CME:ES=F',     isCrypto: false, unit: 'contracts', label: 'CME ES=F + Dukascopy ECN USA500' },
   ES:     { code: 'CME:ES=F',     isCrypto: false, unit: 'contracts', label: 'CME Globex ES=F + Dukascopy ECN' },
   SPX:    { code: 'CBOE:SPX',     isCrypto: false, unit: 'shares', label: 'CBOE SPX Live + Dukascopy ECN USA500' },
   SPXW:   { code: 'CBOE:SPX',     isCrypto: false, unit: 'shares', label: 'CBOE SPX Live + Dukascopy ECN USA500' },
@@ -4382,7 +4382,7 @@ function _renderCorrBar() {
   const isCry = sym === 'BTC' || sym === 'ETH';
   const leadSet = isGold ? new Set(['DXY', 'US10Y', 'GC']) : (isIdx ? new Set(['NQ', 'ES', 'US10Y']) : (isCry ? new Set(['BTC', 'ETH', 'NQ']) : new Set(['NQ', 'ES', 'DXY'])));
   const order = ['DXY', 'US10Y', 'NQ', 'ES', 'GC', 'BTC', 'ETH'];
-  const fPx = (k, v) => k === 'US10Y' ? `${Number(v).toFixed(3)}%` : (k === 'DXY' ? Number(v).toFixed(2) : (v >= 1000 ? Number(v).toLocaleString('en-US', { maximumFractionDigits: 1 }) : Number(v).toFixed(2)));
+  const fPx = (k, v) => k === 'US10Y' ? `${Number(v).toFixed(3)}%` : (k === 'DXY' ? Number(v).toFixed(3) : Number(v).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }));
   wrap.innerHTML = order.filter((k) => it[k]).map((k) => {
     const x = it[k];
     const cls = x.chg_pct > 0.02 ? 'cp-up' : (x.chg_pct < -0.02 ? 'cp-dn' : 'cp-fl');
@@ -5541,7 +5541,18 @@ function _nyParts(tsSec) {
   const dStr = _nyDateStrFromDayInt(dayInt);
   const m = Math.floor(loc / 60) % 1440;
   const mins = m < 0 ? m + 1440 : m;
-  return { date: dStr, hhmm: Math.floor(mins / 60) * 100 + (mins % 60) };
+  const h = Math.floor(mins / 60);
+  const mm = mins % 60;
+  return {
+    date: dStr,
+    dayKey: dStr,
+    y: Number(dStr.slice(0, 4)),
+    mo: Number(dStr.slice(5, 7)),
+    d: Number(dStr.slice(8, 10)),
+    h,
+    m: mm,
+    hhmm: h * 100 + mm,
+  };
 }
 
 function _computeStructLevels(bars, tf, profiles, isReplay = false) {
@@ -5561,12 +5572,12 @@ function _computeStructLevels(bars, tf, profiles, isReplay = false) {
     const b = bars[i];
     const dk = _scAnchorKey(b.ts, 'session');
     let dObj = days.get(dk);
-    if (!dObj) { dObj = { key: dk, o: b.o, h: b.h, l: b.l, c: b.c }; days.set(dk, dObj); }
-    else { if (b.h > dObj.h) dObj.h = b.h; if (b.l < dObj.l) dObj.l = b.l; dObj.c = b.c; }
+    if (!dObj) { dObj = { key: dk, o: b.o, h: b.h, l: b.l, c: b.c, cnt: 1 }; days.set(dk, dObj); }
+    else { if (b.h > dObj.h) dObj.h = b.h; if (b.l < dObj.l) dObj.l = b.l; dObj.c = b.c; dObj.cnt++; }
     const wk = _scAnchorKey(b.ts, 'week');
     let wObj = weeks.get(wk);
-    if (!wObj) { wObj = { key: wk, o: b.o, h: b.h, l: b.l, c: b.c }; weeks.set(wk, wObj); }
-    else { if (b.h > wObj.h) wObj.h = b.h; if (b.l < wObj.l) wObj.l = b.l; wObj.c = b.c; }
+    if (!wObj) { wObj = { key: wk, o: b.o, h: b.h, l: b.l, c: b.c, cnt: 1, days: new Set([dk]) }; weeks.set(wk, wObj); }
+    else { if (b.h > wObj.h) wObj.h = b.h; if (b.l < wObj.l) wObj.l = b.l; wObj.c = b.c; wObj.cnt++; wObj.days.add(dk); }
   }
   const dayArr = Array.from(days.values());
   const wkArr = Array.from(weeks.values());
@@ -5575,14 +5586,16 @@ function _computeStructLevels(bars, tf, profiles, isReplay = false) {
   const curWk = wkArr[wkArr.length - 1];
   const prevWk = wkArr.length >= 2 ? wkArr[wkArr.length - 2] : null;
 
-  // Prefer authoritative 30-day server 5m reference levels when available so M1/M3 & Stage-1 never truncate PWH/PWL/PDH/PDL!
-  const pdhV = (srvSt && srvSt.pdh > 0) ? srvSt.pdh : (prevDay ? prevDay.h : 0);
-  const pdlV = (srvSt && srvSt.pdl > 0) ? srvSt.pdl : (prevDay ? prevDay.l : 0);
-  const pdcV = (srvSt && srvSt.pdc > 0) ? srvSt.pdc : (prevDay ? prevDay.c : 0);
-  const pwhV = (srvSt && srvSt.pwh > 0) ? srvSt.pwh : (prevWk ? prevWk.h : 0);
-  const pwlV = (srvSt && srvSt.pwl > 0) ? srvSt.pwl : (prevWk ? prevWk.l : 0);
-  const dOpenV = (srvSt && srvSt.d_open > 0) ? srvSt.d_open : (curDay ? curDay.o : 0);
-  const wOpenV = (srvSt && srvSt.w_open > 0) ? srvSt.w_open : (curWk ? curWk.o : 0);
+  // Prefer exact active-broker SC.bars wicks when full day/week coverage exists; fall back to srvSt on short windows (M1/M3/Stage-1).
+  const hasFullDay = Boolean(prevDay && (tf === 'd1' || prevDay.cnt >= 12));
+  const hasFullWk = Boolean(prevWk && prevWk.days && prevWk.days.size >= 4);
+  const pdhV = hasFullDay ? prevDay.h : ((srvSt && srvSt.pdh > 0) ? srvSt.pdh : (prevDay ? prevDay.h : 0));
+  const pdlV = hasFullDay ? prevDay.l : ((srvSt && srvSt.pdl > 0) ? srvSt.pdl : (prevDay ? prevDay.l : 0));
+  const pdcV = hasFullDay ? prevDay.c : ((srvSt && srvSt.pdc > 0) ? srvSt.pdc : (prevDay ? prevDay.c : 0));
+  const pwhV = hasFullWk ? prevWk.h : ((srvSt && srvSt.pwh > 0) ? srvSt.pwh : (prevWk ? prevWk.h : 0));
+  const pwlV = hasFullWk ? prevWk.l : ((srvSt && srvSt.pwl > 0) ? srvSt.pwl : (prevWk ? prevWk.l : 0));
+  const dOpenV = (hasFullDay && curDay) ? curDay.o : ((srvSt && srvSt.d_open > 0) ? srvSt.d_open : (curDay ? curDay.o : 0));
+  const wOpenV = (hasFullWk && curWk) ? curWk.o : ((srvSt && srvSt.w_open > 0) ? srvSt.w_open : (curWk ? curWk.o : 0));
 
   if (pdhV > 0 && pdlV > 0 && tf !== 'd1') {
     out.push({ p: pdhV, lbl: `PDH ${fmtP(pdhV)}`, tag: 'PDH', col: '#1e40af', w: 0.95, dash: [6, 3], prio: 5, kind: 'struct' });
@@ -6857,9 +6870,15 @@ function _scMergeBars(incoming, feedId = '') {
   const lastCurTs = SC.bars[SC.bars.length - 1].ts;
   const liveTip = SC.realSpot > 0 ? SC.realSpot : SC.bars[SC.bars.length - 1].c;
   let changed = false;
+  const mktOpenMerge = !_isClosedState(STATE && STATE.market_state);
   for (const nb of cleanIn) {
     const cur = byTs.get(nb.ts);
     if (!cur) {
+      if (mktOpenMerge && nb.ts >= lastCurTs && liveTip > 0 && nb.c > 0 && Math.abs(liveTip - nb.c) / nb.c < 0.005) {
+        nb.c = liveTip;
+        nb.h = Math.max(nb.h, liveTip);
+        nb.l = Math.min(nb.l, liveTip);
+      }
       byTs.set(nb.ts, nb);
       changed = true;
     } else if (cur.is_tape && !nb.is_tape) {
@@ -7073,12 +7092,21 @@ async function loadSuperChart(sym, tf = SC.tf) {
   const tfL = String(tf || 'm5').toLowerCase();
   const seq = ++SC.reqSeq;
   const symChanged = SC.sym !== symU;
+  const tfChanged = !symChanged && SC.tf !== tfL;
   if (symChanged && SC.sym) _saveSymSnap(SC.sym);
   const snap = symChanged ? _getSymSnap(symU) : null;
   const snapBarsOk = Boolean(snap && snap.tf === tfL && snap.bars && snap.bars.length >= 20);
   SC.sym = symU;
   SC.tf = tfL;
   SC.loading = !snapBarsOk;
+  if (symChanged) {
+    _SC_DOM_LAST.scAbsStrip = '';
+    if ($('scAbsStrip')) { $('scAbsStrip').innerHTML = ''; $('scAbsStrip').style.display = 'none'; }
+  }
+  if (tfChanged) {
+    _SC_DOM_LAST.scHud = '';
+    if ($('scHud')) $('scHud').innerHTML = `<b>${_ffEsc(symU)} · ${tfL.toUpperCase()}</b><span>Loading ${tfL.toUpperCase()} bars…</span>`;
+  }
   if (symChanged) {
     SC.bars = snapBarsOk ? snap.bars : [];
     SC.tfSec = snapBarsOk ? (snap.tfSec || 300) : SC.tfSec;
@@ -7173,7 +7201,7 @@ async function loadSuperChart(sym, tf = SC.tf) {
       SC.dispSpot = tip;
     }
     if (SC.tvLive) _syncTvEmbed();
-    if (STATE && STATE.symbol === symU && STATE.spot > 0 && SC.bars.length) {
+    if (STATE && STATE.symbol === symU && STATE.spot > 0 && SC.bars.length && !_isClosedState(STATE.market_state)) {
       updateSuperChartLiveTick(symU, STATE.spot, Date.now() / 1000, true, true);
     }
     if ($('scSrc')) $('scSrc').textContent = `${SC.source} · ${SC.bars.length} bars · Drag to pan · Wheel to zoom`;
@@ -10409,7 +10437,7 @@ function renderSuperChart(d) {
     (_showAnyBubble ? `<span>ABS <b>${_absVisCnt}</b> · BT <b>${_bigVisCnt}</b></span>` : '') +
     (SC.showHvn && (SC.showHvnRes || SC.showHvnSup) ? `<span>HVN>34% <b style="color:${SC.showHvnRes ? _ct.hvnResCol : '#94a3b8'};">R:${SC.showHvnRes ? (_hvnNearRes ? fmtP(_hvnNearRes.midP) + ' (' + _hvnNearRes.srcLabel + ' ' + (_hvnNearRes.untested ? '~' : '') + _hvnNearRes.dispPct + '%)' : '—') : 'OFF'}</b> <b style="color:${SC.showHvnSup ? _ct.hvnSupCol : '#94a3b8'};">S:${SC.showHvnSup ? (_hvnNearSup ? fmtP(_hvnNearSup.midP) + ' (' + _hvnNearSup.srcLabel + ' ' + (_hvnNearSup.untested ? '~' : '') + _hvnNearSup.dispPct + '%)' : '—') : 'OFF'}</b> [${_hvnResCnt}R/${_hvnSupCnt}S]</span>` : '') +
     (_liveDeltaInfo ? `<span style="color:${_liveDeltaInfo.delta >= 0 ? (_ct.isDark ? '#60a5fa' : '#1d4ed8') : (_ct.isDark ? '#fb7185' : '#be123c')};font-weight:700;">LIVE Δ ${_liveDeltaInfo.delta >= 0 ? '+' : '-'}${_liveDeltaInfo.hasRealQv ? _fmtUsdCompact(Math.abs(_liveDeltaInfo.deltaQv)) : _fmtVolShort(Math.abs(_liveDeltaInfo.delta))}</span>` : '');
-  if (hudHtml !== _SC_DOM_LAST.scHud) { _SC_DOM_LAST.scHud = hudHtml; $('scHud').innerHTML = hudHtml; }
+  if (!SC.loading && hudHtml !== _SC_DOM_LAST.scHud) { _SC_DOM_LAST.scHud = hudHtml; $('scHud').innerHTML = hudHtml; }
   const stripEl = $('scAbsStrip');
   if (stripEl) {
     if (!_showAnyBubble) {
@@ -12472,7 +12500,7 @@ function _updateMarketClock() {
   const sym = String(SC.sym || ($('symInput') && $('symInput').value) || (STATE && STATE.symbol) || 'USTEC').toUpperCase().replace(/\//g, '');
   const isCrypto = (sym === 'BTC' || sym === 'ETH');
   const isCashIdx = (sym === 'SPX' || sym === 'SPXW');
-  const isFutFx = ['XAUUSD', 'XAU', 'GOLD', 'GC', 'USTEC', 'NQ', 'NAS100', 'US500', 'ES', 'US30'].includes(sym);
+  const isFutFx = ['XAUUSD', 'XAU', 'GOLD', 'GC', 'XAGUSD', 'XAG', 'USTEC', 'NQ', 'NAS100', 'US500', 'SP500', 'ES', 'US30'].includes(sym);
   const lonOff = _fmtTzOffsetHours('lon', now);
   const nyOff = _fmtTzOffsetHours('ny', now);
 
@@ -12766,7 +12794,7 @@ connectStream(initialSym, '0dte');
     el.innerHTML = ((isL1 || isHl || isCt || (j.source && /Cboe/i.test(j.source))) ? `<div style="font-size:9px;color:${isHl ? '#6d28d9' : '#475569'};padding:2px 4px 4px;">${_ffEsc(j.source || '')}</div>` : '') +
       `<table class="dk-tbl"><thead><tr><th>Price</th><th>${isL1 ? 'Size' : 'Qty'}</th><th>${isHl ? 'Orders / $' : (isL1 ? 'Level' : 'Notional')}</th><th>Dist</th></tr></thead><tbody>` +
       asks.map((x) => mkRow(x, 'ask')).join('') +
-      `<tr style="background:#eff6ff;"><td colspan="4" style="text-align:center;color:#1d4ed8;font-weight:700;">Mid ${fmtP(j.mid)} · Spread ${fmtP((j.best_ask || 0) - (j.best_bid || 0))}</td></tr>` +
+      `<tr style="background:#eff6ff;"><td colspan="4" style="text-align:center;color:#1d4ed8;font-weight:700;">Mid ${Number.isFinite(Number(j.mid)) && Math.abs(Number(j.mid) * 100 - Math.round(Number(j.mid) * 100)) > 0.01 ? Number(j.mid).toFixed(3) : fmtP(j.mid)} · Spread ${fmtP((j.best_ask || 0) - (j.best_bid || 0))}</td></tr>` +
       bids.map((x) => mkRow(x, 'bid')).join('') +
       `</tbody></table>`;
     el.scrollTop = _stDom;

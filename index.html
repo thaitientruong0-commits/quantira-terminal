@@ -744,7 +744,7 @@
   }
   .sc-fullscreen .sc-stage { flex: 1; min-height: 0; }
   #cvSuper {
-    display: block; width: 100%; height: 560px; background: #edf0f4; cursor: crosshair;
+    display: block; width: 100%; height: 560px; background: var(--sc-bg, #edf0f4); cursor: crosshair;
   }
   .sc-fullscreen #cvSuper { height: 100%; }
   .sc-hud {
@@ -1809,9 +1809,836 @@
     .sc-cfg-pop { left: 8px !important; right: 8px !important; width: auto !important; }
     .sc-layers-pop { width: min(356px, calc(100vw - 24px)) !important; }
   }
+
+  /* ======================================================================
+     QUANTIRA THEME STUDIO (Web Theme · SuperChart Theme · Candle Colors)
+     ====================================================================== */
+  :root {
+    --w-bg: #f6f7f9;
+    --w-panel: #ffffff;
+    --w-panel-2: #f8fafc;
+    --w-bar: #f4f6f9;
+    --w-border: rgba(15, 23, 42, 0.08);
+    --w-border-2: rgba(15, 23, 42, 0.14);
+    --w-text: #0f172a;
+    --w-text-2: #334155;
+    --w-muted: #64748b;
+    --w-accent: #2563eb;
+    --w-accent-soft: rgba(37, 99, 235, 0.12);
+    --w-topnav-bg: rgba(246, 247, 249, 0.86);
+    --w-input-bg: #ffffff;
+    --w-hover: #f4f7ff;
+    --sc-bg: #edf0f4;
+    --sc-up-col: #047857;
+    --sc-dn-col: #7e22ce;
+  }
+
+  /* Light non-default web themes (Warm Paper / Custom Light) */
+  html[data-web-theme="warm"],
+  html[data-web-theme="custom"][data-web-mode="light"] {
+    --bg: var(--w-bg);
+    --bg-2: var(--w-panel);
+    --bg-hdr: var(--w-bar);
+    --bg-pop: var(--w-panel);
+    --line: var(--w-border);
+    --line-2: var(--w-border-2);
+    --text: var(--w-text);
+    --muted: var(--w-muted);
+    --muted-2: var(--w-muted);
+    --accent: var(--w-accent);
+    --accent-soft: var(--w-accent-soft);
+  }
+  html[data-web-theme="warm"] body,
+  html[data-web-theme="custom"][data-web-mode="light"] body,
+  html[data-web-theme="warm"],
+  html[data-web-theme="custom"][data-web-mode="light"] {
+    background: var(--w-bg);
+    color: var(--w-text);
+  }
+  html[data-web-theme="warm"] .topnav,
+  html[data-web-theme="custom"][data-web-mode="light"] .topnav {
+    background: var(--w-topnav-bg);
+    border-bottom-color: var(--w-border);
+  }
+  html[data-web-theme="warm"] .panel,
+  html[data-web-theme="warm"] .stat,
+  html[data-web-theme="warm"] .edu-card,
+  html[data-web-theme="custom"][data-web-mode="light"] .panel,
+  html[data-web-theme="custom"][data-web-mode="light"] .stat,
+  html[data-web-theme="custom"][data-web-mode="light"] .edu-card {
+    background: var(--w-panel);
+    border-color: var(--w-border);
+  }
+  html[data-web-theme="warm"] .desk-card,
+  html[data-web-theme="warm"] .sc-mkt-bar,
+  html[data-web-theme="warm"] .sc-corr-bar,
+  html[data-web-theme="warm"] .sc-corridor-bar,
+  html[data-web-theme="warm"] .sc-replay-bar,
+  html[data-web-theme="warm"] .sc-bar,
+  html[data-web-theme="warm"] #scAbsStrip,
+  html[data-web-theme="warm"] .sc-skew-wrap,
+  html[data-web-theme="custom"][data-web-mode="light"] .desk-card,
+  html[data-web-theme="custom"][data-web-mode="light"] .sc-mkt-bar,
+  html[data-web-theme="custom"][data-web-mode="light"] .sc-corr-bar,
+  html[data-web-theme="custom"][data-web-mode="light"] .sc-corridor-bar,
+  html[data-web-theme="custom"][data-web-mode="light"] .sc-replay-bar,
+  html[data-web-theme="custom"][data-web-mode="light"] .sc-bar,
+  html[data-web-theme="custom"][data-web-mode="light"] #scAbsStrip,
+  html[data-web-theme="custom"][data-web-mode="light"] .sc-skew-wrap {
+    background: var(--w-bar) !important;
+    border-color: var(--w-border) !important;
+  }
+  html[data-web-theme="warm"] .hero h1 .hl,
+  html[data-web-theme="warm"] .panel-title span,
+  html[data-web-theme="warm"] .mnav-txt-alt,
+  html[data-web-theme="warm"] .mnav-link.is-active .mnav-txt:first-child,
+  html[data-web-theme="custom"][data-web-mode="light"] .hero h1 .hl,
+  html[data-web-theme="custom"][data-web-mode="light"] .panel-title span,
+  html[data-web-theme="custom"][data-web-mode="light"] .mnav-txt-alt,
+  html[data-web-theme="custom"][data-web-mode="light"] .mnav-link.is-active .mnav-txt:first-child {
+    color: var(--w-accent);
+  }
+  html[data-web-theme="warm"] .btn-ghost:hover,
+  html[data-web-theme="warm"] .pick:hover,
+  html[data-web-theme="custom"][data-web-mode="light"] .btn-ghost:hover,
+  html[data-web-theme="custom"][data-web-mode="light"] .pick:hover {
+    border-color: var(--w-accent);
+    color: var(--w-accent);
+  }
+  html[data-web-theme="warm"] .pick.active,
+  html[data-web-theme="custom"][data-web-mode="light"] .pick.active {
+    background: var(--w-accent);
+    border-color: var(--w-accent);
+    color: #ffffff;
+  }
+
+  /* Dark Web Themes (Obsidian Dark · Midnight OLED · Nord Slate · Custom Dark) */
+  html[data-web-mode="dark"] {
+    --bg: var(--w-bg);
+    --bg-2: var(--w-panel);
+    --bg-mx: var(--w-bg);
+    --bg-hdr: var(--w-bar);
+    --bg-pop: var(--w-panel);
+    --line: var(--w-border);
+    --line-2: var(--w-border-2);
+    --line-pop: var(--w-border-2);
+    --text: var(--w-text);
+    --muted: var(--w-muted);
+    --muted-2: var(--w-muted);
+    --accent: var(--w-accent);
+    --accent-soft: var(--w-accent-soft);
+    --pos: #34d399;
+    --pos-hi: #34d399;
+    --neg: #fb7185;
+    --neg-hi: #f87171;
+    --orange: #fbbf24;
+    --gold: #fcd34d;
+    --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35), 0 6px 20px rgba(0, 0, 0, 0.28);
+    --shadow-md: 0 4px 12px rgba(0, 0, 0, 0.45), 0 16px 40px rgba(0, 0, 0, 0.38);
+    color-scheme: dark;
+  }
+  html[data-web-mode="dark"],
+  html[data-web-mode="dark"] body {
+    background: var(--w-bg);
+    color: var(--w-text);
+  }
+  html[data-web-mode="dark"] .topnav {
+    background: var(--w-topnav-bg);
+    border-bottom-color: var(--w-border);
+    box-shadow: 0 2px 16px rgba(0, 0, 0, 0.35);
+  }
+  html[data-web-mode="dark"] .brand-name { color: var(--w-text); }
+  html[data-web-mode="dark"] .nav-search {
+    background: var(--w-input-bg);
+    border-color: var(--w-border-2);
+  }
+  html[data-web-mode="dark"] .nav-search:focus-within {
+    background: var(--w-panel);
+    border-color: var(--w-accent);
+    box-shadow: 0 0 0 3px var(--w-accent-soft);
+  }
+  html[data-web-mode="dark"] .nav-search input { color: var(--w-text); }
+  html[data-web-mode="dark"] .nav-search input::placeholder { color: var(--w-muted); }
+  html[data-web-mode="dark"] .mnav-group {
+    background: var(--w-bar);
+    border-color: var(--w-border);
+  }
+  html[data-web-mode="dark"] .mnav-link { color: var(--w-text-2); }
+  html[data-web-mode="dark"] .mnav-link::before {
+    background: var(--w-panel-2);
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+  }
+  html[data-web-mode="dark"] .mnav-txt-alt,
+  html[data-web-mode="dark"] .mnav-link.is-active .mnav-txt:first-child { color: var(--w-accent); }
+  html[data-web-mode="dark"] .btn-ghost {
+    background: var(--w-panel);
+    border-color: var(--w-border-2);
+    color: var(--w-text-2);
+  }
+  html[data-web-mode="dark"] .btn-ghost:hover {
+    background: var(--w-hover);
+    border-color: var(--w-accent);
+    color: var(--w-text);
+  }
+  html[data-web-mode="dark"] .btn-ai {
+    background: var(--w-accent);
+    border-color: var(--w-accent);
+    color: #0b0f17;
+  }
+  html[data-web-mode="dark"] .hero h1 { color: var(--w-text); }
+  html[data-web-mode="dark"] .hero h1 .hl { color: var(--w-accent); }
+  html[data-web-mode="dark"] .hero p { color: var(--w-muted); }
+  html[data-web-mode="dark"] .ctrl-input,
+  html[data-web-mode="dark"] .ctrl-select,
+  html[data-web-mode="dark"] .ai-select {
+    background: var(--w-input-bg);
+    border-color: var(--w-border-2);
+    color: var(--w-text);
+  }
+  html[data-web-mode="dark"] .meta-right { color: var(--w-muted); }
+  html[data-web-mode="dark"] .chip {
+    background: rgba(16, 185, 129, 0.14);
+    border-color: rgba(52, 211, 153, 0.35);
+    color: #6ee7b7;
+  }
+  html[data-web-mode="dark"] .chip.paused {
+    background: rgba(245, 158, 11, 0.14);
+    border-color: rgba(251, 191, 36, 0.38);
+    color: #fcd34d;
+  }
+  html[data-web-mode="dark"] .chip.err {
+    background: rgba(244, 63, 94, 0.14);
+    border-color: rgba(251, 113, 133, 0.38);
+    color: #fda4af;
+  }
+  html[data-web-mode="dark"] .pick {
+    background: var(--w-panel);
+    border-color: var(--w-border-2);
+    color: var(--w-text-2);
+  }
+  html[data-web-mode="dark"] .pick:hover {
+    border-color: var(--w-accent);
+    color: var(--w-accent);
+  }
+  html[data-web-mode="dark"] .pick.active {
+    background: var(--w-accent);
+    border-color: var(--w-accent);
+    color: #0b0f17;
+  }
+  html[data-web-mode="dark"] .panel,
+  html[data-web-mode="dark"] .stat,
+  html[data-web-mode="dark"] .edu-card {
+    background: var(--w-panel);
+    border-color: var(--w-border);
+  }
+  html[data-web-mode="dark"] .panel-title,
+  html[data-web-mode="dark"] .edu-card h3 { color: var(--w-text); }
+  html[data-web-mode="dark"] .panel-title span { color: var(--w-accent); }
+  html[data-web-mode="dark"] .panel-sub,
+  html[data-web-mode="dark"] .stat-lbl,
+  html[data-web-mode="dark"] .stat-sub,
+  html[data-web-mode="dark"] .edu-card p,
+  html[data-web-mode="dark"] .legend,
+  html[data-web-mode="dark"] .note { color: var(--w-muted); }
+  html[data-web-mode="dark"] .stat-val { color: var(--w-text); }
+  html[data-web-mode="dark"] .stat-val.pos,
+  html[data-web-mode="dark"] .tick-up { color: #34d399 !important; }
+  html[data-web-mode="dark"] .stat-val.neg,
+  html[data-web-mode="dark"] .tick-dn { color: #fb7185 !important; }
+  html[data-web-mode="dark"] .stat-val.lime { color: #fbbf24; }
+  html[data-web-mode="dark"] .code-pill {
+    background: var(--w-panel-2);
+    border-color: var(--w-border-2);
+    color: var(--w-text-2);
+  }
+
+  /* SuperChart Chrome in Dark Web Theme */
+  html[data-web-mode="dark"] .sc-panel.sc-fullscreen { background: var(--w-panel) !important; }
+  html[data-web-mode="dark"] .sc-mkt-bar,
+  html[data-web-mode="dark"] .sc-corr-bar,
+  html[data-web-mode="dark"] .sc-corridor-bar,
+  html[data-web-mode="dark"] .sc-replay-bar,
+  html[data-web-mode="dark"] .sc-bar,
+  html[data-web-mode="dark"] #scAbsStrip,
+  html[data-web-mode="dark"] .sc-skew-wrap {
+    background: var(--w-bar) !important;
+    border-color: var(--w-border) !important;
+    color: var(--w-text-2) !important;
+  }
+  html[data-web-mode="dark"] .sc-sym,
+  html[data-web-mode="dark"] .mkt-clock {
+    background: var(--w-panel-2) !important;
+    border-color: var(--w-border-2) !important;
+    color: var(--w-text) !important;
+  }
+  html[data-web-mode="dark"] .mkt-clock-sub,
+  html[data-web-mode="dark"] .mkt-reason,
+  html[data-web-mode="dark"] .sc-foot,
+  html[data-web-mode="dark"] .sc-skew-hdr { color: var(--w-muted) !important; }
+  html[data-web-mode="dark"] .sc-skew-hdr b { color: var(--w-text) !important; }
+  html[data-web-mode="dark"] .sc-tf { color: var(--w-muted) !important; }
+  html[data-web-mode="dark"] .sc-tf:hover {
+    background: var(--w-panel-2) !important;
+    color: var(--w-text) !important;
+  }
+  html[data-web-mode="dark"] .sc-tf.active {
+    background: var(--w-accent) !important;
+    color: #0b0f17 !important;
+  }
+  html[data-web-mode="dark"] .sc-pill,
+  html[data-web-mode="dark"] .sc-preset,
+  html[data-web-mode="dark"] .sc-rng {
+    background: var(--w-panel-2) !important;
+    border-color: var(--w-border-2) !important;
+    color: var(--w-text-2) !important;
+  }
+  html[data-web-mode="dark"] .sc-pill:hover,
+  html[data-web-mode="dark"] .sc-preset:hover,
+  html[data-web-mode="dark"] .sc-rng:hover {
+    border-color: var(--w-accent) !important;
+    color: var(--w-text) !important;
+  }
+  html[data-web-mode="dark"] .sc-preset.active {
+    background: var(--w-accent) !important;
+    border-color: var(--w-accent) !important;
+    color: #0b0f17 !important;
+  }
+  html[data-web-mode="dark"] .sc-rng.active {
+    background: #7c3aed !important;
+    border-color: #8b5cf6 !important;
+    color: #ffffff !important;
+  }
+  html[data-web-mode="dark"] .sc-pill.active-green {
+    background: rgba(16, 185, 129, 0.16) !important;
+    border-color: rgba(52, 211, 153, 0.45) !important;
+    color: #6ee7b7 !important;
+  }
+  html[data-web-mode="dark"] .sc-pill.active-purple {
+    background: rgba(168, 85, 247, 0.18) !important;
+    border-color: rgba(192, 132, 252, 0.48) !important;
+    color: #e9d5ff !important;
+  }
+  html[data-web-mode="dark"] .sc-pill.active-amber {
+    background: rgba(245, 158, 11, 0.16) !important;
+    border-color: rgba(251, 191, 36, 0.48) !important;
+    color: #fde68a !important;
+  }
+  html[data-web-mode="dark"] .sc-layers-pop,
+  html[data-web-mode="dark"] .sc-cfg-pop {
+    background: var(--w-panel) !important;
+    border-color: var(--w-border-2) !important;
+    color: var(--w-text) !important;
+    box-shadow: 0 22px 58px rgba(0, 0, 0, 0.65) !important;
+  }
+  html[data-web-mode="dark"] .sc-layers-hdr,
+  html[data-web-mode="dark"] .sc-cfg-hdr,
+  html[data-web-mode="dark"] .sc-cfg-title {
+    color: var(--w-text) !important;
+    border-color: var(--w-border) !important;
+  }
+  html[data-web-mode="dark"] .sc-cfg-row,
+  html[data-web-mode="dark"] .sc-cfg-band {
+    color: var(--w-text-2) !important;
+    border-color: var(--w-border) !important;
+  }
+  html[data-web-mode="dark"] .sc-cfg-pop select,
+  html[data-web-mode="dark"] .sc-cfg-pop input[type="number"] {
+    background: var(--w-input-bg) !important;
+    border-color: var(--w-border-2) !important;
+    color: var(--w-text) !important;
+  }
+  html[data-web-mode="dark"] .sc-cfg-tab {
+    background: var(--w-bar) !important;
+    color: var(--w-muted) !important;
+  }
+  html[data-web-mode="dark"] .sc-cfg-tab.active {
+    background: var(--w-accent) !important;
+    color: #0b0f17 !important;
+  }
+  html[data-web-mode="dark"] .sc-cfg-close:hover { color: var(--w-text) !important; }
+  html[data-web-mode="dark"] .mkt-badge {
+    background: var(--w-panel-2) !important;
+    border-color: var(--w-border-2) !important;
+    color: var(--w-text-2) !important;
+  }
+  html[data-web-mode="dark"] .mkt-badge.open {
+    background: rgba(16, 185, 129, 0.16) !important;
+    border-color: rgba(52, 211, 153, 0.5) !important;
+    color: #6ee7b7 !important;
+  }
+  html[data-web-mode="dark"] .mkt-badge.pre {
+    background: rgba(245, 158, 11, 0.16) !important;
+    border-color: rgba(251, 191, 36, 0.5) !important;
+    color: #fde68a !important;
+  }
+  html[data-web-mode="dark"] .mkt-badge.after {
+    background: rgba(168, 85, 247, 0.16) !important;
+    border-color: rgba(192, 132, 252, 0.5) !important;
+    color: #e9d5ff !important;
+  }
+  html[data-web-mode="dark"] .mkt-badge.closed {
+    background: rgba(244, 63, 94, 0.16) !important;
+    border-color: rgba(251, 113, 133, 0.5) !important;
+    color: #fda4af !important;
+  }
+  html[data-web-mode="dark"] .sess-pill {
+    background: var(--w-panel-2) !important;
+    border-color: var(--w-border) !important;
+    color: var(--w-muted) !important;
+  }
+  html[data-web-mode="dark"] .sess-pill.sched {
+    background: var(--w-panel-2) !important;
+    border-color: var(--w-border-2) !important;
+    color: var(--w-text-2) !important;
+  }
+  html[data-web-mode="dark"] .sess-pill.active-asia {
+    background: rgba(56, 189, 248, 0.18) !important;
+    border-color: rgba(56, 189, 248, 0.65) !important;
+    color: #7dd3fc !important;
+  }
+  html[data-web-mode="dark"] .sess-pill.active-london {
+    background: rgba(251, 191, 36, 0.18) !important;
+    border-color: rgba(251, 191, 36, 0.65) !important;
+    color: #fde68a !important;
+  }
+  html[data-web-mode="dark"] .sess-pill.active-ny {
+    background: rgba(52, 211, 153, 0.18) !important;
+    border-color: rgba(52, 211, 153, 0.65) !important;
+    color: #6ee7b7 !important;
+  }
+  html[data-web-mode="dark"] .sess-pill.active-overnight {
+    background: rgba(192, 132, 252, 0.18) !important;
+    border-color: rgba(192, 132, 252, 0.65) !important;
+    color: #e9d5ff !important;
+  }
+  html[data-web-mode="dark"] .sess-overlap {
+    background: rgba(245, 158, 11, 0.18) !important;
+    border-color: rgba(251, 191, 36, 0.5) !important;
+    color: #fde68a !important;
+  }
+  html[data-web-mode="dark"] .corr-chip,
+  html[data-web-mode="dark"] .corr-sig,
+  html[data-web-mode="dark"] .cor-chip {
+    background: var(--w-panel-2) !important;
+    border-color: var(--w-border-2) !important;
+    color: var(--w-text-2) !important;
+  }
+  html[data-web-mode="dark"] .corr-chip.lead {
+    border-color: var(--w-accent) !important;
+    color: var(--w-text) !important;
+  }
+  html[data-web-mode="dark"] .corr-chip .cp-up { color: #34d399 !important; }
+  html[data-web-mode="dark"] .corr-chip .cp-dn { color: #fb7185 !important; }
+  html[data-web-mode="dark"] .corr-chip .cp-fl { color: var(--w-muted) !important; }
+  html[data-web-mode="dark"] .cor-track { background: rgba(148, 163, 184, 0.25) !important; }
+  html[data-web-mode="dark"] .cor-zg { background: var(--w-text) !important; }
+  html[data-web-mode="dark"] .cor-dot { border-color: var(--w-panel) !important; }
+  html[data-web-mode="dark"] #scAbsStrip span[style*="background:#ffffff"],
+  html[data-web-mode="dark"] #scAbsStrip span[style*="background:#111722"] {
+    background: var(--w-panel-2) !important;
+    border-color: var(--w-border-2) !important;
+    color: var(--w-text-2) !important;
+  }
+  html[data-web-mode="dark"] #scAbsStrip span[style*="color:#0f172a"],
+  html[data-web-mode="dark"] #scAbsStrip span[style*="color:#f8fafc"] { color: var(--w-text) !important; }
+
+  /* Desk Cards, Tables & Markets in Dark Web Theme */
+  html[data-web-mode="dark"] .desk-card {
+    background: var(--w-bar);
+    border-color: var(--w-border);
+  }
+  html[data-web-mode="dark"] .desk-hdr { color: var(--w-text); }
+  html[data-web-mode="dark"] .desk-meta,
+  html[data-web-mode="dark"] .dk-note { color: var(--w-muted); }
+  html[data-web-mode="dark"] .desk-scroll {
+    background: var(--w-panel);
+    border-color: var(--w-border);
+  }
+  html[data-web-mode="dark"] table.dk-tbl { color: var(--w-text-2); }
+  html[data-web-mode="dark"] table.dk-tbl thead th {
+    background: var(--w-panel-2);
+    color: var(--w-muted);
+    border-bottom-color: var(--w-border-2);
+  }
+  html[data-web-mode="dark"] table.dk-tbl tbody td { border-bottom-color: var(--w-border); }
+  html[data-web-mode="dark"] table.dk-tbl tbody tr:hover { background: var(--w-hover); }
+  html[data-web-mode="dark"] table.dk-tbl tbody tr.is-active-sym,
+  html[data-web-mode="dark"] table.dk-tbl tbody tr.is-big { background: var(--w-accent-soft); }
+  html[data-web-mode="dark"] table.dk-tbl tbody tr.is-poc { background: rgba(245, 158, 11, 0.16); }
+  html[data-web-mode="dark"] .dk-pill.pos { background: rgba(16, 185, 129, 0.16); color: #6ee7b7; }
+  html[data-web-mode="dark"] .dk-pill.neg { background: rgba(244, 63, 94, 0.16); color: #fda4af; }
+  html[data-web-mode="dark"] .dk-pill.warn { background: rgba(245, 158, 11, 0.16); color: #fde68a; }
+  html[data-web-mode="dark"] .dk-pill.info { background: var(--w-accent-soft); color: var(--w-accent); }
+  html[data-web-mode="dark"] .speed-strip { color: var(--w-muted); }
+  html[data-web-mode="dark"] .speed-chip {
+    background: var(--w-panel-2);
+    border-color: var(--w-border);
+  }
+  html[data-web-mode="dark"] .speed-chip b,
+  html[data-web-mode="dark"] .wl-c-sym { color: var(--w-text) !important; }
+  html[data-web-mode="dark"] #futBody,
+  html[data-web-mode="dark"] #emBody,
+  html[data-web-mode="dark"] #snapBody { color: var(--w-text-2) !important; }
+
+  /* Planner, Levels, Intraday Flow, News, AI, Popovers & Modals in Dark Web Theme */
+  html[data-web-mode="dark"] .tv-kpi,
+  html[data-web-mode="dark"] .tv-plan-doc,
+  html[data-web-mode="dark"] .pl-card,
+  html[data-web-mode="dark"] .fl-kpi,
+  html[data-web-mode="dark"] .lv-card,
+  html[data-web-mode="dark"] .lv-conf-card,
+  html[data-web-mode="dark"] .ff-card,
+  html[data-web-mode="dark"] .ai-box {
+    background: var(--w-bar);
+    border-color: var(--w-border);
+    color: var(--w-text-2);
+  }
+  html[data-web-mode="dark"] .pl-lv,
+  html[data-web-mode="dark"] .lv-row,
+  html[data-web-mode="dark"] .ff-wrap,
+  html[data-web-mode="dark"] .ff-mini-row,
+  html[data-web-mode="dark"] .ai-out {
+    background: var(--w-panel);
+    border-color: var(--w-border);
+    color: var(--w-text-2);
+  }
+  html[data-web-mode="dark"] .tv-doc-title,
+  html[data-web-mode="dark"] .tv-doc-h,
+  html[data-web-mode="dark"] .tv-doc-ul li b,
+  html[data-web-mode="dark"] .pl-title,
+  html[data-web-mode="dark"] .pl-lv strong,
+  html[data-web-mode="dark"] .pl-text b,
+  html[data-web-mode="dark"] .fl-kpi strong,
+  html[data-web-mode="dark"] .lv-name,
+  html[data-web-mode="dark"] .lv-conf-hdr,
+  html[data-web-mode="dark"] .ff-card-hdr,
+  html[data-web-mode="dark"] .ff-mini-row a,
+  html[data-web-mode="dark"] .ff-link,
+  html[data-web-mode="dark"] .imp-item strong,
+  html[data-web-mode="dark"] .pop-title,
+  html[data-web-mode="dark"] .pop-row strong { color: var(--w-text) !important; }
+  html[data-web-mode="dark"] .tv-doc-ul li,
+  html[data-web-mode="dark"] .pl-text,
+  html[data-web-mode="dark"] .imp-item,
+  html[data-web-mode="dark"] table.ff-tbl tbody td { color: var(--w-text-2) !important; }
+  html[data-web-mode="dark"] .tv-kpi .tk-lbl,
+  html[data-web-mode="dark"] .tv-kpi .tk-sub,
+  html[data-web-mode="dark"] .tv-doc-sub,
+  html[data-web-mode="dark"] .tv-lv-pct,
+  html[data-web-mode="dark"] .pl-lv span,
+  html[data-web-mode="dark"] .pl-note,
+  html[data-web-mode="dark"] .fl-kpi span,
+  html[data-web-mode="dark"] .lv-conf-tags,
+  html[data-web-mode="dark"] .ai-out.muted,
+  html[data-web-mode="dark"] .footer { color: var(--w-muted) !important; }
+  html[data-web-mode="dark"] .tv-kpi .tk-val.amber,
+  html[data-web-mode="dark"] .tv-lv-price.amber,
+  html[data-web-mode="dark"] .lv-conf-star { color: #fbbf24 !important; }
+  html[data-web-mode="dark"] .tv-kpi .tk-val.green,
+  html[data-web-mode="dark"] .tv-lv-price.green,
+  html[data-web-mode="dark"] .pl-lv strong.tp,
+  html[data-web-mode="dark"] .pl-lv strong.rr { color: #34d399 !important; }
+  html[data-web-mode="dark"] .tv-kpi .tk-val.red,
+  html[data-web-mode="dark"] .tv-lv-price.red,
+  html[data-web-mode="dark"] .pl-lv strong.sl { color: #fb7185 !important; }
+  html[data-web-mode="dark"] .pl-dir.LONG,
+  html[data-web-mode="dark"] .fl-bias.bull { background: rgba(16, 185, 129, 0.16) !important; color: #6ee7b7 !important; border-color: rgba(52, 211, 153, 0.4) !important; }
+  html[data-web-mode="dark"] .pl-dir.SHORT,
+  html[data-web-mode="dark"] .fl-bias.bear { background: rgba(244, 63, 94, 0.16) !important; color: #fda4af !important; border-color: rgba(251, 113, 133, 0.4) !important; }
+  html[data-web-mode="dark"] .pl-grade { background: rgba(245, 158, 11, 0.16) !important; color: #fde68a !important; }
+  html[data-web-mode="dark"] .pl-status,
+  html[data-web-mode="dark"] .fl-bias { background: var(--w-panel-2) !important; color: var(--w-text-2) !important; border-color: var(--w-border-2) !important; }
+  html[data-web-mode="dark"] .pl-status.ACTIVE { background: rgba(56, 189, 248, 0.18) !important; color: #7dd3fc !important; }
+  html[data-web-mode="dark"] .pl-status.INVALIDATED { background: rgba(244, 63, 94, 0.16) !important; color: #fda4af !important; }
+  html[data-web-mode="dark"] .lv-card-hdr {
+    background: var(--w-panel-2) !important;
+    border-bottom-color: var(--w-border) !important;
+    color: var(--w-text) !important;
+  }
+  html[data-web-mode="dark"] .lv-card-hdr.core,
+  html[data-web-mode="dark"] .lv-card-hdr.struct { color: #7dd3fc !important; }
+  html[data-web-mode="dark"] .lv-card-hdr.positive,
+  html[data-web-mode="dark"] .lv-card-hdr.abs { color: #6ee7b7 !important; }
+  html[data-web-mode="dark"] .lv-card-hdr.negative { color: #fda4af !important; }
+  html[data-web-mode="dark"] .lv-card-hdr.range { color: #fde68a !important; }
+  html[data-web-mode="dark"] .lv-row:hover { background: var(--w-hover) !important; }
+  html[data-web-mode="dark"] .lv-price {
+    background: var(--w-panel-2) !important;
+    border-color: var(--w-border-2) !important;
+    color: var(--w-text) !important;
+  }
+  html[data-web-mode="dark"] .lv-tier { background: var(--w-panel-2) !important; color: var(--w-text-2) !important; }
+  html[data-web-mode="dark"] .lv-bar { background: rgba(148, 163, 184, 0.18) !important; }
+  html[data-web-mode="dark"] .lv-jump { background: var(--w-panel-2) !important; border-color: var(--w-border-2) !important; color: #7dd3fc !important; }
+  html[data-web-mode="dark"] .lv-pill { background: var(--w-panel-2) !important; border-color: var(--w-border-2) !important; color: var(--w-text-2) !important; }
+  html[data-web-mode="dark"] .lv-pill.active { background: var(--w-accent) !important; border-color: var(--w-accent) !important; color: #0b0f17 !important; }
+  html[data-web-mode="dark"] .lv-conf-card.r1 { background: linear-gradient(135deg, rgba(245, 158, 11, 0.18), var(--w-panel)) !important; border-color: rgba(251, 191, 36, 0.5) !important; }
+  html[data-web-mode="dark"] .lv-spot-bar { background: var(--w-accent-soft) !important; border-color: var(--w-accent) !important; color: var(--w-text) !important; }
+  html[data-web-mode="dark"] .lv-code.core,
+  html[data-web-mode="dark"] .lv-code.struct { color: #7dd3fc !important; }
+  html[data-web-mode="dark"] .lv-code.positive,
+  html[data-web-mode="dark"] .lv-code.abs { color: #6ee7b7 !important; }
+  html[data-web-mode="dark"] .lv-code.negative { color: #fda4af !important; }
+  html[data-web-mode="dark"] .lv-code.range { color: #fde68a !important; }
+  html[data-web-mode="dark"] table.ff-tbl thead th {
+    background: var(--w-panel-2);
+    color: var(--w-muted);
+    border-bottom-color: var(--w-border-2);
+  }
+  html[data-web-mode="dark"] table.ff-tbl tbody td { border-bottom-color: var(--w-border); }
+  html[data-web-mode="dark"] table.ff-tbl tbody tr:hover { background: var(--w-hover); }
+  html[data-web-mode="dark"] .ff-detail-row { background: var(--w-bar) !important; }
+  html[data-web-mode="dark"] .ff-day-row td { background: var(--w-accent-soft) !important; color: var(--w-accent) !important; }
+  html[data-web-mode="dark"] #ffSearch {
+    background: var(--w-input-bg) !important;
+    border-color: var(--w-border-2) !important;
+    color: var(--w-text) !important;
+  }
+  html[data-web-mode="dark"] .ff-pill { background: var(--w-panel-2); border-color: var(--w-border-2); color: var(--w-text-2); }
+  html[data-web-mode="dark"] .ff-pill.active { background: var(--w-accent); border-color: var(--w-accent); color: #0b0f17; }
+  html[data-web-mode="dark"] .ff-ccy { background: var(--w-panel-2); border-color: var(--w-border-2); color: var(--w-text); }
+  html[data-web-mode="dark"] .ff-next-pill { background: var(--w-panel-2) !important; border-color: var(--w-border-2) !important; color: var(--w-text-2) !important; }
+  html[data-web-mode="dark"] .ff-next-pill:hover { color: var(--w-text) !important; }
+  html[data-web-mode="dark"] .note,
+  html[data-web-mode="dark"] #summaryNote {
+    background: var(--w-bar) !important;
+    color: var(--w-text-2) !important;
+  }
+  html[data-web-mode="dark"] .note strong,
+  html[data-web-mode="dark"] #summaryNote strong { color: var(--w-text) !important; }
+  html[data-web-mode="dark"] .sf-toolbar { background: var(--w-bar); border-bottom-color: var(--w-border); }
+  html[data-web-mode="dark"] .sf-lbl { color: var(--w-muted); }
+  html[data-web-mode="dark"] .sf-pill { background: var(--w-panel-2); border-color: var(--w-border-2); color: var(--w-text-2); }
+  html[data-web-mode="dark"] .sf-pill.active { background: var(--w-accent); border-color: var(--w-accent); color: #0b0f17; }
+  html[data-web-mode="dark"] .pop,
+  html[data-web-mode="dark"] .tip {
+    background: var(--w-panel);
+    border-color: var(--w-border-2);
+    color: var(--w-text);
+  }
+  html[data-web-mode="dark"] .pop-title { border-bottom-color: var(--w-border); }
+  html[data-web-mode="dark"] .footer { border-top-color: var(--w-border); }
+  html[data-web-mode="dark"] #feedsModal > div {
+    background: var(--w-panel) !important;
+    border-color: var(--w-border-2) !important;
+    color: var(--w-text) !important;
+  }
+  html[data-web-mode="dark"] #feedsModal #feedsStatusLine,
+  html[data-web-mode="dark"] #feedsModal div[style*="background:#f8fafc"],
+  html[data-web-mode="dark"] #feedsModal div[style*="background:#f4f6f9"],
+  html[data-web-mode="dark"] #feedsModal div[style*="background:#090e18"] {
+    background: var(--w-bar) !important;
+    border-color: var(--w-border) !important;
+    color: var(--w-text-2) !important;
+  }
+  html[data-web-mode="dark"] #feedsModal input,
+  html[data-web-mode="dark"] #feedsModal select {
+    background: var(--w-input-bg) !important;
+    border-color: var(--w-border-2) !important;
+    color: var(--w-text) !important;
+  }
+  html[data-web-mode="dark"] #feedsModal b[style*="color:#0f172a"],
+  html[data-web-mode="dark"] #feedsModal b[style*="color:#f8fafc"] { color: var(--w-text) !important; }
+  html[data-web-mode="dark"] #feedsModal button#capClearBtn,
+  html[data-web-mode="dark"] #feedsModal button#oaClearBtn,
+  html[data-web-mode="dark"] #feedsModal button#trClearBtn {
+    background: var(--w-panel-2) !important;
+    border-color: rgba(251, 113, 133, 0.45) !important;
+    color: #fda4af !important;
+  }
+  html[data-web-mode="dark"] .panel [style*="color:#0f172a"],
+  html[data-web-mode="dark"] table.ff-tbl [style*="color:#0f172a"] { color: var(--w-text) !important; }
+  html[data-web-mode="dark"] .panel [style*="color:#334155"],
+  html[data-web-mode="dark"] table.ff-tbl [style*="color:#334155"] { color: var(--w-text-2) !important; }
+  html[data-web-mode="dark"] .panel [style*="background:#f8fafc"] { background: var(--w-bar) !important; }
+  html[data-web-mode="dark"] .panel [style*="background:#ffffff"] { background: var(--w-panel) !important; }
+  html[data-web-mode="dark"] .panel [style*="border:1px solid rgba(15,23,42"] { border-color: var(--w-border) !important; }
+
+  /* SuperChart HUD decoupled from Web Theme (follows SuperChart Canvas dark/light!) */
+  .sc-stage[data-sc-dark="1"] .sc-hud {
+    background: rgba(11, 15, 23, 0.86) !important;
+    color: #e2e8f0 !important;
+    border-color: rgba(148, 163, 184, 0.24) !important;
+  }
+  .sc-stage[data-sc-dark="1"] .sc-hud .poc { color: #fbbf24 !important; }
+  .sc-stage[data-sc-dark="1"] .sc-hud .vwap { color: #f87171 !important; }
+  .sc-stage[data-sc-dark="1"] .sc-hud .vb { color: #c084fc !important; }
+  .sc-stage .sc-hud .up { color: var(--sc-up-col, #047857) !important; }
+  .sc-stage .sc-hud .dn { color: var(--sc-dn-col, #7e22ce) !important; }
+
+  /* Theme Studio Modal */
+  #themeModal {
+    position: fixed; inset: 0; z-index: 10002;
+    display: none; align-items: center; justify-content: center;
+    background: rgba(4, 7, 14, 0.62); backdrop-filter: blur(5px);
+    padding: 16px;
+  }
+  .tm-dialog {
+    width: min(610px, 96vw); max-height: 92vh; overflow-y: auto;
+    background: var(--w-panel); border: 1px solid var(--w-border-2);
+    border-radius: 16px; color: var(--w-text);
+    box-shadow: 0 26px 70px rgba(0, 0, 0, 0.42);
+    font-family: 'Plus Jakarta Sans', 'Inter', sans-serif;
+    padding: 16px 18px;
+  }
+  .tm-hdr {
+    display: flex; align-items: center; justify-content: space-between;
+    padding-bottom: 10px; margin-bottom: 12px;
+    border-bottom: 1px solid var(--w-border);
+  }
+  .tm-title {
+    font-family: 'JetBrains Mono', monospace; font-size: 12px; font-weight: 700;
+    letter-spacing: 0.04em; color: var(--w-text);
+  }
+  .tm-close {
+    background: transparent; border: 0; color: var(--w-muted);
+    font-size: 18px; line-height: 1; cursor: pointer; padding: 2px 6px; border-radius: 6px;
+  }
+  .tm-close:hover { background: var(--w-bar); color: var(--w-text); }
+  .tm-tabs {
+    display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px;
+    background: var(--w-bar); padding: 4px; border-radius: 10px;
+    border: 1px solid var(--w-border); margin-bottom: 12px;
+  }
+  .tm-tab {
+    border: 0; border-radius: 7px; padding: 7px 8px;
+    background: transparent; color: var(--w-muted);
+    font-family: 'Plus Jakarta Sans', 'Inter', sans-serif;
+    font-size: 12px; font-weight: 700; cursor: pointer;
+    transition: all .16s ease;
+  }
+  .tm-tab:hover { color: var(--w-text); }
+  .tm-tab.active {
+    background: var(--w-panel); color: var(--w-accent);
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.12);
+  }
+  .tm-sec-lbl {
+    font-family: 'JetBrains Mono', monospace; font-size: 10px; font-weight: 700;
+    color: var(--w-muted); letter-spacing: 0.05em; margin: 10px 0 6px;
+    display: flex; align-items: center; justify-content: space-between;
+  }
+  .tm-presets {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(108px, 1fr));
+    gap: 7px; margin-bottom: 10px;
+  }
+  .tm-card {
+    display: flex; flex-direction: column; align-items: stretch; gap: 6px;
+    padding: 8px; border-radius: 10px; cursor: pointer;
+    background: var(--w-bar); border: 1.5px solid var(--w-border);
+    color: var(--w-text-2); font-size: 11px; font-weight: 600; text-align: center;
+    transition: border-color .15s ease, transform .15s ease;
+  }
+  .tm-card:hover { border-color: var(--w-accent); transform: translateY(-1px); }
+  .tm-card.active {
+    border-color: var(--w-accent);
+    background: var(--w-accent-soft);
+    color: var(--w-text);
+  }
+  .tm-swatch {
+    display: flex; align-items: center; justify-content: center;
+    height: 28px; border-radius: 6px; overflow: hidden;
+    border: 1px solid rgba(148, 163, 184, 0.28);
+  }
+  .tm-swatch i { display: block; height: 100%; flex: 1; }
+  .tm-preview-wrap {
+    margin: 2px 0 10px; border-radius: 10px; overflow: hidden;
+    border: 1px solid var(--w-border-2);
+    background: var(--sc-bg, #edf0f4);
+  }
+  #tmPreviewCv { display: block; width: 100%; height: 118px; }
+  .tm-grid-2 {
+    display: grid; grid-template-columns: 1fr 1fr; gap: 10px;
+  }
+  .tm-box {
+    background: var(--w-bar); border: 1px solid var(--w-border);
+    border-radius: 10px; padding: 10px 12px;
+  }
+  .tm-box-title {
+    font-family: 'JetBrains Mono', monospace; font-size: 10.5px; font-weight: 700;
+    color: var(--w-text); margin-bottom: 6px;
+  }
+  .tm-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 5px 0; font-size: 12px; color: var(--w-text-2);
+    border-bottom: 1px solid var(--w-border);
+  }
+  .tm-row:last-child { border-bottom: 0; }
+  .tm-ctl { display: flex; align-items: center; gap: 7px; }
+  .tm-dialog input[type="color"] {
+    width: 30px; height: 24px; padding: 1px; border-radius: 6px;
+    border: 1px solid var(--w-border-2); background: var(--w-panel); cursor: pointer;
+  }
+  .tm-dialog input[type="range"] { width: 96px; accent-color: var(--w-accent); }
+  .tm-dialog input[type="checkbox"] { accent-color: var(--w-accent); cursor: pointer; }
+  .tm-hex {
+    font-family: 'JetBrains Mono', monospace; font-size: 10px; color: var(--w-muted);
+    min-width: 54px; text-align: right;
+  }
+  .tm-inline-btn {
+    background: var(--w-panel); border: 1px solid var(--w-border-2);
+    color: var(--w-accent); border-radius: 7px; padding: 4px 9px;
+    font-size: 11px; font-weight: 700; cursor: pointer;
+  }
+  .tm-inline-btn:hover { background: var(--w-accent-soft); border-color: var(--w-accent); }
+  .tm-foot {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+    margin-top: 14px; padding-top: 10px; border-top: 1px solid var(--w-border);
+  }
+  .tm-btn {
+    padding: 6px 12px; border-radius: 8px; border: 1px solid var(--w-border-2);
+    background: var(--w-bar); color: var(--w-text-2);
+    font-size: 11.5px; font-weight: 700; cursor: pointer;
+  }
+  .tm-btn:hover { border-color: var(--w-accent); color: var(--w-text); }
+  .tm-btn.primary {
+    background: var(--w-accent); border-color: var(--w-accent); color: #ffffff;
+  }
+  html[data-web-mode="dark"] .tm-btn.primary { color: #0b0f17; }
+  @media (max-width: 620px) {
+    .tm-grid-2 { grid-template-columns: 1fr; }
+    .tm-presets { grid-template-columns: repeat(2, 1fr); }
+  }
 </style>
 </head>
 <body>
+<script>
+(function(){
+  try {
+    var raw = localStorage.getItem('quantira_theme_v1');
+    if (!raw) return;
+    var t = JSON.parse(raw);
+    if (!t || !t.web) return;
+    var lum = function(h){
+      h = String(h || '#f6f7f9').replace('#','');
+      if (h.length === 3) h = h[0]+h[0]+h[1]+h[1]+h[2]+h[2];
+      var n = parseInt(h.slice(0,6), 16);
+      if (isNaN(n)) return 0.9;
+      return (0.299*((n>>16)&255) + 0.587*((n>>8)&255) + 0.114*(n&255)) / 255;
+    };
+    var w = t.web, bg = w.bg || '#f6f7f9', panel = w.panel || '#ffffff', acc = w.accent || '#2563eb';
+    var dark = lum(bg) < 0.42;
+    var r = document.documentElement;
+    r.dataset.webTheme = w.preset || 'light';
+    r.dataset.webMode = dark ? 'dark' : 'light';
+    r.style.setProperty('--w-bg', bg);
+    r.style.setProperty('--w-panel', panel);
+    r.style.setProperty('--w-accent', acc);
+    if (dark) {
+      r.style.setProperty('--w-panel-2', '#1b2230');
+      r.style.setProperty('--w-bar', '#101520');
+      r.style.setProperty('--w-text', '#f1f5f9');
+      r.style.setProperty('--w-text-2', '#cbd5e1');
+      r.style.setProperty('--w-muted', '#94a3b8');
+      r.style.setProperty('--w-border', 'rgba(148,163,184,0.16)');
+      r.style.setProperty('--w-border-2', 'rgba(148,163,184,0.26)');
+      r.style.setProperty('--w-topnav-bg', 'rgba(10,13,20,0.88)');
+      r.style.setProperty('--w-input-bg', '#0e131e');
+      r.style.setProperty('--w-hover', 'rgba(148,163,184,0.12)');
+    }
+    if (t.chart && t.chart.bg) r.style.setProperty('--sc-bg', t.chart.bg);
+  } catch (e) {}
+})();
+</script>
 
 <nav class="topnav">
   <a class="brand" href="#top">
@@ -1833,6 +2660,7 @@
     <a class="mnav-link" href="#aiSection"><span class="mnav-roll"><span class="mnav-txt">AI Brief</span><span class="mnav-txt mnav-txt-alt" aria-hidden="true">AI Brief</span></span></a>
   </div>
   <div class="nav-actions">
+    <button id="themeBtn" class="btn-ghost" type="button" title="Chỉnh Theme Web, Theme SuperChart & Màu cây nến">🎨 Theme</button>
     <button id="feedsBtn" class="btn-ghost" title="Configure direct OANDA v20 / Tradier OPRA-CBOE API feeds">⚙ Feeds</button>
     <button id="copyCsvBtn" class="btn-ghost" title="Copy PURE_GEX_CSV for Charting.com indicator">Copy CSV</button>
   </div>
@@ -1974,6 +2802,7 @@
           </div>
         </div>
         <button id="scCfgBtn" class="sc-pill" type="button" title="Edit VWAP & Session Volume Profile settings">⚙ EDIT</button>
+        <button id="scThemeBtn" class="sc-pill" type="button" title="Chỉnh Theme SuperChart & Màu cây nến">🎨 THEME</button>
         <button id="scLvlBtn" class="sc-pill active-amber" type="button" title="Cycle ALL Real GEX + Key, 20 Levels, or Key Only">GEX ALL + KEY</button>
         <button id="scReplayBtn" class="sc-pill" type="button" title="Toggle Bar Replay / Backtest mode (no look-ahead bias on Price/SVP/VWAP/STRUCT/OF)">⏪ REPLAY</button>
         <button id="scZoomOut" class="sc-pill" type="button" title="Zoom out">−</button>
@@ -2346,7 +3175,7 @@
     <div class="legend">
       <span class="lg-item"><span class="lg-sw" style="background:var(--pos-hi)"></span>Positive Gamma</span>
       <span class="lg-item"><span class="lg-sw" style="background:var(--neg-hi)"></span>Negative Gamma</span>
-      <span class="lg-item"><span class="lg-ln" style="border-top:2px solid #0f172a"></span>Spot</span>
+      <span class="lg-item"><span class="lg-ln" style="border-top:2px solid var(--text)"></span>Spot</span>
       <span class="lg-item"><span class="lg-ln" style="border-top-color:var(--pos-hi)"></span>Call Wall</span>
       <span class="lg-item"><span class="lg-ln" style="border-top-color:var(--neg-hi)"></span>Put Wall</span>
       <span class="lg-item"><span class="lg-ln" style="border-top-color:var(--orange)"></span>Gamma Flip</span>
@@ -5490,6 +6319,247 @@ function _dashArr(style) {
   return style === 'dashed' ? [5, 4] : (style === 'dotted' ? [2, 3] : []);
 }
 
+/* ======================================================================
+   QUANTIRA THEME STUDIO ENGINE (Web Theme · SuperChart · Candlesticks)
+   ====================================================================== */
+const QT_THEME_KEY = 'quantira_theme_v1';
+const QT_WEB_PRESETS = {
+  light:    { label: 'Editorial Light', bg: '#f6f7f9', panel: '#ffffff', accent: '#2563eb' },
+  dark:     { label: 'Obsidian Dark',   bg: '#0f1117', panel: '#161b26', accent: '#3b82f6' },
+  midnight: { label: 'Midnight OLED',   bg: '#05070c', panel: '#0d111a', accent: '#38bdf8' },
+  nord:     { label: 'Nord Slate',      bg: '#1c222d', panel: '#242c3a', accent: '#88c0d0' },
+  warm:     { label: 'Warm Paper',      bg: '#f4efe6', panel: '#fffdf9', accent: '#b45309' },
+};
+const QT_CHART_PRESETS = {
+  qlight: { label: 'Quantira Light',   bg: '#edf0f4', grid: '#0f172a', gridOn: true, gridOp: 8,  axis: '#334155', cross: '#1e293b' },
+  tvdark: { label: 'TradingView Dark', bg: '#131722', grid: '#d1d4dc', gridOn: true, gridOp: 7,  axis: '#94a3b8', cross: '#cbd5e1' },
+  oled:   { label: 'OLED Black',       bg: '#06080d', grid: '#94a3b8', gridOn: true, gridOp: 8,  axis: '#8b9ab0', cross: '#e2e8f0' },
+  navy:   { label: 'Terminal Navy',    bg: '#0b1220', grid: '#93c5fd', gridOn: true, gridOp: 8,  axis: '#93a8c7', cross: '#bae6fd' },
+  white:  { label: 'Crisp White',      bg: '#ffffff', grid: '#0f172a', gridOn: true, gridOp: 6,  axis: '#334155', cross: '#1e293b' },
+  ivory:  { label: 'Warm Ivory',       bg: '#f5f0e6', grid: '#44403c', gridOn: true, gridOp: 8,  axis: '#44403c', cross: '#292524' },
+};
+const QT_CANDLE_PRESETS = {
+  quantira: { label: 'Quantira',      upBody: '#059669', upBorder: '#059669', upWick: '#059669', hollowUp: false, dnBody: '#7e22ce', dnBorder: '#7e22ce', dnWick: '#7e22ce', hollowDn: false },
+  tv:       { label: 'TradingView',   upBody: '#26a69a', upBorder: '#26a69a', upWick: '#26a69a', hollowUp: false, dnBody: '#ef5350', dnBorder: '#ef5350', dnWick: '#ef5350', hollowDn: false },
+  binance:  { label: 'Binance',       upBody: '#0ecb81', upBorder: '#0ecb81', upWick: '#0ecb81', hollowUp: false, dnBody: '#f6465d', dnBorder: '#f6465d', dnWick: '#f6465d', hollowDn: false },
+  bluered:  { label: 'Xanh / Đỏ',     upBody: '#2563eb', upBorder: '#1d4ed8', upWick: '#2563eb', hollowUp: false, dnBody: '#dc2626', dnBorder: '#b91c1c', dnWick: '#dc2626', hollowDn: false },
+  mono:     { label: 'Monochrome',    upBody: '#10b981', upBorder: '#059669', upWick: '#64748b', hollowUp: false, dnBody: '#334155', dnBorder: '#64748b', dnWick: '#64748b', hollowDn: false },
+  hollow:   { label: 'Nến Rỗng',      upBody: '#10b981', upBorder: '#10b981', upWick: '#10b981', hollowUp: true,  dnBody: '#ef4444', dnBorder: '#ef4444', dnWick: '#ef4444', hollowDn: false },
+};
+const QT_THEME_DEFAULT = {
+  web:    { preset: 'light',    bg: '#f6f7f9', panel: '#ffffff', accent: '#2563eb' },
+  chart:  { preset: 'qlight',   bg: '#edf0f4', grid: '#0f172a', gridOn: true, gridOp: 8, axis: '#334155', cross: '#1e293b' },
+  candle: { preset: 'quantira', upBody: '#059669', upBorder: '#059669', upWick: '#059669', hollowUp: false, dnBody: '#7e22ce', dnBorder: '#7e22ce', dnWick: '#7e22ce', hollowDn: false, linkWB: true, syncVolLine: true, syncCvd: false },
+};
+
+function _qtNormHex(hex, fb) {
+  const s = String(hex || '').trim().replace('#', '');
+  if (/^[0-9a-fA-F]{3}$/.test(s)) return ('#' + s[0] + s[0] + s[1] + s[1] + s[2] + s[2]).toLowerCase();
+  if (/^[0-9a-fA-F]{6}$/.test(s)) return ('#' + s).toLowerCase();
+  return fb || '#000000';
+}
+function _qtHexToRgb(hex) {
+  const h = _qtNormHex(hex, '#000000').slice(1);
+  const n = parseInt(h, 16);
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+}
+function _qtHexLum(hex) {
+  const [r, g, b] = _qtHexToRgb(hex);
+  return (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+}
+function _qtMixHex(h1, h2, t) {
+  const a = _qtHexToRgb(h1), b = _qtHexToRgb(h2);
+  const k = Math.max(0, Math.min(1, t));
+  const c = [0, 1, 2].map((i) => Math.round(a[i] + (b[i] - a[i]) * k).toString(16).padStart(2, '0'));
+  return '#' + c.join('');
+}
+function _qtContrastText(hex) {
+  return _qtHexLum(hex) > 0.58 ? '#0f172a' : '#ffffff';
+}
+
+const _SC_DARK_COL_MAP = {
+  '#0f172a': '#f8fafc', '#111827': '#f8fafc', '#1e293b': '#e2e8f0', '#334155': '#cbd5e1',
+  '#475569': '#94a3b8', '#64748b': '#94a3b8',
+  '#1d4ed8': '#60a5fa', '#1e40af': '#60a5fa', '#1e3a8a': '#93c5fd', '#2563eb': '#60a5fa',
+  '#3730a3': '#a5b4fc',
+  '#047857': '#34d399', '#059669': '#34d399', '#065f46': '#6ee7b7',
+  '#0f766e': '#2dd4bf', '#0d9488': '#2dd4bf', '#0e7490': '#22d3ee', '#0369a1': '#38bdf8',
+  '#dc2626': '#f87171', '#b91c1c': '#fb7185', '#991b1b': '#fca5a5', '#be123c': '#fb7185',
+  '#be185d': '#f472b6',
+  '#b45309': '#fbbf24', '#92400e': '#fcd34d', '#a16207': '#facc15', '#ca8a04': '#fde047',
+  '#c2410c': '#fb923c', '#d97706': '#fbbf24',
+  '#6d28d9': '#c084fc', '#7e22ce': '#c084fc', '#9333ea': '#d8b4fe',
+};
+function _scBoostCol(col, isDark) {
+  if (!isDark || !col) return col;
+  const s = String(col).trim();
+  const low = s.toLowerCase();
+  if (_SC_DARK_COL_MAP[low]) return _SC_DARK_COL_MAP[low];
+  if (low.startsWith('#') && _qtHexLum(low) < 0.36) return _qtMixHex(low, '#f8fafc', 0.48);
+  const m = low.match(/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*(?:,\s*([0-9.]+))?\s*\)$/);
+  if (m) {
+    const r = Number(m[1]), g = Number(m[2]), b = Number(m[3]), a = m[4] !== undefined ? Number(m[4]) : 1;
+    const lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+    if (lum < 0.38) {
+      const k = 0.48;
+      return `rgba(${Math.round(r + (248 - r) * k)}, ${Math.round(g + (250 - g) * k)}, ${Math.round(b + (252 - b) * k)}, ${a})`;
+    }
+  }
+  return col;
+}
+
+function _loadQtTheme() {
+  const base = JSON.parse(JSON.stringify(QT_THEME_DEFAULT));
+  try {
+    const raw = localStorage.getItem(QT_THEME_KEY);
+    if (raw) {
+      const p = JSON.parse(raw);
+      if (p.web) Object.assign(base.web, p.web);
+      if (p.chart) Object.assign(base.chart, p.chart);
+      if (p.candle) Object.assign(base.candle, p.candle);
+    }
+  } catch {}
+  return base;
+}
+let QT_THEME = _loadQtTheme();
+let _QT_SC_RESOLVED = {
+  chart: {
+    isDark: false, bg: '#edf0f4', paneBg: 'rgba(255, 255, 255, 0.58)', rvolPaneBg: 'rgba(255, 255, 255, 0.62)',
+    gridRgba: 'rgba(15, 23, 42, 0.08)', showGrid: true, axisBorder: '#cbd5e1', axisText: '#334155',
+    crosshairRgba: 'rgba(30, 41, 59, 0.45)', pillBg: 'rgba(255, 255, 255, 0.92)', pillBorder: 'rgba(15, 23, 42, 0.12)',
+    pillText: '#0f172a', cardBg: 'rgba(255, 255, 255, 0.90)', cardBorder: 'rgba(15, 23, 42, 0.18)',
+    zgCol: '#0f172a', zgBand: 'rgba(15, 23, 42, 0.08)', mutedText: '#64748b',
+    hvnPriBg: 'rgba(255, 251, 235, 0.72)', hvnSecBg: 'rgba(241, 245, 249, 0.70)',
+    hvnPriFill: 'rgba(180, 120, 32, 0.18)', hvnPriCore: 'rgba(180, 120, 32, 0.32)', hvnSecFill: 'rgba(71, 107, 145, 0.16)',
+    hvnResCol: '#b91c1c', hvnSupCol: '#047857', hvnBuyCol: '#059669', hvnSellCol: '#dc2626',
+    zeroLine: 'rgba(71, 85, 105, 0.42)', sessLine: 'rgba(148, 163, 184, 0.35)', divGrip: '#94a3b8',
+    cdBg: '#1e293b', cdText: '#f8fafc',
+  },
+  candle: {
+    upBody: '#059669', upBorder: '#059669', upWick: '#059669', hollowUp: false,
+    dnBody: '#7e22ce', dnBorder: '#7e22ce', dnWick: '#7e22ce', hollowDn: false,
+    syncVolLine: true, syncCvd: false,
+  },
+};
+function _getScChartTheme() { return _QT_SC_RESOLVED.chart; }
+function _getScCandleTheme() { return _QT_SC_RESOLVED.candle; }
+function _saveQtTheme() {
+  try { localStorage.setItem(QT_THEME_KEY, JSON.stringify(QT_THEME)); } catch {}
+}
+
+function applyQuantiraTheme(save = true) {
+  const w = QT_THEME.web, c = QT_THEME.chart, cd = QT_THEME.candle;
+  w.bg = _qtNormHex(w.bg, '#f6f7f9');
+  w.panel = _qtNormHex(w.panel, '#ffffff');
+  w.accent = _qtNormHex(w.accent, '#2563eb');
+  c.bg = _qtNormHex(c.bg, '#edf0f4');
+  c.grid = _qtNormHex(c.grid, '#0f172a');
+  c.axis = _qtNormHex(c.axis, '#334155');
+  c.cross = _qtNormHex(c.cross, '#1e293b');
+  c.gridOp = Math.max(0, Math.min(30, Number(c.gridOp) || 0));
+  ['upBody', 'upBorder', 'upWick', 'dnBody', 'dnBorder', 'dnWick'].forEach((k) => {
+    cd[k] = _qtNormHex(cd[k], QT_THEME_DEFAULT.candle[k]);
+  });
+
+  const webDark = _qtHexLum(w.bg) < 0.42;
+  const root = document.documentElement;
+  root.dataset.webTheme = w.preset || 'light';
+  root.dataset.webMode = webDark ? 'dark' : 'light';
+  const [ar, ag, ab] = _qtHexToRgb(w.accent);
+  const [tr, tg, tb] = _qtHexToRgb(w.bg);
+  root.style.setProperty('--w-bg', w.bg);
+  root.style.setProperty('--w-panel', w.panel);
+  root.style.setProperty('--w-accent', w.accent);
+  root.style.setProperty('--w-accent-soft', `rgba(${ar}, ${ag}, ${ab}, ${webDark ? 0.18 : 0.11})`);
+  root.style.setProperty('--w-topnav-bg', `rgba(${tr}, ${tg}, ${tb}, ${webDark ? 0.88 : 0.86})`);
+  if (webDark) {
+    root.style.setProperty('--w-panel-2', _qtMixHex(w.panel, '#ffffff', 0.06));
+    root.style.setProperty('--w-bar', _qtMixHex(w.bg, w.panel, 0.45));
+    root.style.setProperty('--w-border', 'rgba(148, 163, 184, 0.16)');
+    root.style.setProperty('--w-border-2', 'rgba(148, 163, 184, 0.28)');
+    root.style.setProperty('--w-text', '#f1f5f9');
+    root.style.setProperty('--w-text-2', '#cbd5e1');
+    root.style.setProperty('--w-muted', '#94a3b8');
+    root.style.setProperty('--w-input-bg', _qtMixHex(w.bg, '#000000', 0.18));
+    root.style.setProperty('--w-hover', `rgba(${ar}, ${ag}, ${ab}, 0.10)`);
+  } else {
+    root.style.setProperty('--w-panel-2', _qtMixHex(w.panel, '#0f172a', 0.03));
+    root.style.setProperty('--w-bar', _qtMixHex(w.bg, w.panel, 0.35));
+    root.style.setProperty('--w-border', 'rgba(15, 23, 42, 0.08)');
+    root.style.setProperty('--w-border-2', 'rgba(15, 23, 42, 0.14)');
+    root.style.setProperty('--w-text', '#0f172a');
+    root.style.setProperty('--w-text-2', '#334155');
+    root.style.setProperty('--w-muted', '#64748b');
+    root.style.setProperty('--w-input-bg', w.panel);
+    root.style.setProperty('--w-hover', `rgba(${ar}, ${ag}, ${ab}, 0.06)`);
+  }
+
+  const scDark = _qtHexLum(c.bg) < 0.45;
+  const [gr, gg, gb] = _qtHexToRgb(c.grid);
+  const [cr, cg, cb] = _qtHexToRgb(c.cross);
+  root.style.setProperty('--sc-bg', c.bg);
+  root.style.setProperty('--sc-up-col', _scBoostCol(cd.upBody, scDark));
+  root.style.setProperty('--sc-dn-col', _scBoostCol(cd.dnBody, scDark));
+
+  _QT_SC_RESOLVED = {
+    chart: {
+      isDark: scDark,
+      bg: c.bg,
+      paneBg: scDark ? _hexToRgba(_qtMixHex(c.bg, '#ffffff', 0.03), 0.72) : 'rgba(255, 255, 255, 0.58)',
+      rvolPaneBg: scDark ? _hexToRgba(_qtMixHex(c.bg, '#ffffff', 0.04), 0.78) : 'rgba(255, 255, 255, 0.62)',
+      showGrid: Boolean(c.gridOn && c.gridOp > 0),
+      gridRgba: `rgba(${gr}, ${gg}, ${gb}, ${(c.gridOp / 100).toFixed(3)})`,
+      axisBorder: scDark ? 'rgba(148, 163, 184, 0.28)' : '#cbd5e1',
+      axisText: c.axis,
+      crosshairRgba: `rgba(${cr}, ${cg}, ${cb}, ${scDark ? 0.52 : 0.45})`,
+      pillBg: scDark ? 'rgba(15, 23, 42, 0.88)' : 'rgba(255, 255, 255, 0.92)',
+      pillBorder: scDark ? 'rgba(148, 163, 184, 0.26)' : 'rgba(15, 23, 42, 0.12)',
+      pillText: scDark ? '#f1f5f9' : '#0f172a',
+      cardBg: scDark ? 'rgba(11, 15, 23, 0.88)' : 'rgba(255, 255, 255, 0.90)',
+      cardBorder: scDark ? 'rgba(148, 163, 184, 0.28)' : 'rgba(15, 23, 42, 0.18)',
+      zgCol: scDark ? '#f8fafc' : '#0f172a',
+      zgBand: scDark ? 'rgba(248, 250, 252, 0.11)' : 'rgba(15, 23, 42, 0.08)',
+      mutedText: scDark ? '#94a3b8' : '#64748b',
+      hvnPriBg: scDark ? 'rgba(42, 30, 12, 0.82)' : 'rgba(255, 251, 235, 0.72)',
+      hvnSecBg: scDark ? 'rgba(18, 28, 44, 0.80)' : 'rgba(241, 245, 249, 0.70)',
+      hvnPriFill: scDark ? 'rgba(245, 158, 11, 0.20)' : 'rgba(180, 120, 32, 0.18)',
+      hvnPriCore: scDark ? 'rgba(251, 191, 36, 0.36)' : 'rgba(180, 120, 32, 0.32)',
+      hvnSecFill: scDark ? 'rgba(96, 165, 250, 0.18)' : 'rgba(71, 107, 145, 0.16)',
+      hvnResCol: scDark ? '#f87171' : '#b91c1c',
+      hvnSupCol: scDark ? '#34d399' : '#047857',
+      hvnBuyCol: scDark ? '#34d399' : '#059669',
+      hvnSellCol: scDark ? '#fb7185' : '#dc2626',
+      zeroLine: scDark ? 'rgba(148, 163, 184, 0.45)' : 'rgba(71, 85, 105, 0.42)',
+      sessLine: scDark ? 'rgba(148, 163, 184, 0.24)' : 'rgba(148, 163, 184, 0.35)',
+      divGrip: scDark ? 'rgba(148, 163, 184, 0.45)' : '#94a3b8',
+      cdBg: scDark ? '#334155' : '#1e293b',
+      cdText: '#f8fafc',
+    },
+    candle: {
+      upBody: cd.upBody, upBorder: cd.upBorder, upWick: cd.upWick, hollowUp: Boolean(cd.hollowUp),
+      dnBody: cd.dnBody, dnBorder: cd.dnBorder, dnWick: cd.dnWick, hollowDn: Boolean(cd.hollowDn),
+      syncVolLine: cd.syncVolLine !== false,
+      syncCvd: Boolean(cd.syncCvd),
+    },
+  };
+
+  const stg = document.querySelector('#superchart .sc-stage');
+  if (stg) stg.dataset.scDark = scDark ? '1' : '0';
+
+  if (save) _saveQtTheme();
+  if (typeof _SC_DOM_LAST !== 'undefined' && _SC_DOM_LAST) {
+    _SC_DOM_LAST.scHud = '';
+    _SC_DOM_LAST.scAbsStrip = '';
+    _SC_DOM_LAST.corChips = '';
+  }
+  if (typeof SC !== 'undefined' && SC) {
+    SC.dirty = true;
+    if (typeof scheduleSuperChart === 'function') scheduleSuperChart();
+    if (SC.tvLive && typeof _syncTvEmbed === 'function') _syncTvEmbed();
+  }
+  if (typeof window._qtRedrawPreview === 'function') window._qtRedrawPreview();
+}
+
 function _tvMapSymbol(sym) {
   const s = String(sym || 'USTEC').toUpperCase().replace(/\//g, '').trim();
   const map = {
@@ -5515,7 +6585,7 @@ function _renderTvGexStrip(d) {
   const items = [
     `<span style="color:#00d47e;font-weight:700">CW ${fmtP(d.call_wall)}</span>`,
     `<span style="color:#ef4444;font-weight:700">PW ${fmtP(d.put_wall)}</span>`,
-    `<span style="color:#f8fafc;font-weight:700">ZG ${fmtP(d.flip)}</span>`,
+    `<span style="color:${_getScChartTheme().isDark ? '#f8fafc' : '#0f172a'};font-weight:700">ZG ${fmtP(d.flip)}</span>`,
   ];
   if (lvMap.has('ABS')) items.push(`<span style="color:#38bdf8">ABS ${fmtP(lvMap.get('ABS').price)}</span>`);
   if (lvMap.has('PIN')) items.push(`<span style="color:#fbbf24">PIN ${fmtP(lvMap.get('PIN').price)}</span>`);
@@ -5559,30 +6629,34 @@ function _syncTvEmbed() {
   wrap.style.height = SC.full ? 'calc(100% - 2px)' : '560px';
   const tvSym = _tvMapSymbol(SC.sym || (STATE ? STATE.symbol : 'USTEC'));
   const tvIv = _tvMapTf(SC.tf);
+  const _ct = _getScChartTheme();
   const cfg = {
     autosize: true,
     symbol: tvSym,
     interval: tvIv,
     timezone: 'Asia/Ho_Chi_Minh',
-    theme: 'dark',
+    theme: _ct.isDark ? 'dark' : 'light',
     style: '1',
     locale: 'en',
     allow_symbol_change: true,
     hide_side_toolbar: false,
     withdateranges: true,
     studies: ['STD;VWAP'],
-    backgroundColor: '#060709',
-    gridColor: 'rgba(255,255,255,0.04)',
+    backgroundColor: _ct.bg,
+    gridColor: _ct.gridRgba,
     support_host: 'https://www.tradingview.com',
   };
+  const tvStripBg = _ct.isDark ? '#0c0f16' : '#f4f6f9';
+  const tvStripBd = _ct.isDark ? '#1f2533' : 'rgba(15,23,42,0.10)';
   const srcdoc =
-    `<!DOCTYPE html><html><head><meta charset="utf-8"><style>html,body{margin:0;padding:0;height:100%;width:100%;overflow:hidden;background:#060709;}.tradingview-widget-container,.tradingview-widget-container__widget{height:100%;width:100%;}</style></head><body>` +
+    `<!DOCTYPE html><html><head><meta charset="utf-8"><style>html,body{margin:0;padding:0;height:100%;width:100%;overflow:hidden;background:${_ct.bg};}.tradingview-widget-container,.tradingview-widget-container__widget{height:100%;width:100%;}</style></head><body>` +
     `<div class="tradingview-widget-container"><div class="tradingview-widget-container__widget"></div>` +
     `<script type="text/javascript" src="https://s3.tradingview.com/external-embedding/embed-widget-advanced-chart.js" async>${JSON.stringify(cfg)}<\/script></div></body></html>`;
+  wrap.style.background = _ct.bg;
   wrap.innerHTML =
-    `<div id="scTvStrip" style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;padding:6px 10px;background:#0c0f16;border-bottom:1px solid #1f2533;font-family:'JetBrains Mono',monospace;font-size:10.5px;flex:0 0 auto;"></div>` +
+    `<div id="scTvStrip" style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;padding:6px 10px;background:${tvStripBg};border-bottom:1px solid ${tvStripBd};font-family:'JetBrains Mono',monospace;font-size:10.5px;flex:0 0 auto;"></div>` +
     `<div style="position:relative;flex:1;min-height:0;width:100%;">` +
-      `<iframe id="scTvFrame" style="width:100%;height:100%;border:0;display:block;background:#060709;" allow="fullscreen" allowfullscreen referrerpolicy="origin"></iframe>` +
+      `<iframe id="scTvFrame" style="width:100%;height:100%;border:0;display:block;background:${_ct.bg};" allow="fullscreen" allowfullscreen referrerpolicy="origin"></iframe>` +
     `</div>`;
   const fr = $('scTvFrame');
   if (fr) fr.srcdoc = srcdoc;
@@ -6996,15 +8070,17 @@ function renderSuperChart(d) {
     cv.style.width = cw + 'px';
     cv.style.height = _initCh + 'px';
   }
+  const _ct = _getScChartTheme();
+  const _cc = _getScCandleTheme();
   const ctx = cv.getContext('2d');
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.fillStyle = '#edf0f4';
+  ctx.fillStyle = _ct.bg;
   ctx.fillRect(0, 0, cw, _initCh);
 
   if (!bars.length) {
     SC._drawnBubbles = [];
     SC._drawnHvns = [];
-    ctx.fillStyle = '#475569';
+    ctx.fillStyle = _ct.axisText;
     ctx.font = '600 13px JetBrains Mono, monospace';
     ctx.textAlign = 'center';
     ctx.fillText(SC.loading ? `Loading ${SC.sym} ${SC.tf.toUpperCase()}…` : 'No historical candles loaded yet', cw / 2, _initCh / 2);
@@ -7066,18 +8142,20 @@ function renderSuperChart(d) {
   const vSpan = Math.max(viewHi - viewLo, 1e-6);
   const yOfP = (p) => padT + (1 - (p - viewLo) / vSpan) * ph;
 
-  // Faint horizontal & vertical gridlines (high-contrast on light gray-white #edf0f4)
-  ctx.strokeStyle = 'rgba(15, 23, 42, 0.08)';
-  ctx.lineWidth = 1;
-  for (let i = 0; i <= 6; i++) {
-    const gy = padT + (i / 6) * ph;
-    ctx.beginPath(); ctx.moveTo(padL, gy); ctx.lineTo(padL + pw, gy); ctx.stroke();
-  }
+  // Faint horizontal & vertical gridlines (theme-aware)
   const timeStep = Math.max(1, Math.round(visCount / 7));
-  for (let i = Math.ceil(startIdx / timeStep) * timeStep; i <= endIdx; i += timeStep) {
-    const gx = xOfIdx(i);
-    if (gx >= padL && gx <= padL + pw) {
-      ctx.beginPath(); ctx.moveTo(gx, padT); ctx.lineTo(gx, padT + ph); ctx.stroke();
+  if (_ct.showGrid) {
+    ctx.strokeStyle = _ct.gridRgba;
+    ctx.lineWidth = 1;
+    for (let i = 0; i <= 6; i++) {
+      const gy = padT + (i / 6) * ph;
+      ctx.beginPath(); ctx.moveTo(padL, gy); ctx.lineTo(padL + pw, gy); ctx.stroke();
+    }
+    for (let i = Math.ceil(startIdx / timeStep) * timeStep; i <= endIdx; i += timeStep) {
+      const gx = xOfIdx(i);
+      if (gx >= padL && gx <= padL + pw) {
+        ctx.beginPath(); ctx.moveTo(gx, padT); ctx.lineTo(gx, padT + ph); ctx.stroke();
+      }
     }
   }
 
@@ -7148,8 +8226,8 @@ function renderSuperChart(d) {
       ctx.fillText(`${g.kind}${g.filled ? ' (filled)' : ''} ${fmtP(g.lo)}–${fmtP(g.hi)}`, gx0 + 4, Math.max(padT + 10, yTop + 9));
       ctx.restore();
     };
-    _gapSet.nwogs.forEach((g) => drawGapBox(g, 'rgba(124, 58, 237, 0.10)', '#6d28d9'));
-    _gapSet.ndogs.forEach((g) => drawGapBox(g, 'rgba(14, 165, 233, 0.09)', '#0369a1'));
+    _gapSet.nwogs.forEach((g) => drawGapBox(g, _ct.isDark ? 'rgba(167, 139, 250, 0.14)' : 'rgba(124, 58, 237, 0.10)', _scBoostCol('#6d28d9', _ct.isDark)));
+    _gapSet.ndogs.forEach((g) => drawGapBox(g, _ct.isDark ? 'rgba(56, 189, 248, 0.13)' : 'rgba(14, 165, 233, 0.09)', _scBoostCol('#0369a1', _ct.isDark)));
   }
 
   // Draw unmitigated Fair Value Gaps (FVG) behind candlesticks
@@ -7160,12 +8238,12 @@ function renderSuperChart(d) {
       const yTop = Math.max(padT, yOfP(fg.hi)), yBot = Math.min(padT + ph, yOfP(fg.lo));
       const isBull = fg.side === 'bull';
       ctx.save();
-      ctx.fillStyle = isBull ? 'rgba(16, 185, 129, 0.11)' : 'rgba(220, 38, 38, 0.11)';
+      ctx.fillStyle = isBull ? 'rgba(16, 185, 129, 0.13)' : 'rgba(220, 38, 38, 0.13)';
       ctx.fillRect(fx0, yTop, padL + pw - fx0, Math.max(2, yBot - yTop));
-      ctx.strokeStyle = isBull ? 'rgba(5, 150, 105, 0.45)' : 'rgba(220, 38, 38, 0.45)';
+      ctx.strokeStyle = isBull ? 'rgba(5, 150, 105, 0.48)' : 'rgba(220, 38, 38, 0.48)';
       ctx.lineWidth = 0.7;
       ctx.strokeRect(fx0, yTop, padL + pw - fx0, Math.max(2, yBot - yTop));
-      ctx.fillStyle = isBull ? '#047857' : '#b91c1c';
+      ctx.fillStyle = _scBoostCol(isBull ? '#047857' : '#b91c1c', _ct.isDark);
       ctx.font = '700 7.5px JetBrains Mono, monospace';
       ctx.textAlign = 'left';
       ctx.fillText(`${isBull ? 'FVG+' : 'FVG-'}`, fx0 + 3, Math.max(padT + 9, yTop + 8));
@@ -7196,8 +8274,9 @@ function renderSuperChart(d) {
       ].forEach((ln) => {
         if (!ln.p || ln.p < viewLo || ln.p > viewHi) return;
         const ly = yOfP(ln.p);
+        const colB = _scBoostCol(col, _ct.isDark);
         ctx.save();
-        ctx.strokeStyle = col;
+        ctx.strokeStyle = colB;
         ctx.globalAlpha = 0.85;
         ctx.lineWidth = ln.lw;
         if (ln.ds.length) ctx.setLineDash(ln.ds);
@@ -7205,16 +8284,16 @@ function renderSuperChart(d) {
         ctx.restore();
         if (SC.extendVpLines) {
           // Queue into _gexLabels so right-side labels NEVER clip off-screen left & auto-dedupe/avoid overlaps!
-          _vpRefLinesPending.push({ p: ln.p, lbl: `${ln.nm} ${fmtP(ln.p)}`, tag: ln.tag, col, major: ln.maj, prio: 4, kind: 'vp_ref' });
+          _vpRefLinesPending.push({ p: ln.p, lbl: `${ln.nm} ${fmtP(ln.p)}`, tag: ln.tag, col: colB, major: ln.maj, prio: 4, kind: 'vp_ref' });
         } else {
           ctx.save();
           ctx.font = '700 8.5px JetBrains Mono, monospace';
           const lb = `${ln.nm} ${fmtP(ln.p)}`;
           const tw = ctx.measureText(lb).width + 6;
           const tx = Math.max(xStart + 4, Math.min(padL + pw - tw - 4, xEnd - tw - 4));
-          ctx.fillStyle = 'rgba(255,255,255,0.90)';
+          ctx.fillStyle = _ct.pillBg;
           ctx.fillRect(tx - 2, ly - 10, tw, 11);
-          ctx.fillStyle = col;
+          ctx.fillStyle = colB;
           ctx.textAlign = 'left';
           ctx.fillText(lb, tx + 1, ly - 1.5);
           ctx.restore();
@@ -7239,13 +8318,13 @@ function renderSuperChart(d) {
         if (ln.p < viewLo || ln.p > viewHi) return;
         const ly = yOfP(ln.p);
         ctx.save();
-        ctx.strokeStyle = ln.col; ctx.lineWidth = ln.w;
+        ctx.strokeStyle = _scBoostCol(ln.col, _ct.isDark); ctx.lineWidth = ln.w;
         if (ln.ds.length) ctx.setLineDash(ln.ds);
         ctx.beginPath(); ctx.moveTo(ix0, ly); ctx.lineTo(padL + pw, ly); ctx.stroke();
         ctx.setLineDash([]);
         ctx.restore();
         if (ln.ds.length === 0) {
-          _vpRefLinesPending.push({ p: ln.p, lbl: `${ln.nm} ${fmtP(ln.p)}`, tag: ln.nm.replace(/\s+/g, '-'), col: '#b45309', major: false, prio: 5, kind: 'ib60' });
+          _vpRefLinesPending.push({ p: ln.p, lbl: `${ln.nm} ${fmtP(ln.p)}`, tag: ln.nm.replace(/\s+/g, '-'), col: _scBoostCol('#b45309', _ct.isDark), major: false, prio: 5, kind: 'ib60' });
         }
       });
     }
@@ -7257,10 +8336,10 @@ function renderSuperChart(d) {
         if (lp < viewLo || lp > viewHi) return;
         const ly = yOfP(lp);
         ctx.save();
-        ctx.strokeStyle = 'rgba(219, 39, 119, 0.72)'; ctx.lineWidth = 0.9; ctx.setLineDash([2, 4]);
+        ctx.strokeStyle = _ct.isDark ? 'rgba(244, 114, 182, 0.78)' : 'rgba(219, 39, 119, 0.72)'; ctx.lineWidth = 0.9; ctx.setLineDash([2, 4]);
         ctx.beginPath(); ctx.moveTo(lx0, ly); ctx.lineTo(padL + pw, ly); ctx.stroke();
         ctx.setLineDash([]);
-        ctx.font = '700 7.5px JetBrains Mono, monospace'; ctx.fillStyle = '#be185d'; ctx.textAlign = 'left';
+        ctx.font = '700 7.5px JetBrains Mono, monospace'; ctx.fillStyle = _scBoostCol('#be185d', _ct.isDark); ctx.textAlign = 'left';
         ctx.fillText(`LVN ${fmtP(lp)}`, lx0 + 4, ly - 2);
         ctx.restore();
       });
@@ -7300,15 +8379,15 @@ function renderSuperChart(d) {
       const isPri = z.tier === 'primary';
       const isRes = z.role === 'RES';
       ctx.save();
-      // Exact video HVN Profile flat borderless translucent style (warm amber-gold + thin core stripe vs cool slate blue-grey)
+      // Exact video HVN Profile flat borderless translucent style (theme-aware)
       if (isPri) {
-        ctx.fillStyle = 'rgba(180, 120, 32, 0.18)';
+        ctx.fillStyle = _ct.hvnPriFill;
         ctx.fillRect(x0, yTop, Math.max(0, x1 - x0), bH);
         const coreH = Math.max(1.4, bH * 0.30);
-        ctx.fillStyle = 'rgba(180, 120, 32, 0.32)';
+        ctx.fillStyle = _ct.hvnPriCore;
         ctx.fillRect(x0, yMid - coreH * 0.5, Math.max(0, x1 - x0), coreH);
       } else {
-        ctx.fillStyle = 'rgba(71, 107, 145, 0.16)';
+        ctx.fillStyle = _ct.hvnSecFill;
         ctx.fillRect(x0, yTop, Math.max(0, x1 - x0), bH);
       }
       ctx.restore();
@@ -7337,10 +8416,10 @@ function renderSuperChart(d) {
     ctx.stroke();
     const lastWv = _wvd.wVwap[bars.length - 1];
     if (lastWv && lastWv.p >= viewLo && lastWv.p <= viewHi) {
-      ctx.font = '700 8px JetBrains Mono, monospace'; ctx.fillStyle = '#1d4ed8'; ctx.textAlign = 'left';
+      ctx.font = '700 8px JetBrains Mono, monospace'; ctx.fillStyle = _scBoostCol('#1d4ed8', _ct.isDark); ctx.textAlign = 'left';
       ctx.fillText(`W-VWAP ${fmtP(lastWv.p)}`, padL + 8, Math.max(padT + 22, yOfP(lastWv.p) - 3));
     }
-    ctx.strokeStyle = '#d97706'; ctx.lineWidth = 1.25; ctx.setLineDash([3, 2]);
+    ctx.strokeStyle = _scBoostCol('#d97706', _ct.isDark); ctx.lineWidth = 1.25; ctx.setLineDash([3, 2]);
     ctx.beginPath();
     let dStarted = false;
     for (let i = startIdx; i <= endIdx; i++) {
@@ -7432,7 +8511,7 @@ function renderSuperChart(d) {
           svpLines.forEach((sl) => {
             const ly = yOfP(sl.price);
             if (ly < padT || ly > padT + ph) return;
-            ctx.strokeStyle = sl.col;
+            ctx.strokeStyle = _scBoostCol(sl.col, _ct.isDark);
             ctx.beginPath(); ctx.moveTo(lineX0, ly); ctx.lineTo(lineX1, ly); ctx.stroke();
             if (pf.isActive) {
               // Queue active SVP POC/VAH/VAL into right-margin collision lane so pills NEVER sit on top of forming candles!
@@ -7452,14 +8531,16 @@ function renderSuperChart(d) {
     });
   }
 
-  // Bottom Volume Histogram (13% height) — bearish matches purple candle; skip quote-only tape bars (zero fake volume!)
+  // Bottom Volume Histogram (13% height) — syncs to candle colors when enabled; skip quote-only tape bars
   const volH = ph * 0.13;
+  const volUpCol = _cc.syncVolLine ? _hexToRgba(_cc.upBody, 0.28) : 'rgba(5, 150, 105, 0.28)';
+  const volDnCol = _cc.syncVolLine ? _hexToRgba(_cc.dnBody, 0.30) : 'rgba(126, 34, 206, 0.30)';
   for (let i = startIdx; i <= endIdx; i++) {
     const b = bars[i];
     if (b.is_tape || b.v <= 0) continue;
     const x = xOfIdx(i);
     const vh = Math.max(1, (b.v / maxVol) * volH);
-    ctx.fillStyle = b.c >= b.o ? 'rgba(5, 150, 105, 0.28)' : 'rgba(126, 34, 206, 0.30)';
+    ctx.fillStyle = b.c >= b.o ? volUpCol : volDnCol;
     const bw = Math.max(1.2, barW * 0.66);
     ctx.fillRect(x - bw / 2, padT + ph - vh, bw, vh);
   }
@@ -7480,9 +8561,9 @@ function renderSuperChart(d) {
         ctx.beginPath(); ctx.moveTo(gx, padT); ctx.lineTo(gx, padT + ph); ctx.stroke();
         ctx.font = '700 8.5px JetBrains Mono, monospace';
         const gw = ctx.measureText(gLbl).width + 8;
-        ctx.fillStyle = 'rgba(245, 158, 11, 0.22)';
+        ctx.fillStyle = _ct.isDark ? 'rgba(245, 158, 11, 0.22)' : 'rgba(245, 158, 11, 0.22)';
         ctx.fillRect(gx - gw / 2, padT + 4, gw, 13);
-        ctx.fillStyle = '#92400e';
+        ctx.fillStyle = _scBoostCol('#92400e', _ct.isDark);
         ctx.textAlign = 'center';
         ctx.fillText(gLbl, gx, padT + 13.5);
         ctx.restore();
@@ -7567,9 +8648,9 @@ function renderSuperChart(d) {
         if (placedVY.some((y0) => Math.abs(y0 - py) < 12.5)) return;
         placedVY.push(py);
         const tw = ctx.measureText(vs.lbl).width + 4;
-        ctx.fillStyle = 'rgba(255, 255, 255, 0.90)';
+        ctx.fillStyle = _ct.pillBg;
         ctx.fillRect(lx - 2, py - 5.5, tw, 10.5);
-        ctx.fillStyle = vs.mult === 0 ? '#dc2626' : '#7e22ce';
+        ctx.fillStyle = _scBoostCol(vs.mult === 0 ? '#dc2626' : '#7e22ce', _ct.isDark);
         ctx.fillText(vs.lbl, lx, py + 2.5);
       });
     }
@@ -7649,10 +8730,10 @@ function renderSuperChart(d) {
           const apLbl = `AIR POCKET ${fmtP(ap.lo)}–${fmtP(ap.hi)}`;
           ctx.font = '700 8.5px JetBrains Mono, monospace';
           const aw = ctx.measureText(apLbl).width + 8;
-          ctx.fillStyle = 'rgba(255, 251, 235, 0.90)';
+          ctx.fillStyle = _ct.isDark ? 'rgba(120, 53, 15, 0.72)' : 'rgba(255, 251, 235, 0.90)';
           ctx.fillRect(padL + 118, yTop + 3, aw, 12);
           ctx.textAlign = 'left';
-          ctx.fillStyle = '#92400e';
+          ctx.fillStyle = _scBoostCol('#92400e', _ct.isDark);
           ctx.fillText(apLbl, padL + 122, yTop + 12);
         }
         ctx.restore();
@@ -7662,7 +8743,7 @@ function renderSuperChart(d) {
     if (SC.levelMode === 'key' || SC.levelMode === 'minimal') {
       levels.push({ p: d.call_wall, lbl: attachFlow(d.call_wall, `Call Wall ▲▲▲ ${fmtP(d.call_wall)}`), col: '#047857', band: 'rgba(5, 150, 105, 0.11)', w: 1.9, dash: [], major: true, prio: 1 });
       levels.push({ p: d.put_wall, lbl: attachFlow(d.put_wall, `Put Wall ▼▼▼ ${fmtP(d.put_wall)}`), col: '#dc2626', band: 'rgba(220, 38, 38, 0.12)', w: 1.9, dash: [], major: true, prio: 1 });
-      levels.push({ p: d.flip, lbl: d.flip_exists === false ? `Inflection (No Flip) ${fmtP(d.flip)}` : `Zero Gamma ${fmtP(d.flip)}`, col: '#0f172a', band: 'rgba(15, 23, 42, 0.08)', w: d.flip_exists === false ? 1.2 : 1.7, dash: d.flip_exists === false ? [4, 4] : [], major: true, prio: 1 });
+      levels.push({ p: d.flip, lbl: d.flip_exists === false ? `Inflection (No Flip) ${fmtP(d.flip)}` : `Zero Gamma ${fmtP(d.flip)}`, col: _ct.zgCol, band: _ct.zgBand, w: d.flip_exists === false ? 1.2 : 1.7, dash: d.flip_exists === false ? [4, 4] : [], major: true, prio: 1 });
       if (lvMap.has('ABS')) {
         const ab = lvMap.get('ABS');
         levels.push({ p: ab.price, lbl: attachFlow(ab.price, `ABS Peak ${fmtP(ab.price)} (${fmtUsdSign(ab.net || 0)})`), col: '#0369a1', band: null, w: 1.15, dash: [5, 4], major: true, prio: 2 });
@@ -7906,7 +8987,7 @@ function renderSuperChart(d) {
         ctx.fillRect(padL, ly - 4, pw, 8);
       }
       ctx.save();
-      ctx.strokeStyle = lv.col;
+      ctx.strokeStyle = _scBoostCol(lv.col, _ct.isDark);
       ctx.lineWidth = lv.w;
       if (lv.dash.length) ctx.setLineDash(lv.dash);
       ctx.beginPath(); ctx.moveTo(padL, ly); ctx.lineTo(padL + pw, ly); ctx.stroke();
@@ -7964,7 +9045,7 @@ function renderSuperChart(d) {
     SC._lastStructLevels.forEach((sl) => {
       if (!sl.p || sl.p < viewLo || sl.p > viewHi) return;
       const ly = yOfP(sl.p);
-      ctx.save(); ctx.strokeStyle = sl.col; ctx.lineWidth = sl.w;
+      ctx.save(); ctx.strokeStyle = _scBoostCol(sl.col, _ct.isDark); ctx.lineWidth = sl.w;
       if (sl.dash.length) ctx.setLineDash(sl.dash);
       ctx.beginPath(); ctx.moveTo(padL, ly); ctx.lineTo(padL + pw, ly); ctx.stroke();
       ctx.restore();
@@ -7972,9 +9053,10 @@ function renderSuperChart(d) {
     });
   }
 
-  // Crisp High-Contrast Candlesticks (Bullish: Emerald Green | Bearish: ALL Purple body + wick + border)
+  // Theme-Customizable Candlesticks (supports solid & hollow bodies + independent body/border/wick colors)
   const lastIdx = bars.length - 1;
   const bodyW = Math.max(barW < 2 ? 0.85 : 1.5, Math.min(18, barW * 0.68));
+  const _wickBaseLw = Math.max(barW < 2 ? 0.7 : 1, bodyW >= 8 ? 1.3 : 1);
   for (let i = startIdx; i <= endIdx; i++) {
     const b = bars[i];
     const isLive = (!isReplay && i === lastIdx && effDispSpot > 0);
@@ -7983,18 +9065,38 @@ function renderSuperChart(d) {
     const lVal = isLive ? Math.min(b.l, cVal) : b.l;
     const x = xOfIdx(i);
     const isUp = cVal >= b.o;
-    const col = isUp ? '#059669' : '#7e22ce';
+    const bodyCol = isUp ? _cc.upBody : _cc.dnBody;
+    const brdCol = isUp ? _cc.upBorder : _cc.dnBorder;
+    const wickCol = isUp ? _cc.upWick : _cc.dnWick;
+    const isHollow = isUp ? _cc.hollowUp : _cc.hollowDn;
     const yH = yOfP(hVal), yL = yOfP(lVal), yO = yOfP(b.o), yC = yOfP(cVal);
-    ctx.strokeStyle = col;
-    ctx.lineWidth = Math.max(barW < 2 ? 0.7 : 1, bodyW >= 8 ? 1.3 : 1);
-    ctx.beginPath(); ctx.moveTo(x, yH); ctx.lineTo(x, yL); ctx.stroke();
     const bTop = Math.min(yO, yC), bHt = Math.max(1.2, Math.abs(yC - yO));
-    ctx.fillStyle = col;
-    ctx.fillRect(x - bodyW / 2, bTop, bodyW, bHt);
-    if (bodyW >= 2.2) {
-      ctx.strokeStyle = col;
-      ctx.lineWidth = 1;
-      ctx.strokeRect(x - bodyW / 2, bTop, bodyW, bHt);
+    if (isHollow && bodyW >= 2.2) {
+      ctx.strokeStyle = wickCol;
+      ctx.lineWidth = _wickBaseLw;
+      ctx.beginPath();
+      if (yH < bTop) { ctx.moveTo(x, yH); ctx.lineTo(x, bTop); }
+      if (yL > bTop + bHt) { ctx.moveTo(x, bTop + bHt); ctx.lineTo(x, yL); }
+      ctx.stroke();
+      if (bHt <= 1.5) {
+        ctx.fillStyle = brdCol;
+        ctx.fillRect(x - bodyW / 2, bTop, bodyW, bHt);
+      } else {
+        ctx.strokeStyle = brdCol;
+        ctx.lineWidth = Math.max(1.1, bodyW >= 8 ? 1.4 : 1.1);
+        ctx.strokeRect(x - bodyW / 2, bTop, bodyW, bHt);
+      }
+    } else {
+      ctx.strokeStyle = wickCol;
+      ctx.lineWidth = _wickBaseLw;
+      ctx.beginPath(); ctx.moveTo(x, yH); ctx.lineTo(x, yL); ctx.stroke();
+      ctx.fillStyle = bodyCol;
+      ctx.fillRect(x - bodyW / 2, bTop, bodyW, bHt);
+      if (bodyW >= 2.2 || brdCol !== bodyCol) {
+        ctx.strokeStyle = brdCol;
+        ctx.lineWidth = 1;
+        ctx.strokeRect(x - bodyW / 2, bTop, bodyW, bHt);
+      }
     }
   }
 
@@ -8047,16 +9149,19 @@ function renderSuperChart(d) {
     if (SC.showVanna) drawGreekProf('vanna', 'rgba(6, 182, 212, 0.55)', 'rgba(14, 116, 144, 0.35)', SC.showCharm ? 68 : 4);
   }
 
-  // Smooth continuous live dashed price line
+  // Smooth continuous live dashed price line (syncs to candle colors when enabled)
   const lastB = bars[lastIdx];
   const dispLastC = effDispSpot > 0 ? effDispSpot : lastB.c;
   const liveY = yOfP(dispLastC);
   const isLiveUp = dispLastC >= lastB.o;
-  const liveCol = isLiveUp ? '#059669' : '#7e22ce';
+  const _rawLive = _cc.syncVolLine ? (isLiveUp ? _cc.upBody : _cc.dnBody) : (isLiveUp ? '#059669' : '#7e22ce');
+  const liveCol = Math.abs(_qtHexLum(_rawLive) - _qtHexLum(_ct.bg)) < 0.14
+    ? (isLiveUp ? _cc.upBorder : _cc.dnBorder)
+    : _rawLive;
   if (liveY >= padT && liveY <= padT + ph) {
     ctx.save();
     ctx.strokeStyle = liveCol;
-    ctx.globalAlpha = 0.78;
+    ctx.globalAlpha = 0.82;
     ctx.lineWidth = 1;
     ctx.setLineDash([3, 3]);
     ctx.beginPath(); ctx.moveTo(padL, liveY); ctx.lineTo(padL + pw, liveY); ctx.stroke();
@@ -8322,24 +9427,25 @@ function renderSuperChart(d) {
     _vpRefLinesPending.forEach((vl) => _gexLabels.push(vl));
   }
 
-  // Draw SVP & GEX labels ABOVE candlesticks with shared collision registry (frosted white pills on #edf0f4!)
+  // Draw SVP & GEX labels ABOVE candlesticks with shared collision registry (theme-aware pills)
   if (_svpLabels.length || _gexLabels.length) {
     const placedBoxes = [];
     ctx.textAlign = 'right';
     _svpLabels.forEach((sl) => {
       ctx.font = '700 9.5px JetBrains Mono, monospace';
-      ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
+      ctx.fillStyle = _ct.pillBg;
       ctx.fillRect(sl.x0 + 3, sl.y - 9, sl.tw, 11);
-      ctx.strokeStyle = 'rgba(15, 23, 42, 0.12)';
+      ctx.strokeStyle = _ct.pillBorder;
       ctx.lineWidth = 0.6;
       ctx.strokeRect(sl.x0 + 3, sl.y - 9, sl.tw, 11);
-      ctx.fillStyle = sl.col;
+      ctx.fillStyle = _scBoostCol(sl.col, _ct.isDark);
       ctx.fillText(sl.lbl, sl.x1, sl.y);
       placedBoxes.push({ x0: sl.x0, x1: sl.x1, y: sl.y });
     });
     _gexLabels.forEach((lv) => {
       const ly = yOfP(lv.p);
       const lblY = Math.max(padT + 11, ly - 4);
+      const lvCol = _scBoostCol(lv.col, _ct.isDark);
       ctx.font = lv.major ? '700 9.5px JetBrains Mono, monospace' : '600 9px JetBrains Mono, monospace';
       const tw = ctx.measureText(lv.lbl).width + 6;
       let rx = padL + pw - 8;
@@ -8350,12 +9456,12 @@ function renderSuperChart(d) {
       }
       if (rx - tw < padL + 116) return; // keep left SVP area clean
       placedBoxes.push({ x0: rx - tw, x1: rx, y: lblY });
-      ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
+      ctx.fillStyle = _ct.pillBg;
       ctx.fillRect(rx - tw + 2, lblY - 9, tw, 11);
-      ctx.strokeStyle = (lv.confN >= 3) ? lv.col : 'rgba(15, 23, 42, 0.12)';
+      ctx.strokeStyle = (lv.confN >= 3) ? lvCol : _ct.pillBorder;
       ctx.lineWidth = (lv.confN >= 3) ? 1.0 : 0.5;
       ctx.strokeRect(rx - tw + 2, lblY - 9, tw, 11);
-      ctx.fillStyle = lv.col;
+      ctx.fillStyle = lvCol;
       ctx.fillText(lv.lbl, rx, lblY);
     });
   }
@@ -8384,16 +9490,16 @@ function renderSuperChart(d) {
         py = py + 10.5 <= padT + ph - 7 ? py + 10.5 : Math.max(padT + 7, py - 10.5);
       }
       placedPills.push({ x0: px0, x1: px0 + tw, y: py });
-      ctx.fillStyle = hp.isPri ? 'rgba(255, 251, 235, 0.72)' : 'rgba(241, 245, 249, 0.70)';
+      ctx.fillStyle = hp.isPri ? _ct.hvnPriBg : _ct.hvnSecBg;
       ctx.fillRect(px0, py - 4.75, tw, 9.5);
       ctx.textAlign = 'left';
-      ctx.fillStyle = hp.isRes ? '#b91c1c' : '#047857';
+      ctx.fillStyle = hp.isRes ? _ct.hvnResCol : _ct.hvnSupCol;
       ctx.fillText(roleSp, px0 + 2.5, py + 0.3);
-      ctx.fillStyle = '#0f172a';
+      ctx.fillStyle = _ct.pillText;
       ctx.fillText(hp.volTxt, px0 + 2.5 + wRole, py + 0.3);
-      ctx.fillStyle = '#64748b';
+      ctx.fillStyle = _ct.mutedText;
       ctx.fillText(sep, px0 + 2.5 + wRole + wV, py + 0.3);
-      ctx.fillStyle = hp.isBuyDom ? '#059669' : '#dc2626';
+      ctx.fillStyle = hp.isBuyDom ? _ct.hvnBuyCol : _ct.hvnSellCol;
       ctx.fillText(hp.pctTxt, px0 + 2.5 + wRole + wV + wS, py + 0.3);
       hp.hitBox.pillX0 = px0;
       hp.hitBox.pillX1 = px0 + tw;
@@ -8770,7 +9876,7 @@ function renderSuperChart(d) {
   if (SC.hoverIdx >= 0 && SC.hoverIdx < bars.length) {
     const hx = xOfIdx(SC.hoverIdx);
     ctx.save();
-    ctx.strokeStyle = 'rgba(30, 41, 59, 0.45)';
+    ctx.strokeStyle = _ct.crosshairRgba;
     ctx.lineWidth = 1;
     ctx.setLineDash([4, 4]);
     ctx.beginPath(); ctx.moveTo(hx, padT); ctx.lineTo(hx, padT + ph); ctx.stroke();
@@ -8827,13 +9933,13 @@ function renderSuperChart(d) {
     _lastCvdVal = cvdArr[bars.length - 1] ? cvdArr[bars.length - 1].c : 0;
 
     ctx.save();
-    ctx.fillStyle = 'rgba(255, 255, 255, 0.58)';
+    ctx.fillStyle = _ct.paneBg;
     ctx.fillRect(padL, cvdTop, pw, cvdH);
     // Subtle draggable resize grip line at top border of CVD pane
-    ctx.strokeStyle = '#94a3b8';
+    ctx.strokeStyle = _ct.divGrip;
     ctx.lineWidth = 1.4;
     ctx.beginPath(); ctx.moveTo(padL, cvdTop); ctx.lineTo(padL + pw + padR, cvdTop); ctx.stroke();
-    ctx.fillStyle = 'rgba(100, 116, 139, 0.55)';
+    ctx.fillStyle = _ct.isDark ? 'rgba(148, 163, 184, 0.42)' : 'rgba(100, 116, 139, 0.55)';
     ctx.fillRect(padL + pw * 0.5 - 22, cvdTop - 1.5, 44, 3);
 
     // Clip to CVD pane
@@ -8841,14 +9947,14 @@ function renderSuperChart(d) {
 
     // Zero reference dashed line
     if (cMin <= 0 && cMax >= 0) {
-      ctx.strokeStyle = 'rgba(71, 85, 105, 0.42)';
+      ctx.strokeStyle = _ct.zeroLine;
       ctx.setLineDash([3, 3]);
       ctx.beginPath(); ctx.moveTo(padL, yZero); ctx.lineTo(padL + pw, yZero); ctx.stroke();
       ctx.setLineDash([]);
     }
 
     // Session reset vertical separator lines
-    ctx.strokeStyle = 'rgba(148, 163, 184, 0.35)';
+    ctx.strokeStyle = _ct.sessLine;
     ctx.setLineDash([2, 3]);
     for (let i = Math.max(1, cS); i <= cE; i++) {
       if (cvdArr[i] && cvdArr[i].isNew) {
@@ -8858,15 +9964,19 @@ function renderSuperChart(d) {
     }
     ctx.setLineDash([]);
 
-    // Real CVD Candlesticks (crisp pixel-snapped wicks from 3×1m sub-bars + genuine tick-level aggTrades!)
+    // Real CVD Candlesticks (optionally synced to custom candlestick colors)
+    const _cvdUp = _cc.syncCvd ? _cc.upBody : (_ct.isDark ? '#10b981' : '#059669');
+    const _cvdDn = _cc.syncCvd ? _cc.dnBody : (_ct.isDark ? '#ef4444' : '#dc2626');
+    const _cvdUpW = _cc.syncCvd ? _cc.upWick : (_ct.isDark ? '#34d399' : '#047857');
+    const _cvdDnW = _cc.syncCvd ? _cc.dnWick : (_ct.isDark ? '#f87171' : '#991b1b');
     const cBodyW = Math.max(barW < 2 ? 0.85 : 1.6, Math.min(16, barW * 0.62));
     for (let i = cS; i <= cE; i++) {
       const pt = cvdArr[i];
       if (!pt) continue;
       const cx = Math.round(xOfIdx(i)) + 0.5;
       const isUp = pt.c >= pt.o;
-      const col = isUp ? '#059669' : '#dc2626';
-      const wCol = isUp ? '#047857' : '#991b1b';
+      const col = isUp ? _cvdUp : _cvdDn;
+      const wCol = isUp ? _cvdUpW : _cvdDnW;
       const yO = yOfCvd(pt.o), yC = yOfCvd(pt.c), yH = yOfCvd(pt.h), yL = yOfCvd(pt.l);
       const bTop = Math.min(yO, yC);
       const bHt = Math.max(1.0, Math.abs(yC - yO));
@@ -8940,7 +10050,7 @@ function renderSuperChart(d) {
     // Synced vertical + horizontal crosshair inside CVD pane
     if (SC.hoverIdx >= 0 && SC.hoverIdx < bars.length) {
       const hx = xOfIdx(SC.hoverIdx);
-      ctx.strokeStyle = 'rgba(30, 41, 59, 0.45)';
+      ctx.strokeStyle = _ct.crosshairRgba;
       ctx.lineWidth = 1; ctx.setLineDash([4, 4]);
       ctx.beginPath(); ctx.moveTo(hx, cvdTop); ctx.lineTo(hx, cvdTop + cvdH); ctx.stroke();
       if (SC.hoverY >= cvdTop && SC.hoverY <= cvdTop + cvdH) {
@@ -8964,23 +10074,24 @@ function renderSuperChart(d) {
     const hdrTxt = `CVD CANDLES · ${srcTag}${cov1sTxt}${paxgTxt}${ohlcTxt}${cropHint}`;
     ctx.font = '700 8.5px JetBrains Mono, monospace';
     const hw = Math.min(pw - 12, ctx.measureText(hdrTxt).width + 10);
-    ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
+    ctx.fillStyle = _ct.cardBg;
     ctx.fillRect(padL + 6, cvdTop + 4, hw, 13);
-    ctx.fillStyle = isRealTag ? '#047857' : '#92400e';
+    ctx.fillStyle = _scBoostCol(isRealTag ? '#047857' : '#92400e', _ct.isDark);
     ctx.textAlign = 'left';
     ctx.fillText(hdrTxt, padL + 11, cvdTop + 13.5, pw - 22);
 
     // CVD Right-Axis Ticks & Live Pill
     ctx.font = '600 9px JetBrains Mono, monospace';
-    ctx.fillStyle = '#475569';
+    ctx.fillStyle = _ct.axisText;
     ctx.textAlign = 'left';
     ctx.fillText((cMax >= 0 ? '+' : '-') + _fmtVolShort(Math.abs(cMax)), padL + pw + 8, cvdTop + 11);
     if (cMin <= 0 && cMax >= 0) ctx.fillText('0', padL + pw + 8, Math.max(cvdTop + 20, Math.min(cvdTop + cvdH - 12, yZero + 3)));
     ctx.fillText((cMin >= 0 ? '+' : '-') + _fmtVolShort(Math.abs(cMin)), padL + pw + 8, cvdTop + cvdH - 3);
     const liveCvdY = Math.max(cvdTop + 9, Math.min(cvdTop + cvdH - 9, yOfCvd(_lastCvdVal)));
-    ctx.fillStyle = _lastCvdVal >= 0 ? '#059669' : '#dc2626';
+    const _liveCvdBg = _lastCvdVal >= 0 ? _cvdUp : _cvdDn;
+    ctx.fillStyle = _liveCvdBg;
     ctx.fillRect(padL + pw + 2, liveCvdY - 8, padR - 6, 16);
-    ctx.fillStyle = '#ffffff';
+    ctx.fillStyle = _qtContrastText(_liveCvdBg);
     ctx.font = '700 9.5px JetBrains Mono, monospace';
     ctx.fillText((_lastCvdVal >= 0 ? '+' : '-') + _fmtVolShort(Math.abs(_lastCvdVal)), padL + pw + 7, liveCvdY + 3.2);
     if (SC.hoverIdx >= startIdx && SC.hoverIdx <= endIdx) {
@@ -9016,14 +10127,14 @@ function renderSuperChart(d) {
     const yOfRv = (v) => rvolTop + (1 - Math.min(rMax, v) / rMax) * rvolH;
 
     ctx.save();
-    ctx.fillStyle = 'rgba(255, 255, 255, 0.62)';
+    ctx.fillStyle = _ct.rvolPaneBg;
     ctx.fillRect(padL, rvolTop, pw, rvolH);
-    ctx.strokeStyle = '#cbd5e1'; ctx.lineWidth = 1;
+    ctx.strokeStyle = _ct.axisBorder; ctx.lineWidth = 1;
     ctx.beginPath(); ctx.moveTo(padL, rvolTop); ctx.lineTo(padL + pw + padR, rvolTop); ctx.stroke();
     ctx.beginPath(); ctx.rect(padL, rvolTop, pw, rvolH); ctx.clip();
 
     // 1.0x and 1.8x reference lines
-    [[1.0, 'rgba(71,85,105,0.45)'], [1.8, 'rgba(217,119,6,0.65)']].forEach(([lv, cl]) => {
+    [[1.0, _ct.zeroLine], [1.8, _ct.isDark ? 'rgba(251,191,36,0.65)' : 'rgba(217,119,6,0.65)']].forEach(([lv, cl]) => {
       const ly = yOfRv(lv);
       ctx.strokeStyle = cl; ctx.setLineDash([3, 3]);
       ctx.beginPath(); ctx.moveTo(padL, ly); ctx.lineTo(padL + pw, ly); ctx.stroke();
@@ -9034,12 +10145,12 @@ function renderSuperChart(d) {
     for (let i = rS; i <= rE; i++) {
       const rv = _rvolArr[i]; if (!rv || rv.rvol <= 0) continue;
       const cx = xOfIdx(i), yTop = yOfRv(rv.rvol);
-      ctx.fillStyle = rv.rvol >= 1.8 ? '#d97706' : (rv.rvol >= 1.2 ? '#2563eb' : 'rgba(100, 116, 139, 0.55)');
+      ctx.fillStyle = rv.rvol >= 1.8 ? '#d97706' : (rv.rvol >= 1.2 ? '#3b82f6' : (_ct.isDark ? 'rgba(148, 163, 184, 0.45)' : 'rgba(100, 116, 139, 0.55)'));
       ctx.fillRect(cx - rBW / 2, yTop, rBW, Math.max(1, rvolTop + rvolH - yTop));
     }
     if (SC.hoverIdx >= 0 && SC.hoverIdx < bars.length) {
       const hx = xOfIdx(SC.hoverIdx);
-      ctx.strokeStyle = 'rgba(30, 41, 59, 0.45)'; ctx.lineWidth = 1; ctx.setLineDash([4, 4]);
+      ctx.strokeStyle = _ct.crosshairRgba; ctx.lineWidth = 1; ctx.setLineDash([4, 4]);
       ctx.beginPath(); ctx.moveTo(hx, rvolTop); ctx.lineTo(hx, rvolTop + rvolH); ctx.stroke();
       ctx.setLineDash([]);
     }
@@ -9048,12 +10159,12 @@ function renderSuperChart(d) {
     const refRv = (SC.hoverIdx >= rS && SC.hoverIdx <= rE && _rvolArr[SC.hoverIdx]) ? _rvolArr[SC.hoverIdx] : _curRvolObj;
     const rvTxt = `RVOL (${refRv && refRv.isTod ? 'Same-Time-Of-Day' : '20-Bar Avg'}) · ${refRv ? refRv.rvol.toFixed(2) + '×' : '--'}`;
     ctx.font = '700 8px JetBrains Mono, monospace';
-    ctx.fillStyle = 'rgba(255,255,255,0.92)';
+    ctx.fillStyle = _ct.cardBg;
     ctx.fillRect(padL + 6, rvolTop + 3, ctx.measureText(rvTxt).width + 10, 12);
-    ctx.fillStyle = refRv && refRv.rvol >= 1.8 ? '#b45309' : '#334155';
+    ctx.fillStyle = _scBoostCol(refRv && refRv.rvol >= 1.8 ? '#b45309' : '#334155', _ct.isDark);
     ctx.textAlign = 'left';
     ctx.fillText(rvTxt, padL + 11, rvolTop + 11.5);
-    ctx.fillStyle = '#475569'; ctx.font = '600 8.5px JetBrains Mono, monospace';
+    ctx.fillStyle = _ct.axisText; ctx.font = '600 8.5px JetBrains Mono, monospace';
     ctx.fillText(`${rMax.toFixed(1)}×`, padL + pw + 8, rvolTop + 10);
     ctx.fillText('1.8×', padL + pw + 8, Math.max(rvolTop + 19, Math.min(rvolTop + rvolH - 12, yOfRv(1.8) + 3)));
     ctx.fillText('1.0×', padL + pw + 8, Math.min(rvolTop + rvolH - 3, yOfRv(1.0) + 3));
@@ -9082,14 +10193,14 @@ function renderSuperChart(d) {
     const bw = Math.max(...bLines.map((x) => ctx.measureText(x.l).width)) + 14;
     const bh = bLines.length * 12.5 + 8;
     const bx = padL + 8, by = padT + ph - bh - 8;
-    ctx.fillStyle = 'rgba(255, 255, 255, 0.90)';
+    ctx.fillStyle = _ct.cardBg;
     ctx.fillRect(bx, by, bw, bh);
-    ctx.strokeStyle = bCnt === 3 ? 'rgba(5,150,105,0.65)' : (sCnt === 3 ? 'rgba(220,38,38,0.65)' : 'rgba(15,23,42,0.18)');
+    ctx.strokeStyle = bCnt === 3 ? 'rgba(5,150,105,0.65)' : (sCnt === 3 ? 'rgba(220,38,38,0.65)' : _ct.cardBorder);
     ctx.lineWidth = (bCnt === 3 || sCnt === 3) ? 1.4 : 0.8;
     ctx.strokeRect(bx, by, bw, bh);
     ctx.textAlign = 'left';
     bLines.forEach((ln, idx) => {
-      ctx.fillStyle = ln.c;
+      ctx.fillStyle = _scBoostCol(ln.c, _ct.isDark);
       ctx.font = ln.b ? '700 8.5px JetBrains Mono, monospace' : '600 8px JetBrains Mono, monospace';
       ctx.fillText(ln.l, bx + 7, by + 12 + idx * 12.5);
     });
@@ -9137,16 +10248,16 @@ function renderSuperChart(d) {
     const ch2 = (items.length + 1) * 11.8 + 7;
     const bx = padL + 8, by = padT + ph - _biasBoxH - ch2 - 8;
     if (by > padT + 20) {
-      ctx.fillStyle = 'rgba(255, 255, 255, 0.90)';
+      ctx.fillStyle = _ct.cardBg;
       ctx.fillRect(bx, by, cw2, ch2);
-      ctx.strokeStyle = passN >= 4 ? 'rgba(5,150,105,0.65)' : (passN >= 3 ? 'rgba(217,119,6,0.6)' : 'rgba(15,23,42,0.18)');
+      ctx.strokeStyle = passN >= 4 ? 'rgba(5,150,105,0.65)' : (passN >= 3 ? 'rgba(217,119,6,0.6)' : _ct.cardBorder);
       ctx.lineWidth = passN >= 4 ? 1.3 : 0.8;
       ctx.strokeRect(bx, by, cw2, ch2);
       ctx.textAlign = 'left';
-      ctx.fillStyle = passN >= 4 ? '#047857' : (passN >= 3 ? '#b45309' : '#475569');
+      ctx.fillStyle = _scBoostCol(passN >= 4 ? '#047857' : (passN >= 3 ? '#b45309' : '#475569'), _ct.isDark);
       ctx.fillText(hdr, bx + 6, by + 11);
       items.forEach((it, idx) => {
-        ctx.fillStyle = it.ok === true ? '#059669' : (it.ok === false ? '#dc2626' : '#64748b');
+        ctx.fillStyle = _scBoostCol(it.ok === true ? '#059669' : (it.ok === false ? '#dc2626' : '#64748b'), _ct.isDark);
         ctx.font = '600 7.8px JetBrains Mono, monospace';
         ctx.fillText(`${it.ok === true ? '✓' : (it.ok === false ? '✗' : '–')} ${it.txt}`, bx + 6, by + 22.5 + idx * 11.8);
       });
@@ -9177,7 +10288,7 @@ function renderSuperChart(d) {
   }
 
   // Axis frame lines
-  ctx.strokeStyle = '#cbd5e1';
+  ctx.strokeStyle = _ct.axisBorder;
   ctx.lineWidth = 1;
   ctx.beginPath(); ctx.moveTo(padL + pw, padT); ctx.lineTo(padL + pw, ch - padB); ctx.stroke();
   ctx.beginPath(); ctx.moveTo(padL, ch - padB); ctx.lineTo(padL + pw + padR, ch - padB); ctx.stroke();
@@ -9185,7 +10296,7 @@ function renderSuperChart(d) {
   // Right Y-axis price ticks
   ctx.font = '600 10.5px JetBrains Mono, monospace';
   ctx.textAlign = 'left';
-  ctx.fillStyle = '#334155';
+  ctx.fillStyle = _ct.axisText;
   for (let i = 0; i <= 6; i++) {
     const p = viewLo + vSpan * (i / 6);
     const y = padT + (1 - i / 6) * ph;
@@ -9198,14 +10309,14 @@ function renderSuperChart(d) {
   if (liveY >= padT && liveY <= padT + ph) {
     const spTxt = fmtP(dispLastC);
     const cdTxt = _scFmtCountdown(lastB.ts, SC.tfSec);
-    ctx.fillStyle = isLiveUp ? '#059669' : '#7e22ce';
+    ctx.fillStyle = liveCol;
     ctx.fillRect(padL + pw + 2, liveY - 10, padR - 6, 19);
-    ctx.fillStyle = '#ffffff';
+    ctx.fillStyle = _qtContrastText(liveCol);
     ctx.font = '700 11px JetBrains Mono, monospace';
     ctx.fillText(spTxt, padL + pw + 8, liveY + 3.5);
-    ctx.fillStyle = '#1e293b';
+    ctx.fillStyle = _ct.cdBg;
     ctx.fillRect(padL + pw + 2, liveY + 9, padR - 6, 15);
-    ctx.fillStyle = '#f8fafc';
+    ctx.fillStyle = _ct.cdText;
     ctx.font = '600 9.5px JetBrains Mono, monospace';
     ctx.fillText(cdTxt, padL + pw + 8, liveY + 20);
   }
@@ -9213,7 +10324,7 @@ function renderSuperChart(d) {
   // Bottom X-axis time ticks
   ctx.font = '600 10px JetBrains Mono, monospace';
   ctx.textAlign = 'center';
-  ctx.fillStyle = '#334155';
+  ctx.fillStyle = _ct.axisText;
   for (let i = Math.ceil(startIdx / timeStep) * timeStep; i <= endIdx; i += timeStep) {
     const gx = xOfIdx(i);
     if (gx >= padL + 24 && gx <= padL + pw - 24 && (SC.hoverIdx < 0 || Math.abs(gx - xOfIdx(SC.hoverIdx)) > 48)) {
@@ -9248,9 +10359,9 @@ function renderSuperChart(d) {
   const svpTxt = activeProf ? `<span class="poc">POC ${fmtP(activeProf.pocPrice)}</span> · VAH ${fmtP(activeProf.vahPrice)} · VAL ${fmtP(activeProf.valPrice)}` : '';
   const vpRefParts = [];
   if (SC.showVpLevels) {
-    if (_vpRefs.pd) vpRefParts.push(`<span style="color:#0f766e;">PD ${fmtP(_vpRefs.pd.val)} / <b>${fmtP(_vpRefs.pd.poc)}</b> / ${fmtP(_vpRefs.pd.vah)}</span>`);
-    if (_vpRefs.pw) vpRefParts.push(`<span style="color:#1d4ed8;">PW ${fmtP(_vpRefs.pw.val)} / <b>${fmtP(_vpRefs.pw.poc)}</b> / ${fmtP(_vpRefs.pw.vah)}</span>`);
-    if (_vpRefs.pon) vpRefParts.push(`<span style="color:#9333ea;">pON ${fmtP(_vpRefs.pon.val)} / <b>${fmtP(_vpRefs.pon.poc)}</b> / ${fmtP(_vpRefs.pon.vah)}</span>`);
+    if (_vpRefs.pd) vpRefParts.push(`<span style="color:${_ct.isDark ? '#2dd4bf' : '#0f766e'};">PD ${fmtP(_vpRefs.pd.val)} / <b>${fmtP(_vpRefs.pd.poc)}</b> / ${fmtP(_vpRefs.pd.vah)}</span>`);
+    if (_vpRefs.pw) vpRefParts.push(`<span style="color:${_ct.isDark ? '#60a5fa' : '#1d4ed8'};">PW ${fmtP(_vpRefs.pw.val)} / <b>${fmtP(_vpRefs.pw.poc)}</b> / ${fmtP(_vpRefs.pw.vah)}</span>`);
+    if (_vpRefs.pon) vpRefParts.push(`<span style="color:${_ct.isDark ? '#c084fc' : '#9333ea'};">pON ${fmtP(_vpRefs.pon.val)} / <b>${fmtP(_vpRefs.pon.poc)}</b> / ${fmtP(_vpRefs.pon.vah)}</span>`);
   }
   const _vbLbls = ['b1', 'b2', 'b3'].filter((k) => SC_CFG.vwap[k].on).map((k) => SC_CFG.vwap[k].mult).join('/');
   const vwapTxt = (SC.showVwap && lastVwapPt) ? `<span class="vwap">VWAP ${fmtP(lastVwapPt.vwap)}</span> <span class="vb">±${_vbLbls || '0'}σ</span>` : '';
@@ -9270,8 +10381,8 @@ function renderSuperChart(d) {
     (vpRefParts.length ? `<span>${vpRefParts.join(' · ')}</span>` : '') +
     (vwapTxt ? `<span>${vwapTxt}</span>` : '') +
     (_showAnyBubble ? `<span>ABS <b>${_absVisCnt}</b> · BT <b>${_bigVisCnt}</b></span>` : '') +
-    (SC.showHvn && (SC.showHvnRes || SC.showHvnSup) ? `<span>HVN>34% <b style="color:${SC.showHvnRes ? '#b91c1c' : '#94a3b8'};">R:${SC.showHvnRes ? (_hvnNearRes ? fmtP(_hvnNearRes.midP) + ' (' + _hvnNearRes.srcLabel + ' ' + (_hvnNearRes.untested ? '~' : '') + _hvnNearRes.dispPct + '%)' : '—') : 'OFF'}</b> <b style="color:${SC.showHvnSup ? '#047857' : '#94a3b8'};">S:${SC.showHvnSup ? (_hvnNearSup ? fmtP(_hvnNearSup.midP) + ' (' + _hvnNearSup.srcLabel + ' ' + (_hvnNearSup.untested ? '~' : '') + _hvnNearSup.dispPct + '%)' : '—') : 'OFF'}</b> [${_hvnResCnt}R/${_hvnSupCnt}S]</span>` : '') +
-    (_liveDeltaInfo ? `<span style="color:${_liveDeltaInfo.delta >= 0 ? '#1d4ed8' : '#be123c'};font-weight:700;">LIVE Δ ${_liveDeltaInfo.delta >= 0 ? '+' : '-'}${_liveDeltaInfo.hasRealQv ? _fmtUsdCompact(Math.abs(_liveDeltaInfo.deltaQv)) : _fmtVolShort(Math.abs(_liveDeltaInfo.delta))}</span>` : '');
+    (SC.showHvn && (SC.showHvnRes || SC.showHvnSup) ? `<span>HVN>34% <b style="color:${SC.showHvnRes ? _ct.hvnResCol : '#94a3b8'};">R:${SC.showHvnRes ? (_hvnNearRes ? fmtP(_hvnNearRes.midP) + ' (' + _hvnNearRes.srcLabel + ' ' + (_hvnNearRes.untested ? '~' : '') + _hvnNearRes.dispPct + '%)' : '—') : 'OFF'}</b> <b style="color:${SC.showHvnSup ? _ct.hvnSupCol : '#94a3b8'};">S:${SC.showHvnSup ? (_hvnNearSup ? fmtP(_hvnNearSup.midP) + ' (' + _hvnNearSup.srcLabel + ' ' + (_hvnNearSup.untested ? '~' : '') + _hvnNearSup.dispPct + '%)' : '—') : 'OFF'}</b> [${_hvnResCnt}R/${_hvnSupCnt}S]</span>` : '') +
+    (_liveDeltaInfo ? `<span style="color:${_liveDeltaInfo.delta >= 0 ? (_ct.isDark ? '#60a5fa' : '#1d4ed8') : (_ct.isDark ? '#fb7185' : '#be123c')};font-weight:700;">LIVE Δ ${_liveDeltaInfo.delta >= 0 ? '+' : '-'}${_liveDeltaInfo.hasRealQv ? _fmtUsdCompact(Math.abs(_liveDeltaInfo.deltaQv)) : _fmtVolShort(Math.abs(_liveDeltaInfo.delta))}</span>` : '');
   if (hudHtml !== _SC_DOM_LAST.scHud) { _SC_DOM_LAST.scHud = hudHtml; $('scHud').innerHTML = hudHtml; }
   const stripEl = $('scAbsStrip');
   if (stripEl) {
@@ -12096,6 +13207,115 @@ connectStream(initialSym, '0dte');
 })();
 
 </script>
+<div id="themeModal" role="dialog" aria-modal="true" aria-labelledby="tmTitle">
+  <div class="tm-dialog">
+    <div class="tm-hdr">
+      <span id="tmTitle" class="tm-title">🎨 THEME STUDIO · WEB · SUPERCHART · MÀU NẾN</span>
+      <button id="tmCloseBtn" class="tm-close" type="button" aria-label="Đóng">✕</button>
+    </div>
+    <div class="tm-tabs" role="tablist">
+      <button class="tm-tab active" data-tmtab="web" type="button" role="tab">Web Theme</button>
+      <button class="tm-tab" data-tmtab="chart" type="button" role="tab">SuperChart</button>
+      <button class="tm-tab" data-tmtab="candle" type="button" role="tab">Màu cây nến</button>
+    </div>
+
+    <div id="tmPreviewWrap" class="tm-preview-wrap" style="display:none;">
+      <canvas id="tmPreviewCv"></canvas>
+    </div>
+
+    <!-- Tab 1: Web Theme -->
+    <div id="tmPaneWeb">
+      <div class="tm-sec-lbl"><span>CHỌN GIAO DIỆN WEB</span><span style="color:var(--w-accent);">tự động lưu</span></div>
+      <div id="tmWebPresets" class="tm-presets"></div>
+      <div class="tm-box">
+        <div class="tm-box-title">TÙY CHỈNH MÀU WEB</div>
+        <div class="tm-row">
+          <span>Nền trang (Page BG)</span>
+          <div class="tm-ctl"><span id="tmWebBgHex" class="tm-hex">#f6f7f9</span><input id="tmWebBg" type="color" value="#f6f7f9" /></div>
+        </div>
+        <div class="tm-row">
+          <span>Nền thẻ / Panel (Card Surface)</span>
+          <div class="tm-ctl"><span id="tmWebPanelHex" class="tm-hex">#ffffff</span><input id="tmWebPanel" type="color" value="#ffffff" /></div>
+        </div>
+        <div class="tm-row">
+          <span>Màu nhấn (Accent)</span>
+          <div class="tm-ctl"><span id="tmWebAccentHex" class="tm-hex">#2563eb</span><input id="tmWebAccent" type="color" value="#2563eb" /></div>
+        </div>
+        <div class="tm-row">
+          <span>Đồng bộ SuperChart theo giao diện Web</span>
+          <button id="tmSyncChartFromWeb" class="tm-inline-btn" type="button">Đồng bộ nền SuperChart</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Tab 2: SuperChart Theme -->
+    <div id="tmPaneChart" style="display:none;">
+      <div class="tm-sec-lbl">
+        <span>CHỌN GIAO DIỆN SUPERCHART</span>
+        <button id="tmScMatchWeb" class="tm-inline-btn" type="button">Khớp theo Web Theme</button>
+      </div>
+      <div id="tmChartPresets" class="tm-presets"></div>
+      <div class="tm-box">
+        <div class="tm-box-title">TÙY CHỈNH CANVAS &amp; LƯỚI</div>
+        <div class="tm-row">
+          <span>Nền biểu đồ (Canvas BG)</span>
+          <div class="tm-ctl"><span id="tmScBgHex" class="tm-hex">#edf0f4</span><input id="tmScBg" type="color" value="#edf0f4" /></div>
+        </div>
+        <div class="tm-row">
+          <label><input id="tmScGridOn" type="checkbox" checked /> Hiện đường lưới (Grid)</label>
+          <div class="tm-ctl">
+            <input id="tmScGrid" type="color" value="#0f172a" title="Màu đường lưới" />
+            <input id="tmScGridOp" type="range" min="0" max="30" step="1" value="8" title="Độ mờ lưới (%)" />
+            <span id="tmScGridOpLbl" class="tm-hex" style="min-width:34px;">8%</span>
+          </div>
+        </div>
+        <div class="tm-row">
+          <span>Chữ trục giá &amp; thời gian (Axis)</span>
+          <div class="tm-ctl"><span id="tmScAxisHex" class="tm-hex">#334155</span><input id="tmScAxis" type="color" value="#334155" /></div>
+        </div>
+        <div class="tm-row">
+          <span>Đường con trỏ (Crosshair)</span>
+          <div class="tm-ctl"><span id="tmScCrossHex" class="tm-hex">#1e293b</span><input id="tmScCross" type="color" value="#1e293b" /></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Tab 3: Candlestick Colors -->
+    <div id="tmPaneCandle" style="display:none;">
+      <div class="tm-sec-lbl"><span>MẪU MÀU NẾN CÓ SẴN</span><span>xem trước trực tiếp</span></div>
+      <div id="tmCandlePresets" class="tm-presets"></div>
+      <div class="tm-grid-2">
+        <div class="tm-box">
+          <div class="tm-box-title">NẾN TĂNG (BULLISH)</div>
+          <div class="tm-row"><span>Thân (Body)</span><div class="tm-ctl"><span id="tmUpBodyHex" class="tm-hex">#059669</span><input id="tmUpBody" type="color" value="#059669" /></div></div>
+          <div class="tm-row"><span>Viền (Border)</span><div class="tm-ctl"><span id="tmUpBorderHex" class="tm-hex">#059669</span><input id="tmUpBorder" type="color" value="#059669" /></div></div>
+          <div class="tm-row"><span>Râu (Wick)</span><div class="tm-ctl"><span id="tmUpWickHex" class="tm-hex">#059669</span><input id="tmUpWick" type="color" value="#059669" /></div></div>
+          <div class="tm-row"><label><input id="tmUpHollow" type="checkbox" /> Nến rỗng (Hollow)</label></div>
+        </div>
+        <div class="tm-box">
+          <div class="tm-box-title">NẾN GIẢM (BEARISH)</div>
+          <div class="tm-row"><span>Thân (Body)</span><div class="tm-ctl"><span id="tmDnBodyHex" class="tm-hex">#7e22ce</span><input id="tmDnBody" type="color" value="#7e22ce" /></div></div>
+          <div class="tm-row"><span>Viền (Border)</span><div class="tm-ctl"><span id="tmDnBorderHex" class="tm-hex">#7e22ce</span><input id="tmDnBorder" type="color" value="#7e22ce" /></div></div>
+          <div class="tm-row"><span>Râu (Wick)</span><div class="tm-ctl"><span id="tmDnWickHex" class="tm-hex">#7e22ce</span><input id="tmDnWick" type="color" value="#7e22ce" /></div></div>
+          <div class="tm-row"><label><input id="tmDnHollow" type="checkbox" /> Nến rỗng (Hollow)</label></div>
+        </div>
+      </div>
+      <div class="tm-box" style="margin-top:10px;">
+        <div class="tm-row"><label><input id="tmLinkWB" type="checkbox" checked /> Đồng bộ Viền &amp; Râu theo màu Thân</label></div>
+        <div class="tm-row"><label><input id="tmSyncVolLine" type="checkbox" checked /> Đồng bộ màu cột Volume &amp; đường giá Live</label></div>
+        <div class="tm-row"><label><input id="tmSyncCvd" type="checkbox" /> Áp dụng màu nến cho biểu đồ CVD</label></div>
+      </div>
+    </div>
+
+    <div class="tm-foot">
+      <div style="display:flex;gap:6px;">
+        <button id="tmResetTabBtn" class="tm-btn" type="button">Reset mục này</button>
+        <button id="tmResetAllBtn" class="tm-btn" type="button">Reset tất cả</button>
+      </div>
+      <button id="tmDoneBtn" class="tm-btn primary" type="button">Xong</button>
+    </div>
+  </div>
+</div>
 <div id="feedsModal" style="display:none;position:fixed;inset:0;z-index:9999;background:rgba(4,7,14,0.72);backdrop-filter:blur(4px);align-items:center;justify-content:center;">
   <div style="width:min(460px,92vw);background:#ffffff;border:1px solid rgba(15,23,42,0.12);border-radius:14px;padding:18px;color:#0f172a;font-family:'JetBrains Mono',monospace;font-size:11.5px;box-shadow:0 24px 60px rgba(15,23,42,0.22);">
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
@@ -12226,6 +13446,305 @@ connectStream(initialSym, '0dte');
   document.getElementById('oaClearBtn')?.addEventListener('click', () => save({ clear_oanda: true }));
   document.getElementById('trClearBtn')?.addEventListener('click', () => save({ clear_tradier: true }));
   setTimeout(refresh, 1200);
+})();
+</script>
+<script>
+(function(){
+  const modal = document.getElementById('themeModal');
+  if (!modal) return;
+  let activeTab = 'web';
+
+  const _renderSwatch = (el, presets, curKey, mode) => {
+    if (!el) return;
+    el.innerHTML = Object.entries(presets).map(([k, p]) => {
+      let sw = '';
+      if (mode === 'web') {
+        sw = `<div class="tm-swatch"><i style="background:${p.bg}"></i><i style="background:${p.panel}"></i><i style="background:${p.accent}"></i></div>`;
+      } else if (mode === 'chart') {
+        sw = `<div class="tm-swatch" style="background:${p.bg};position:relative;gap:4px;padding:0 12px;">` +
+          `<span style="position:absolute;inset:0;border-top:1px solid ${_hexToRgba(p.grid, p.gridOp / 100)};top:50%;"></span>` +
+          `<span style="position:relative;width:7px;height:14px;background:${p.axis};opacity:0.45;border-radius:1px;"></span>` +
+          `<span style="position:relative;width:7px;height:18px;background:#10b981;border-radius:1px;"></span>` +
+          `<span style="position:relative;width:7px;height:12px;background:#7e22ce;border-radius:1px;"></span>` +
+          `</div>`;
+      } else {
+        const scBg = _getScChartTheme().bg;
+        const uFill = p.hollowUp ? 'transparent' : p.upBody;
+        const dFill = p.hollowDn ? 'transparent' : p.dnBody;
+        sw = `<div class="tm-swatch" style="background:${scBg};gap:10px;">` +
+          `<span style="position:relative;display:inline-flex;align-items:center;justify-content:center;width:10px;height:22px;">` +
+            `<span style="position:absolute;width:1.5px;height:20px;background:${p.upWick};"></span>` +
+            `<span style="position:relative;width:8px;height:11px;background:${uFill};border:1.5px solid ${p.upBorder};border-radius:1px;"></span>` +
+          `</span>` +
+          `<span style="position:relative;display:inline-flex;align-items:center;justify-content:center;width:10px;height:22px;">` +
+            `<span style="position:absolute;width:1.5px;height:20px;background:${p.dnWick};"></span>` +
+            `<span style="position:relative;width:8px;height:11px;background:${dFill};border:1.5px solid ${p.dnBorder};border-radius:1px;"></span>` +
+          `</span>` +
+          `</div>`;
+      }
+      return `<button type="button" class="tm-card${curKey === k ? ' active' : ''}" data-preset-mode="${mode}" data-preset-key="${k}">${sw}<span>${p.label}</span></button>`;
+    }).join('');
+    el.querySelectorAll('.tm-card').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const key = btn.dataset.presetKey;
+        const p = presets[key];
+        if (!p) return;
+        if (mode === 'web') {
+          Object.assign(QT_THEME.web, { preset: key, bg: p.bg, panel: p.panel, accent: p.accent });
+        } else if (mode === 'chart') {
+          Object.assign(QT_THEME.chart, { preset: key, bg: p.bg, grid: p.grid, gridOn: p.gridOn, gridOp: p.gridOp, axis: p.axis, cross: p.cross });
+        } else {
+          Object.assign(QT_THEME.candle, {
+            preset: key,
+            upBody: p.upBody, upBorder: p.upBorder, upWick: p.upWick, hollowUp: p.hollowUp,
+            dnBody: p.dnBody, dnBorder: p.dnBorder, dnWick: p.dnWick, hollowDn: p.hollowDn,
+          });
+        }
+        applyQuantiraTheme(true);
+        _syncUi();
+      });
+    });
+  };
+
+  const _drawThemePreview = () => {
+    const cv = document.getElementById('tmPreviewCv');
+    if (!cv || modal.style.display === 'none') return;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = cv.clientWidth || 540, h = cv.clientHeight || 118;
+    if (cv.width !== Math.round(w * dpr) || cv.height !== Math.round(h * dpr)) {
+      cv.width = Math.round(w * dpr);
+      cv.height = Math.round(h * dpr);
+    }
+    const ctx = cv.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const ct = _getScChartTheme(), cc = _getScCandleTheme();
+    ctx.fillStyle = ct.bg;
+    ctx.fillRect(0, 0, w, h);
+
+    const padL = 12, padR = 56, padT = 12, padB = 18;
+    const pw = w - padL - padR, ph = h - padT - padB;
+    if (ct.showGrid) {
+      ctx.strokeStyle = ct.gridRgba; ctx.lineWidth = 1;
+      for (let i = 0; i <= 3; i++) {
+        const gy = padT + (i / 3) * ph;
+        ctx.beginPath(); ctx.moveTo(padL, gy); ctx.lineTo(padL + pw, gy); ctx.stroke();
+      }
+      for (let i = 0; i <= 4; i++) {
+        const gx = padL + (i / 4) * pw;
+        ctx.beginPath(); ctx.moveTo(gx, padT); ctx.lineTo(gx, padT + ph); ctx.stroke();
+      }
+    }
+    const sample = [
+      [100, 106, 98, 104], [104, 107, 99, 101], [101, 109, 100, 108],
+      [108, 111, 103, 105], [105, 106, 97, 99],  [99, 108, 98, 107],
+      [107, 114, 106, 112], [112, 115, 108, 109], [109, 117, 108, 116],
+      [116, 118, 111, 114], [114, 121, 113, 120],
+    ];
+    const lo = 94, hi = 124, yOf = (p) => padT + (1 - (p - lo) / (hi - lo)) * ph;
+    const step = pw / sample.length, bodyW = Math.min(18, step * 0.54);
+    sample.forEach(([o, hiV, loV, c], i) => {
+      const cx = padL + (i + 0.5) * step;
+      const up = c >= o;
+      const bCol = up ? cc.upBody : cc.dnBody;
+      const brd = up ? cc.upBorder : cc.dnBorder;
+      const wCol = up ? cc.upWick : cc.dnWick;
+      const hol = up ? cc.hollowUp : cc.hollowDn;
+      const yH = yOf(hiV), yL = yOf(loV), yO = yOf(o), yC = yOf(c);
+      const bTop = Math.min(yO, yC), bHt = Math.max(1.5, Math.abs(yC - yO));
+      if (hol) {
+        ctx.strokeStyle = wCol; ctx.lineWidth = 1.1;
+        ctx.beginPath();
+        ctx.moveTo(cx, yH); ctx.lineTo(cx, bTop);
+        ctx.moveTo(cx, bTop + bHt); ctx.lineTo(cx, yL);
+        ctx.stroke();
+        ctx.strokeStyle = brd; ctx.lineWidth = 1.4;
+        ctx.strokeRect(cx - bodyW / 2, bTop, bodyW, bHt);
+      } else {
+        ctx.strokeStyle = wCol; ctx.lineWidth = 1.1;
+        ctx.beginPath(); ctx.moveTo(cx, yH); ctx.lineTo(cx, yL); ctx.stroke();
+        ctx.fillStyle = bCol;
+        ctx.fillRect(cx - bodyW / 2, bTop, bodyW, bHt);
+        ctx.strokeStyle = brd; ctx.lineWidth = 1;
+        ctx.strokeRect(cx - bodyW / 2, bTop, bodyW, bHt);
+      }
+    });
+    // Crosshair sample
+    const chx = padL + 6.5 * step;
+    ctx.strokeStyle = ct.crosshairRgba; ctx.lineWidth = 1; ctx.setLineDash([3, 3]);
+    ctx.beginPath(); ctx.moveTo(chx, padT); ctx.lineTo(chx, padT + ph); ctx.stroke();
+    ctx.setLineDash([]);
+    // Live line & axis pill
+    const ly = yOf(120);
+    const lCol = cc.syncVolLine ? cc.upBody : '#059669';
+    ctx.strokeStyle = lCol; ctx.setLineDash([3, 3]);
+    ctx.beginPath(); ctx.moveTo(padL, ly); ctx.lineTo(padL + pw, ly); ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.strokeStyle = ct.axisBorder;
+    ctx.beginPath(); ctx.moveTo(padL + pw, padT); ctx.lineTo(padL + pw, h - padB); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(padL, h - padB); ctx.lineTo(w - 6, h - padB); ctx.stroke();
+    ctx.fillStyle = ct.axisText; ctx.font = '600 9px JetBrains Mono, monospace'; ctx.textAlign = 'left';
+    ctx.fillText('124.0', padL + pw + 6, yOf(124) + 3);
+    ctx.fillText('100.0', padL + pw + 6, yOf(100) + 3);
+    ctx.fillStyle = lCol; ctx.fillRect(padL + pw + 2, ly - 7, 48, 14);
+    ctx.fillStyle = _qtContrastText(lCol); ctx.font = '700 9px JetBrains Mono, monospace';
+    ctx.fillText('120.0', padL + pw + 6, ly + 3);
+    ctx.fillStyle = ct.axisText; ctx.font = '600 8.5px JetBrains Mono, monospace'; ctx.textAlign = 'center';
+    ctx.fillText('10:00', padL + 2 * step, h - 5);
+    ctx.fillText('10:30', padL + 6 * step, h - 5);
+    ctx.fillText('11:00', padL + 9.5 * step, h - 5);
+  };
+  window._qtRedrawPreview = _drawThemePreview;
+
+  const _syncUi = () => {
+    const w = QT_THEME.web, c = QT_THEME.chart, cd = QT_THEME.candle;
+    _renderSwatch(document.getElementById('tmWebPresets'), QT_WEB_PRESETS, w.preset, 'web');
+    _renderSwatch(document.getElementById('tmChartPresets'), QT_CHART_PRESETS, c.preset, 'chart');
+    _renderSwatch(document.getElementById('tmCandlePresets'), QT_CANDLE_PRESETS, cd.preset, 'candle');
+    const setV = (id, v, hexId) => {
+      const el = document.getElementById(id); if (el) el.value = v;
+      if (hexId) { const hx = document.getElementById(hexId); if (hx) hx.textContent = v; }
+    };
+    setV('tmWebBg', w.bg, 'tmWebBgHex');
+    setV('tmWebPanel', w.panel, 'tmWebPanelHex');
+    setV('tmWebAccent', w.accent, 'tmWebAccentHex');
+    setV('tmScBg', c.bg, 'tmScBgHex');
+    setV('tmScGrid', c.grid, null);
+    setV('tmScGridOp', c.gridOp, null);
+    const goLbl = document.getElementById('tmScGridOpLbl'); if (goLbl) goLbl.textContent = `${c.gridOp}%`;
+    const gOn = document.getElementById('tmScGridOn'); if (gOn) gOn.checked = Boolean(c.gridOn);
+    setV('tmScAxis', c.axis, 'tmScAxisHex');
+    setV('tmScCross', c.cross, 'tmScCrossHex');
+    setV('tmUpBody', cd.upBody, 'tmUpBodyHex');
+    setV('tmUpBorder', cd.upBorder, 'tmUpBorderHex');
+    setV('tmUpWick', cd.upWick, 'tmUpWickHex');
+    setV('tmDnBody', cd.dnBody, 'tmDnBodyHex');
+    setV('tmDnBorder', cd.dnBorder, 'tmDnBorderHex');
+    setV('tmDnWick', cd.dnWick, 'tmDnWickHex');
+    const chk = (id, val) => { const el = document.getElementById(id); if (el) el.checked = Boolean(val); };
+    chk('tmUpHollow', cd.hollowUp);
+    chk('tmDnHollow', cd.hollowDn);
+    chk('tmLinkWB', cd.linkWB);
+    chk('tmSyncVolLine', cd.syncVolLine);
+    chk('tmSyncCvd', cd.syncCvd);
+    _drawThemePreview();
+  };
+
+  const _setTab = (tab) => {
+    activeTab = tab;
+    modal.querySelectorAll('.tm-tab').forEach((t) => t.classList.toggle('active', t.dataset.tmtab === tab));
+    document.getElementById('tmPaneWeb').style.display = tab === 'web' ? 'block' : 'none';
+    document.getElementById('tmPaneChart').style.display = tab === 'chart' ? 'block' : 'none';
+    document.getElementById('tmPaneCandle').style.display = tab === 'candle' ? 'block' : 'none';
+    document.getElementById('tmPreviewWrap').style.display = (tab === 'chart' || tab === 'candle') ? 'block' : 'none';
+    if (tab === 'chart' || tab === 'candle') requestAnimationFrame(_drawThemePreview);
+  };
+
+  const _openModal = (tab) => {
+    const fsHost = document.fullscreenElement || document.body;
+    if (modal.parentNode !== fsHost) fsHost.appendChild(modal);
+    modal.style.display = 'flex';
+    _setTab(tab || 'web');
+    _syncUi();
+  };
+  const _closeModal = () => {
+    modal.style.display = 'none';
+    if (!document.fullscreenElement && modal.parentNode !== document.body) document.body.appendChild(modal);
+  };
+  document.addEventListener('fullscreenchange', () => {
+    if (!document.fullscreenElement && modal.parentNode !== document.body) document.body.appendChild(modal);
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && modal.style.display === 'flex') {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      _closeModal();
+    }
+  }, true);
+
+  document.getElementById('themeBtn')?.addEventListener('click', () => _openModal('web'));
+  document.getElementById('scThemeBtn')?.addEventListener('click', () => _openModal('chart'));
+  document.getElementById('tmCloseBtn')?.addEventListener('click', _closeModal);
+  document.getElementById('tmDoneBtn')?.addEventListener('click', _closeModal);
+  modal.addEventListener('click', (e) => { if (e.target === modal) _closeModal(); });
+  modal.querySelectorAll('.tm-tab').forEach((t) => t.addEventListener('click', () => _setTab(t.dataset.tmtab)));
+
+  const _bindColor = (id, obj, key, hexId, onAfter) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.addEventListener('input', () => {
+      obj[key] = el.value;
+      obj.preset = 'custom';
+      if (onAfter) onAfter(el.value);
+      if (hexId) { const hx = document.getElementById(hexId); if (hx) hx.textContent = el.value; }
+      applyQuantiraTheme(true);
+      _syncUi();
+    });
+  };
+  _bindColor('tmWebBg', QT_THEME.web, 'bg', 'tmWebBgHex');
+  _bindColor('tmWebPanel', QT_THEME.web, 'panel', 'tmWebPanelHex');
+  _bindColor('tmWebAccent', QT_THEME.web, 'accent', 'tmWebAccentHex');
+  _bindColor('tmScBg', QT_THEME.chart, 'bg', 'tmScBgHex');
+  _bindColor('tmScGrid', QT_THEME.chart, 'grid', null);
+  _bindColor('tmScAxis', QT_THEME.chart, 'axis', 'tmScAxisHex');
+  _bindColor('tmScCross', QT_THEME.chart, 'cross', 'tmScCrossHex');
+  document.getElementById('tmScGridOn')?.addEventListener('change', (e) => {
+    QT_THEME.chart.gridOn = e.target.checked;
+    QT_THEME.chart.preset = 'custom';
+    applyQuantiraTheme(true); _syncUi();
+  });
+  document.getElementById('tmScGridOp')?.addEventListener('input', (e) => {
+    QT_THEME.chart.gridOp = Number(e.target.value) || 0;
+    QT_THEME.chart.preset = 'custom';
+    applyQuantiraTheme(true); _syncUi();
+  });
+
+  const _syncChartFromWeb = () => {
+    const wDark = _qtHexLum(QT_THEME.web.bg) < 0.42;
+    const p = wDark ? QT_CHART_PRESETS.tvdark : QT_CHART_PRESETS.qlight;
+    const bg = QT_THEME.web.preset === 'midnight' ? '#06080d' : (QT_THEME.web.preset === 'nord' ? '#1a202c' : (QT_THEME.web.preset === 'warm' ? '#f5f0e6' : p.bg));
+    Object.assign(QT_THEME.chart, {
+      preset: QT_THEME.web.preset === 'midnight' ? 'oled' : (QT_THEME.web.preset === 'warm' ? 'ivory' : (wDark ? 'tvdark' : 'qlight')),
+      bg, grid: p.grid, gridOn: p.gridOn, gridOp: p.gridOp, axis: p.axis, cross: p.cross,
+    });
+    applyQuantiraTheme(true); _syncUi();
+  };
+  document.getElementById('tmSyncChartFromWeb')?.addEventListener('click', _syncChartFromWeb);
+  document.getElementById('tmScMatchWeb')?.addEventListener('click', _syncChartFromWeb);
+
+  _bindColor('tmUpBody', QT_THEME.candle, 'upBody', 'tmUpBodyHex', (val) => {
+    if (QT_THEME.candle.linkWB) { QT_THEME.candle.upBorder = val; QT_THEME.candle.upWick = val; }
+  });
+  _bindColor('tmUpBorder', QT_THEME.candle, 'upBorder', 'tmUpBorderHex');
+  _bindColor('tmUpWick', QT_THEME.candle, 'upWick', 'tmUpWickHex');
+  _bindColor('tmDnBody', QT_THEME.candle, 'dnBody', 'tmDnBodyHex', (val) => {
+    if (QT_THEME.candle.linkWB) { QT_THEME.candle.dnBorder = val; QT_THEME.candle.dnWick = val; }
+  });
+  _bindColor('tmDnBorder', QT_THEME.candle, 'dnBorder', 'tmDnBorderHex');
+  _bindColor('tmDnWick', QT_THEME.candle, 'dnWick', 'tmDnWickHex');
+  const _bindChk = (id, key, markCustom) => {
+    document.getElementById(id)?.addEventListener('change', (e) => {
+      QT_THEME.candle[key] = e.target.checked;
+      if (markCustom) QT_THEME.candle.preset = 'custom';
+      applyQuantiraTheme(true); _syncUi();
+    });
+  };
+  _bindChk('tmUpHollow', 'hollowUp', true);
+  _bindChk('tmDnHollow', 'hollowDn', true);
+  _bindChk('tmLinkWB', 'linkWB', false);
+  _bindChk('tmSyncVolLine', 'syncVolLine', false);
+  _bindChk('tmSyncCvd', 'syncCvd', false);
+
+  document.getElementById('tmResetTabBtn')?.addEventListener('click', () => {
+    QT_THEME[activeTab] = JSON.parse(JSON.stringify(QT_THEME_DEFAULT[activeTab]));
+    applyQuantiraTheme(true); _syncUi();
+  });
+  document.getElementById('tmResetAllBtn')?.addEventListener('click', () => {
+    QT_THEME = JSON.parse(JSON.stringify(QT_THEME_DEFAULT));
+    applyQuantiraTheme(true); _syncUi();
+  });
+
+  // Apply persisted theme immediately across CSS vars, HUD, and SuperChart canvas
+  applyQuantiraTheme(false);
 })();
 </script>
 </body>

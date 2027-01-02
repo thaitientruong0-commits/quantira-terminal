@@ -2474,7 +2474,7 @@
     padding: 16px;
   }
   .tm-dialog {
-    width: min(610px, 96vw); max-height: 92vh; overflow-y: auto;
+    width: min(740px, 96vw); max-height: 92vh; overflow-y: auto;
     background: var(--w-panel); border: 1px solid var(--w-border-2);
     border-radius: 16px; color: var(--w-text);
     box-shadow: 0 26px 70px rgba(0, 0, 0, 0.42);
@@ -2517,16 +2517,43 @@
     color: var(--w-muted); letter-spacing: 0.05em; margin: 10px 0 6px;
     display: flex; align-items: center; justify-content: space-between;
   }
+  .tm-filter-bar {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+    margin: 4px 0 9px;
+  }
+  .tm-fpill {
+    border: 1px solid var(--w-border-2); background: var(--w-bar);
+    color: var(--w-muted); border-radius: 999px; padding: 4px 10px;
+    font-size: 11px; font-weight: 700; cursor: pointer;
+    transition: all .14s ease;
+  }
+  .tm-fpill:hover { color: var(--w-text); border-color: var(--w-accent); }
+  .tm-fpill.active {
+    background: var(--w-accent); border-color: var(--w-accent);
+    color: var(--w-accent-fg, #ffffff);
+  }
+  .tm-search {
+    margin-left: auto; min-width: 148px; max-width: 210px; flex: 1 1 148px;
+    background: var(--w-input-bg); color: var(--w-text);
+    border: 1px solid var(--w-border-2); border-radius: 8px;
+    padding: 4px 9px; font-size: 11.5px; outline: none;
+  }
+  .tm-search:focus { border-color: var(--w-accent); }
   .tm-presets {
-    display: grid; grid-template-columns: repeat(auto-fill, minmax(108px, 1fr));
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(118px, 1fr));
     gap: 7px; margin-bottom: 10px;
+    max-height: 292px; overflow-y: auto; padding-right: 3px;
   }
   .tm-card {
-    display: flex; flex-direction: column; align-items: stretch; gap: 6px;
-    padding: 8px; border-radius: 10px; cursor: pointer;
+    display: flex; flex-direction: column; align-items: stretch; gap: 4px;
+    padding: 7px; border-radius: 10px; cursor: pointer;
     background: var(--w-bar); border: 1.5px solid var(--w-border);
-    color: var(--w-text-2); font-size: 11px; font-weight: 600; text-align: center;
+    color: var(--w-text-2); font-size: 11px; font-weight: 700; text-align: center;
     transition: border-color .15s ease, transform .15s ease;
+  }
+  .tm-card-sub {
+    font-family: 'JetBrains Mono', monospace; font-size: 9px; font-weight: 600;
+    color: var(--w-muted); line-height: 1.1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
   .tm-card:hover { border-color: var(--w-accent); transform: translateY(-1px); }
   .tm-card.active {
@@ -2591,12 +2618,12 @@
   }
   .tm-btn:hover { border-color: var(--w-accent); color: var(--w-text); }
   .tm-btn.primary {
-    background: var(--w-accent); border-color: var(--w-accent); color: #ffffff;
+    background: var(--w-accent); border-color: var(--w-accent); color: var(--w-accent-fg, #ffffff);
   }
-  html[data-web-mode="dark"] .tm-btn.primary { color: #0b0f17; }
   @media (max-width: 620px) {
     .tm-grid-2 { grid-template-columns: 1fr; }
     .tm-presets { grid-template-columns: repeat(2, 1fr); }
+    .tm-search { max-width: 100%; }
   }
 </style>
 </head>
@@ -2623,6 +2650,7 @@
     r.style.setProperty('--w-bg', bg);
     r.style.setProperty('--w-panel', panel);
     r.style.setProperty('--w-accent', acc);
+    r.style.setProperty('--w-accent-fg', lum(acc) > 0.58 ? '#0f172a' : '#ffffff');
     if (dark) {
       r.style.setProperty('--w-panel-2', '#1b2230');
       r.style.setProperty('--w-bar', '#101520');
@@ -6580,27 +6608,79 @@ function _dashArr(style) {
    ====================================================================== */
 const QT_THEME_KEY = 'quantira_theme_v1';
 const QT_WEB_PRESETS = {
-  light:    { label: 'Editorial Light', bg: '#f6f7f9', panel: '#ffffff', accent: '#2563eb' },
-  dark:     { label: 'Obsidian Dark',   bg: '#0f1117', panel: '#161b26', accent: '#3b82f6' },
-  midnight: { label: 'Midnight OLED',   bg: '#05070c', panel: '#0d111a', accent: '#38bdf8' },
-  nord:     { label: 'Nord Slate',      bg: '#1c222d', panel: '#242c3a', accent: '#88c0d0' },
-  warm:     { label: 'Warm Paper',      bg: '#f4efe6', panel: '#fffdf9', accent: '#b45309' },
+  // Original 5 Quantira Core
+  light:       { label: 'Editorial Light',    cat: 'light',   src: 'Quantira',       bg: '#f6f7f9', panel: '#ffffff', accent: '#2563eb', chartKey: 'qlight',      candleKey: 'quantira' },
+  dark:        { label: 'Obsidian Dark',      cat: 'quant',   src: 'Quantira',       bg: '#0f1117', panel: '#161b26', accent: '#3b82f6', chartKey: 'tvdark',      candleKey: 'tv' },
+  midnight:    { label: 'Midnight OLED',      cat: 'quant',   src: 'Quantira',       bg: '#05070c', panel: '#0d111a', accent: '#38bdf8', chartKey: 'oled',        candleKey: 'quantira' },
+  nord:        { label: 'Nord Slate',         cat: 'tech',    src: 'Nord',           bg: '#1c222d', panel: '#242c3a', accent: '#88c0d0', chartKey: 'navy',        candleKey: 'tv' },
+  warm:        { label: 'Warm Paper',         cat: 'light',   src: 'Quantira',       bg: '#f4efe6', panel: '#fffdf9', accent: '#b45309', chartKey: 'ivory',       candleKey: 'quantira' },
+  // 20 Famous Platform & Institutional Themes
+  bloomberg:   { label: 'Bloomberg Terminal', cat: 'quant',   src: 'Bloomberg',      bg: '#000000', panel: '#121212', accent: '#ff8c00', chartKey: 'bloomberg',   candleKey: 'bloomberg' },
+  binance:     { label: 'Binance Pro',        cat: 'trading', src: 'Binance',        bg: '#0b0e11', panel: '#181a20', accent: '#fcd535', chartKey: 'binance',     candleKey: 'binance' },
+  bybit:       { label: 'Bybit Dark',         cat: 'trading', src: 'Bybit',          bg: '#101014', panel: '#17181e', accent: '#f7a600', chartKey: 'bybit',       candleKey: 'bybit' },
+  okx:         { label: 'OKX Acid Lime',      cat: 'trading', src: 'OKX',            bg: '#000000', panel: '#121212', accent: '#bcff2f', chartKey: 'okx',         candleKey: 'okx' },
+  hyperliquid: { label: 'Hyperliquid Mint',   cat: 'trading', src: 'Hyperliquid',    bg: '#071413', panel: '#0f2221', accent: '#50e3c2', chartKey: 'hyperliquid', candleKey: 'hyperliquid' },
+  coinbase:    { label: 'Coinbase Advanced',  cat: 'trading', src: 'Coinbase',       bg: '#0a0b0d', panel: '#141519', accent: '#0052ff', chartKey: 'coinbase',    candleKey: 'tv' },
+  robinhood:   { label: 'Robinhood Feather',  cat: 'light',   src: 'Robinhood',      bg: '#ffffff', panel: '#f5f8fa', accent: '#00c805', chartKey: 'robinhood',   candleKey: 'binance' },
+  webull:      { label: 'Webull Midnight',    cat: 'trading', src: 'Webull',         bg: '#0d111a', panel: '#151c2c', accent: '#007cff', chartKey: 'webull',      candleKey: 'bluered' },
+  bookmap:     { label: 'Bookmap Cobalt',     cat: 'quant',   src: 'Bookmap',        bg: '#09101d', panel: '#111c30', accent: '#ffbe0b', chartKey: 'bookmap',     candleKey: 'bloomberg' },
+  sierrachart: { label: 'Sierra Chart',       cat: 'quant',   src: 'Sierra Chart',   bg: '#000000', panel: '#101418', accent: '#00e5ff', chartKey: 'sierrachart', candleKey: 'tv' },
+  atas:        { label: 'ATAS Orderflow',     cat: 'quant',   src: 'ATAS',           bg: '#14161a', panel: '#1d2026', accent: '#f97316', chartKey: 'atas',        candleKey: 'bybit' },
+  thinkorswim: { label: 'ThinkOrSwim Desk',   cat: 'quant',   src: 'Schwab TOS',     bg: '#14181d', panel: '#1e242b', accent: '#4ade80', chartKey: 'thinkorswim', candleKey: 'binance' },
+  ft:          { label: 'Financial Times',    cat: 'light',   src: 'FT Salmon',      bg: '#fff1e5', panel: '#fff7f0', accent: '#990f3d', chartKey: 'ft',          candleKey: 'ft' },
+  stripe:      { label: 'Stripe Iris Light',  cat: 'light',   src: 'Stripe',         bg: '#f6f9fc', panel: '#ffffff', accent: '#635bff', chartKey: 'stripe',      candleKey: 'quantira' },
+  github:      { label: 'GitHub Dark',        cat: 'tech',    src: 'GitHub',         bg: '#0d1117', panel: '#161b22', accent: '#58a6ff', chartKey: 'github',      candleKey: 'tv' },
+  linear:      { label: 'Linear Obsidian',    cat: 'tech',    src: 'Linear',         bg: '#08090a', panel: '#111215', accent: '#5e6ad2', chartKey: 'linear',      candleKey: 'quantira' },
+  vercel:      { label: 'Vercel Geist',       cat: 'tech',    src: 'Vercel',         bg: '#000000', panel: '#0c0c0c', accent: '#ededed', chartKey: 'vercel',      candleKey: 'mono' },
+  dracula:     { label: 'Dracula Classic',    cat: 'tech',    src: 'Dracula',        bg: '#282a36', panel: '#343746', accent: '#bd93f9', chartKey: 'dracula',     candleKey: 'dracula' },
+  tokyonight:  { label: 'Tokyo Night',        cat: 'tech',    src: 'Tokyo Night',    bg: '#1a1b26', panel: '#24283b', accent: '#7aa2f7', chartKey: 'tokyonight',  candleKey: 'tokyonight' },
+  catppuccin:  { label: 'Catppuccin Mocha',   cat: 'tech',    src: 'Catppuccin',     bg: '#1e1e2e', panel: '#28283d', accent: '#cba6f7', chartKey: 'catppuccin',  candleKey: 'catppuccin' },
 };
 const QT_CHART_PRESETS = {
-  qlight: { label: 'Quantira Light',   bg: '#edf0f4', grid: '#0f172a', gridOn: true, gridOp: 8,  axis: '#334155', cross: '#1e293b' },
-  tvdark: { label: 'TradingView Dark', bg: '#131722', grid: '#d1d4dc', gridOn: true, gridOp: 7,  axis: '#94a3b8', cross: '#cbd5e1' },
-  oled:   { label: 'OLED Black',       bg: '#06080d', grid: '#94a3b8', gridOn: true, gridOp: 8,  axis: '#8b9ab0', cross: '#e2e8f0' },
-  navy:   { label: 'Terminal Navy',    bg: '#0b1220', grid: '#93c5fd', gridOn: true, gridOp: 8,  axis: '#93a8c7', cross: '#bae6fd' },
-  white:  { label: 'Crisp White',      bg: '#ffffff', grid: '#0f172a', gridOn: true, gridOp: 6,  axis: '#334155', cross: '#1e293b' },
-  ivory:  { label: 'Warm Ivory',       bg: '#f5f0e6', grid: '#44403c', gridOn: true, gridOp: 8,  axis: '#44403c', cross: '#292524' },
+  // Original 6 Core Charts
+  qlight:      { label: 'Quantira Light',     cat: 'light',   src: 'Quantira',       bg: '#edf0f4', grid: '#0f172a', gridOn: true, gridOp: 8,  axis: '#334155', cross: '#1e293b', upPrev: '#059669', dnPrev: '#7e22ce' },
+  tvdark:      { label: 'TradingView Dark',   cat: 'trading', src: 'TradingView',    bg: '#131722', grid: '#d1d4dc', gridOn: true, gridOp: 7,  axis: '#94a3b8', cross: '#cbd5e1', upPrev: '#26a69a', dnPrev: '#ef5350' },
+  oled:        { label: 'OLED Black',         cat: 'quant',   src: 'Quantira',       bg: '#06080d', grid: '#94a3b8', gridOn: true, gridOp: 8,  axis: '#8b9ab0', cross: '#e2e8f0', upPrev: '#10b981', dnPrev: '#c084fc' },
+  navy:        { label: 'Terminal Navy',      cat: 'quant',   src: 'Nord',           bg: '#0b1220', grid: '#93c5fd', gridOn: true, gridOp: 8,  axis: '#93a8c7', cross: '#bae6fd', upPrev: '#26a69a', dnPrev: '#ef5350' },
+  white:       { label: 'Crisp White',        cat: 'light',   src: 'Quantira',       bg: '#ffffff', grid: '#0f172a', gridOn: true, gridOp: 6,  axis: '#334155', cross: '#1e293b', upPrev: '#059669', dnPrev: '#dc2626' },
+  ivory:       { label: 'Warm Ivory',         cat: 'light',   src: 'Quantira',       bg: '#f5f0e6', grid: '#44403c', gridOn: true, gridOp: 8,  axis: '#44403c', cross: '#292524', upPrev: '#059669', dnPrev: '#b45309' },
+  // 20 Famous Platform SuperChart Themes
+  bloomberg:   { label: 'Bloomberg Black',    cat: 'quant',   src: 'Bloomberg',      bg: '#000000', grid: '#ff8c00', gridOn: true, gridOp: 11, axis: '#ffb347', cross: '#f59e0b', upPrev: '#00d26a', dnPrev: '#ff433d' },
+  binance:     { label: 'Binance Dark',       cat: 'trading', src: 'Binance',        bg: '#161a1e', grid: '#848e9c', gridOn: true, gridOp: 9,  axis: '#848e9c', cross: '#fcd535', upPrev: '#0ecb81', dnPrev: '#f6465d' },
+  bybit:       { label: 'Bybit Carbon',       cat: 'trading', src: 'Bybit',          bg: '#101014', grid: '#8a919e', gridOn: true, gridOp: 9,  axis: '#8a919e', cross: '#f7a600', upPrev: '#20b26c', dnPrev: '#ef454a' },
+  okx:         { label: 'OKX Jet',            cat: 'trading', src: 'OKX',            bg: '#09090b', grid: '#a1a1aa', gridOn: true, gridOp: 9,  axis: '#a1a1aa', cross: '#bcff2f', upPrev: '#00b897', dnPrev: '#ff5b5a' },
+  hyperliquid: { label: 'Hyperliquid Sea',    cat: 'trading', src: 'Hyperliquid',    bg: '#071413', grid: '#50e3c2', gridOn: true, gridOp: 9,  axis: '#7fa8a3', cross: '#50e3c2', upPrev: '#50e3c2', dnPrev: '#f05365' },
+  coinbase:    { label: 'Coinbase Dark',      cat: 'trading', src: 'Coinbase',       bg: '#0a0b0d', grid: '#8a919e', gridOn: true, gridOp: 8,  axis: '#8a919e', cross: '#3b82f6', upPrev: '#05b169', dnPrev: '#df5f67' },
+  robinhood:   { label: 'Robinhood Clean',    cat: 'light',   src: 'Robinhood',      bg: '#ffffff', grid: '#64748b', gridOn: true, gridOp: 7,  axis: '#475569', cross: '#00c805', upPrev: '#00c805', dnPrev: '#ff5000' },
+  webull:      { label: 'Webull Navy',        cat: 'trading', src: 'Webull',         bg: '#0c121e', grid: '#60a5fa', gridOn: true, gridOp: 9,  axis: '#8b9bb4', cross: '#38bdf8', upPrev: '#22c55e', dnPrev: '#f43f5e' },
+  bookmap:     { label: 'Bookmap Deep',       cat: 'quant',   src: 'Bookmap',        bg: '#081121', grid: '#38bdf8', gridOn: true, gridOp: 10, axis: '#7ea6d6', cross: '#ffbe0b', upPrev: '#34d399', dnPrev: '#f43f5e' },
+  sierrachart: { label: 'Sierra Classic',     cat: 'quant',   src: 'Sierra Chart',   bg: '#000000', grid: '#64748b', gridOn: true, gridOp: 14, axis: '#94a3b8', cross: '#00e5ff', upPrev: '#00e676', dnPrev: '#ff1744' },
+  atas:        { label: 'ATAS Graphite',      cat: 'quant',   src: 'ATAS',           bg: '#121418', grid: '#9ca3af', gridOn: true, gridOp: 9,  axis: '#9ca3af', cross: '#fb923c', upPrev: '#22c55e', dnPrev: '#ef4444' },
+  thinkorswim: { label: 'ThinkOrSwim',        cat: 'quant',   src: 'Schwab TOS',     bg: '#13171b', grid: '#9ca3af', gridOn: true, gridOp: 10, axis: '#9ca3af', cross: '#4ade80', upPrev: '#4ade80', dnPrev: '#f87171' },
+  ft:          { label: 'FT Salmon Paper',    cat: 'light',   src: 'FT Salmon',      bg: '#fff1e5', grid: '#7a5c58', gridOn: true, gridOp: 9,  axis: '#5c4743', cross: '#990f3d', upPrev: '#0d7680', dnPrev: '#990f3d' },
+  stripe:      { label: 'Stripe Mist',        cat: 'light',   src: 'Stripe',         bg: '#f7f9fc', grid: '#635bff', gridOn: true, gridOp: 7,  axis: '#425466', cross: '#635bff', upPrev: '#00a86b', dnPrev: '#df1b41' },
+  github:      { label: 'GitHub Canvas',      cat: 'tech',    src: 'GitHub',         bg: '#0d1117', grid: '#8b949e', gridOn: true, gridOp: 10, axis: '#8b949e', cross: '#58a6ff', upPrev: '#3fb950', dnPrev: '#f85149' },
+  linear:      { label: 'Linear Ink',         cat: 'tech',    src: 'Linear',         bg: '#0a0b0e', grid: '#7c86f5', gridOn: true, gridOp: 9,  axis: '#8a8f98', cross: '#7c86f5', upPrev: '#4ade80', dnPrev: '#f43f5e' },
+  vercel:      { label: 'Vercel Pure',        cat: 'tech',    src: 'Vercel',         bg: '#000000', grid: '#a3a3a3', gridOn: true, gridOp: 10, axis: '#a3a3a3', cross: '#ffffff', upPrev: '#22c55e', dnPrev: '#737373' },
+  dracula:     { label: 'Dracula Night',      cat: 'tech',    src: 'Dracula',        bg: '#21222c', grid: '#6272a4', gridOn: true, gridOp: 16, axis: '#9ea9d1', cross: '#ff79c6', upPrev: '#50fa7b', dnPrev: '#ff5555' },
+  tokyonight:  { label: 'Tokyo Storm',        cat: 'tech',    src: 'Tokyo Night',    bg: '#16161e', grid: '#565f89', gridOn: true, gridOp: 16, axis: '#9aa5ce', cross: '#7dcfff', upPrev: '#9ece6a', dnPrev: '#f7768e' },
+  catppuccin:  { label: 'Catppuccin Base',    cat: 'tech',    src: 'Catppuccin',     bg: '#181825', grid: '#6c7086', gridOn: true, gridOp: 14, axis: '#a6adc8', cross: '#f5c2e7', upPrev: '#a6e3a1', dnPrev: '#f38ba8' },
 };
 const QT_CANDLE_PRESETS = {
-  quantira: { label: 'Quantira',      upBody: '#059669', upBorder: '#059669', upWick: '#059669', hollowUp: false, dnBody: '#7e22ce', dnBorder: '#7e22ce', dnWick: '#7e22ce', hollowDn: false },
-  tv:       { label: 'TradingView',   upBody: '#26a69a', upBorder: '#26a69a', upWick: '#26a69a', hollowUp: false, dnBody: '#ef5350', dnBorder: '#ef5350', dnWick: '#ef5350', hollowDn: false },
-  binance:  { label: 'Binance',       upBody: '#0ecb81', upBorder: '#0ecb81', upWick: '#0ecb81', hollowUp: false, dnBody: '#f6465d', dnBorder: '#f6465d', dnWick: '#f6465d', hollowDn: false },
-  bluered:  { label: 'Xanh / Đỏ',     upBody: '#2563eb', upBorder: '#1d4ed8', upWick: '#2563eb', hollowUp: false, dnBody: '#dc2626', dnBorder: '#b91c1c', dnWick: '#dc2626', hollowDn: false },
-  mono:     { label: 'Monochrome',    upBody: '#10b981', upBorder: '#059669', upWick: '#64748b', hollowUp: false, dnBody: '#334155', dnBorder: '#64748b', dnWick: '#64748b', hollowDn: false },
-  hollow:   { label: 'Nến Rỗng',      upBody: '#10b981', upBorder: '#10b981', upWick: '#10b981', hollowUp: true,  dnBody: '#ef4444', dnBorder: '#ef4444', dnWick: '#ef4444', hollowDn: false },
+  quantira:    { label: 'Quantira',       upBody: '#059669', upBorder: '#059669', upWick: '#059669', hollowUp: false, dnBody: '#7e22ce', dnBorder: '#7e22ce', dnWick: '#7e22ce', hollowDn: false },
+  tv:          { label: 'TradingView',    upBody: '#26a69a', upBorder: '#26a69a', upWick: '#26a69a', hollowUp: false, dnBody: '#ef5350', dnBorder: '#ef5350', dnWick: '#ef5350', hollowDn: false },
+  binance:     { label: 'Binance',        upBody: '#0ecb81', upBorder: '#0ecb81', upWick: '#0ecb81', hollowUp: false, dnBody: '#f6465d', dnBorder: '#f6465d', dnWick: '#f6465d', hollowDn: false },
+  bluered:     { label: 'Xanh / Đỏ',      upBody: '#2563eb', upBorder: '#1d4ed8', upWick: '#2563eb', hollowUp: false, dnBody: '#dc2626', dnBorder: '#b91c1c', dnWick: '#dc2626', hollowDn: false },
+  mono:        { label: 'Monochrome',     upBody: '#10b981', upBorder: '#059669', upWick: '#64748b', hollowUp: false, dnBody: '#334155', dnBorder: '#64748b', dnWick: '#64748b', hollowDn: false },
+  hollow:      { label: 'Nến Rỗng',       upBody: '#10b981', upBorder: '#10b981', upWick: '#10b981', hollowUp: true,  dnBody: '#ef4444', dnBorder: '#ef4444', dnWick: '#ef4444', hollowDn: false },
+  bloomberg:   { label: 'Bloomberg',      upBody: '#00d26a', upBorder: '#00d26a', upWick: '#00d26a', hollowUp: false, dnBody: '#ff433d', dnBorder: '#ff433d', dnWick: '#ff433d', hollowDn: false },
+  bybit:       { label: 'Bybit',          upBody: '#20b26c', upBorder: '#20b26c', upWick: '#20b26c', hollowUp: false, dnBody: '#ef454a', dnBorder: '#ef454a', dnWick: '#ef454a', hollowDn: false },
+  okx:         { label: 'OKX Mint',       upBody: '#00b897', upBorder: '#00b897', upWick: '#00b897', hollowUp: false, dnBody: '#ff5b5a', dnBorder: '#ff5b5a', dnWick: '#ff5b5a', hollowDn: false },
+  hyperliquid: { label: 'Hyperliquid',    upBody: '#50e3c2', upBorder: '#50e3c2', upWick: '#50e3c2', hollowUp: false, dnBody: '#f05365', dnBorder: '#f05365', dnWick: '#f05365', hollowDn: false },
+  ft:          { label: 'FT Claret',      upBody: '#0d7680', upBorder: '#0d7680', upWick: '#0d7680', hollowUp: false, dnBody: '#990f3d', dnBorder: '#990f3d', dnWick: '#990f3d', hollowDn: false },
+  dracula:     { label: 'Dracula',        upBody: '#50fa7b', upBorder: '#50fa7b', upWick: '#50fa7b', hollowUp: false, dnBody: '#ff5555', dnBorder: '#ff5555', dnWick: '#ff5555', hollowDn: false },
+  tokyonight:  { label: 'Tokyo Night',    upBody: '#9ece6a', upBorder: '#9ece6a', upWick: '#9ece6a', hollowUp: false, dnBody: '#f7768e', dnBorder: '#f7768e', dnWick: '#f7768e', hollowDn: false },
+  catppuccin:  { label: 'Catppuccin',     upBody: '#a6e3a1', upBorder: '#a6e3a1', upWick: '#a6e3a1', hollowUp: false, dnBody: '#f38ba8', dnBorder: '#f38ba8', dnWick: '#f38ba8', hollowDn: false },
 };
 const QT_THEME_DEFAULT = {
   web:    { preset: 'light',    bg: '#f6f7f9', panel: '#ffffff', accent: '#2563eb' },
@@ -6726,6 +6806,7 @@ function applyQuantiraTheme(save = true) {
   root.style.setProperty('--w-bg', w.bg);
   root.style.setProperty('--w-panel', w.panel);
   root.style.setProperty('--w-accent', w.accent);
+  root.style.setProperty('--w-accent-fg', _qtContrastText(w.accent));
   root.style.setProperty('--w-accent-soft', `rgba(${ar}, ${ag}, ${ab}, ${webDark ? 0.18 : 0.11})`);
   root.style.setProperty('--w-topnav-bg', `rgba(${tr}, ${tg}, ${tb}, ${webDark ? 0.88 : 0.86})`);
   if (webDark) {
@@ -13785,7 +13866,18 @@ connectStream(initialSym, '0dte');
 
     <!-- Tab 1: Web Theme -->
     <div id="tmPaneWeb">
-      <div class="tm-sec-lbl"><span>CHỌN GIAO DIỆN WEB</span><span style="color:var(--w-accent);">tự động lưu</span></div>
+      <div class="tm-sec-lbl">
+        <span>CHỌN GIAO DIỆN WEB (<span id="tmWebCount">25</span> MẪU)</span>
+        <button id="tmApplyFullPack" class="tm-inline-btn" type="button" title="Áp dụng đồng bộ cả Web + SuperChart + Màu nến theo mẫu đang chọn">✨ Áp dụng trọn bộ (Web + Chart + Nến)</button>
+      </div>
+      <div class="tm-filter-bar" id="tmWebFilters">
+        <button class="tm-fpill active" data-tmcat="all" type="button">Tất cả</button>
+        <button class="tm-fpill" data-tmcat="trading" type="button">Sàn &amp; Trading</button>
+        <button class="tm-fpill" data-tmcat="quant" type="button">Terminal &amp; Quant</button>
+        <button class="tm-fpill" data-tmcat="tech" type="button">Tech &amp; Dev</button>
+        <button class="tm-fpill" data-tmcat="light" type="button">Sáng</button>
+        <input id="tmWebSearch" class="tm-search" type="text" placeholder="Tìm (Bloomberg, Binance, FT…)" />
+      </div>
       <div id="tmWebPresets" class="tm-presets"></div>
       <div class="tm-box">
         <div class="tm-box-title">TÙY CHỈNH MÀU WEB</div>
@@ -13811,8 +13903,16 @@ connectStream(initialSym, '0dte');
     <!-- Tab 2: SuperChart Theme -->
     <div id="tmPaneChart" style="display:none;">
       <div class="tm-sec-lbl">
-        <span>CHỌN GIAO DIỆN SUPERCHART</span>
+        <span>CHỌN GIAO DIỆN SUPERCHART (<span id="tmChartCount">26</span> MẪU)</span>
         <button id="tmScMatchWeb" class="tm-inline-btn" type="button">Khớp theo Web Theme</button>
+      </div>
+      <div class="tm-filter-bar" id="tmChartFilters">
+        <button class="tm-fpill active" data-tmcat="all" type="button">Tất cả</button>
+        <button class="tm-fpill" data-tmcat="trading" type="button">Sàn &amp; Trading</button>
+        <button class="tm-fpill" data-tmcat="quant" type="button">Terminal &amp; Quant</button>
+        <button class="tm-fpill" data-tmcat="tech" type="button">Tech &amp; Dev</button>
+        <button class="tm-fpill" data-tmcat="light" type="button">Sáng</button>
+        <input id="tmChartSearch" class="tm-search" type="text" placeholder="Tìm (Bloomberg, Hyperliquid…)" />
       </div>
       <div id="tmChartPresets" class="tm-presets"></div>
       <div class="tm-box">
@@ -14013,19 +14113,39 @@ connectStream(initialSym, '0dte');
   const modal = document.getElementById('themeModal');
   if (!modal) return;
   let activeTab = 'web';
+  const _tmFilter = { web: 'all', chart: 'all' };
+  const _tmQuery = { web: '', chart: '' };
 
   const _renderSwatch = (el, presets, curKey, mode) => {
     if (!el) return;
-    el.innerHTML = Object.entries(presets).map(([k, p]) => {
+    const cat = _tmFilter[mode] || 'all';
+    const q = (_tmQuery[mode] || '').trim().toLowerCase();
+    const entries = Object.entries(presets).filter(([k, p]) => {
+      if (mode !== 'candle' && cat !== 'all' && p.cat !== cat) return false;
+      if (mode !== 'candle' && q) {
+        const hay = `${k} ${p.label || ''} ${p.src || ''} ${p.cat || ''}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+    if (mode === 'web' && document.getElementById('tmWebCount')) document.getElementById('tmWebCount').textContent = String(entries.length);
+    if (mode === 'chart' && document.getElementById('tmChartCount')) document.getElementById('tmChartCount').textContent = String(entries.length);
+    if (!entries.length) {
+      el.innerHTML = `<div style="grid-column:1/-1;text-align:center;color:var(--w-muted);font-size:11.5px;padding:18px 8px;">Không tìm thấy theme phù hợp.</div>`;
+      return;
+    }
+    el.innerHTML = entries.map(([k, p]) => {
       let sw = '';
       if (mode === 'web') {
         sw = `<div class="tm-swatch"><i style="background:${p.bg}"></i><i style="background:${p.panel}"></i><i style="background:${p.accent}"></i></div>`;
       } else if (mode === 'chart') {
+        const uCol = p.upPrev || '#10b981';
+        const dCol = p.dnPrev || '#7e22ce';
         sw = `<div class="tm-swatch" style="background:${p.bg};position:relative;gap:4px;padding:0 12px;">` +
           `<span style="position:absolute;inset:0;border-top:1px solid ${_hexToRgba(p.grid, p.gridOp / 100)};top:50%;"></span>` +
-          `<span style="position:relative;width:7px;height:14px;background:${p.axis};opacity:0.45;border-radius:1px;"></span>` +
-          `<span style="position:relative;width:7px;height:18px;background:#10b981;border-radius:1px;"></span>` +
-          `<span style="position:relative;width:7px;height:12px;background:#7e22ce;border-radius:1px;"></span>` +
+          `<span style="position:relative;width:6px;height:13px;background:${p.axis};opacity:0.5;border-radius:1px;"></span>` +
+          `<span style="position:relative;width:6px;height:18px;background:${uCol};border-radius:1px;"></span>` +
+          `<span style="position:relative;width:6px;height:12px;background:${dCol};border-radius:1px;"></span>` +
           `</div>`;
       } else {
         const scBg = _getScChartTheme().bg;
@@ -14042,7 +14162,8 @@ connectStream(initialSym, '0dte');
           `</span>` +
           `</div>`;
       }
-      return `<button type="button" class="tm-card${curKey === k ? ' active' : ''}" data-preset-mode="${mode}" data-preset-key="${k}">${sw}<span>${p.label}</span></button>`;
+      const subTag = p.src ? `<span class="tm-card-sub">${p.src}</span>` : '';
+      return `<button type="button" class="tm-card${curKey === k ? ' active' : ''}" data-preset-mode="${mode}" data-preset-key="${k}">${sw}<span>${p.label}</span>${subTag}</button>`;
     }).join('');
     el.querySelectorAll('.tm-card').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -14258,18 +14379,53 @@ connectStream(initialSym, '0dte');
     applyQuantiraTheme(true); _syncUi();
   });
 
-  const _syncChartFromWeb = () => {
+  const _syncChartFromWeb = (includeCandle = false) => {
+    const wp = QT_WEB_PRESETS[QT_THEME.web.preset];
     const wDark = _qtHexLum(QT_THEME.web.bg) < 0.42;
-    const p = wDark ? QT_CHART_PRESETS.tvdark : QT_CHART_PRESETS.qlight;
-    const bg = QT_THEME.web.preset === 'midnight' ? '#06080d' : (QT_THEME.web.preset === 'nord' ? '#1a202c' : (QT_THEME.web.preset === 'warm' ? '#f5f0e6' : p.bg));
-    Object.assign(QT_THEME.chart, {
-      preset: QT_THEME.web.preset === 'midnight' ? 'oled' : (QT_THEME.web.preset === 'warm' ? 'ivory' : (wDark ? 'tvdark' : 'qlight')),
-      bg, grid: p.grid, gridOn: p.gridOn, gridOp: p.gridOp, axis: p.axis, cross: p.cross,
-    });
+    const cKey = (wp && wp.chartKey && QT_CHART_PRESETS[wp.chartKey]) ? wp.chartKey : (wDark ? 'tvdark' : 'qlight');
+    const cp = QT_CHART_PRESETS[cKey];
+    if (cp) {
+      Object.assign(QT_THEME.chart, {
+        preset: cKey,
+        bg: wp ? cp.bg : QT_THEME.web.bg,
+        grid: cp.grid, gridOn: cp.gridOn, gridOp: cp.gridOp, axis: cp.axis, cross: cp.cross,
+      });
+    }
+    if (includeCandle && wp && wp.candleKey && QT_CANDLE_PRESETS[wp.candleKey]) {
+      const kp = QT_CANDLE_PRESETS[wp.candleKey];
+      Object.assign(QT_THEME.candle, {
+        preset: wp.candleKey,
+        upBody: kp.upBody, upBorder: kp.upBorder, upWick: kp.upWick, hollowUp: kp.hollowUp,
+        dnBody: kp.dnBody, dnBorder: kp.dnBorder, dnWick: kp.dnWick, hollowDn: kp.hollowDn,
+      });
+    }
     applyQuantiraTheme(true); _syncUi();
   };
-  document.getElementById('tmSyncChartFromWeb')?.addEventListener('click', _syncChartFromWeb);
-  document.getElementById('tmScMatchWeb')?.addEventListener('click', _syncChartFromWeb);
+  document.getElementById('tmSyncChartFromWeb')?.addEventListener('click', () => _syncChartFromWeb(false));
+  document.getElementById('tmScMatchWeb')?.addEventListener('click', () => _syncChartFromWeb(false));
+  document.getElementById('tmApplyFullPack')?.addEventListener('click', () => _syncChartFromWeb(true));
+
+  const _bindFilter = (barId, searchId, mode) => {
+    const bar = document.getElementById(barId);
+    if (bar) {
+      bar.querySelectorAll('.tm-fpill').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          _tmFilter[mode] = btn.dataset.tmcat || 'all';
+          bar.querySelectorAll('.tm-fpill').forEach((b) => b.classList.toggle('active', b === btn));
+          _syncUi();
+        });
+      });
+    }
+    const inp = document.getElementById(searchId);
+    if (inp) {
+      inp.addEventListener('input', () => {
+        _tmQuery[mode] = inp.value || '';
+        _syncUi();
+      });
+    }
+  };
+  _bindFilter('tmWebFilters', 'tmWebSearch', 'web');
+  _bindFilter('tmChartFilters', 'tmChartSearch', 'chart');
 
   _bindColor('tmUpBody', QT_THEME.candle, 'upBody', 'tmUpBodyHex', (val) => {
     if (QT_THEME.candle.linkWB) { QT_THEME.candle.upBorder = val; QT_THEME.candle.upWick = val; }
